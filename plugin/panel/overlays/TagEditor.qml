@@ -32,7 +32,7 @@ Item {
         if (editor.view.tagField)
             return [fieldOnly]
         if (editor.view.tagAlbumEdit)
-            return [albumField, yearField, genreField, labelField, tagsField]
+            return [albumField, labelField, yearField, genreField, tagsField]
         if (editor.view.tagMany)
             return [albumField, yearField]
         return [titleField, artistField, albumField, labelField, yearField, genreField, tagsField]
@@ -66,7 +66,6 @@ Item {
     }
 
     readonly property bool showArt: view.tagField === "" && !view.tagMany && !view.tagAlbumEdit
-    readonly property bool showMeta: view.tagField === "" || view.tagField === "artist" || view.tagField === "album"
 
     Rectangle {
         anchors.fill: parent
@@ -80,7 +79,7 @@ Item {
 
     Rectangle {
         id: card
-        width: Math.min(editor.showArt ? 680 : 440, parent.width - 32)
+        width: Math.min(440, parent.width - 32)
         height: Math.min(parent.height - 40, form.implicitHeight + 36)
         anchors.centerIn: parent
         radius: 14
@@ -137,139 +136,84 @@ Item {
                 }
 
             Item {
-                id: split
+                id: head
+                visible: editor.showArt
                 width: parent.width
-                height: Math.max(mainCol.implicitHeight, metaCol.implicitHeight)
+                height: visible ? Math.max(artPick.height, metaCol.implicitHeight) : 0
 
-                Column {
-                    id: mainCol
-                    width: editor.showMeta ? parent.width - metaCol.width - 18 : parent.width
-                    spacing: 14
-
-                    Row {
-                        id: identity
-                        visible: editor.showArt
-                        width: parent.width
-                        spacing: 14
-
-                        ArtPickerOverlay {
-                            width: 132
-                            height: 132
-                            view: editor.view
-                        }
-
-                        Column {
-                            id: identityFields
-                            width: Math.max(0, identity.width - 132 - identity.spacing)
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 14
-
-                            TagField {
-                                id: titleField
-                                visible: editor.showArt
-                                label: "title"
-                                index: 0
-                                view: editor.view
-                                value: editor.view.tagTitle
-                                onEdited: function(text) { if (editor.view.tagTitle !== text) editor.view.tagTitle = text }
-                            }
-                            TagField {
-                                id: artistField
-                                visible: editor.showArt
-                                label: "artist"
-                                index: 1
-                                view: editor.view
-                                value: editor.view.tagArtist
-                                onEdited: function(text) { if (editor.view.tagArtist !== text) editor.view.tagArtist = text }
-                            }
-                        }
-                    }
-
-                    Text {
-                        width: parent.width
-                        visible: editor.view.tagField !== "" || editor.view.tagMany || editor.view.tagAlbumEdit
-                        textFormat: Text.PlainText
-                        text: editor.heading()
-                        color: Theme.foreground
-                        font.family: Theme.fontFamily
-                        font.bold: true
-                        font.pixelSize: Theme.fontSizeL
-                        elide: Text.ElideRight
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 2
-                    }
-
-                    TagField {
-                        id: fieldOnly
-                        visible: editor.view.tagField !== ""
-                        label: editor.view.tagField
-                        index: 0
-                        view: editor.view
-                        value: editor.view.tagFieldValue
-                        onEdited: function(text) { if (editor.view.tagFieldValue !== text) editor.view.tagFieldValue = text }
-                    }
-                    TagField {
-                        id: albumField
-                        visible: editor.view.tagField === ""
-                        label: "album"
-                        index: editor.view.tagAlbumEdit ? 0 : (editor.view.tagMany ? 0 : 2)
-                        view: editor.view
-                        value: editor.view.tagAlbum
-                        onEdited: function(text) { if (editor.view.tagAlbum !== text) editor.view.tagAlbum = text }
-                    }
-                    TagField {
-                        id: labelField
-                        visible: editor.view.tagField === "" && !editor.view.tagMany
-                        label: "label"
-                        index: editor.view.tagAlbumEdit ? 3 : 3
-                        view: editor.view
-                        value: editor.view.tagLabel
-                        onEdited: function(text) { if (editor.view.tagLabel !== text) editor.view.tagLabel = text }
-                    }
+                ArtPickerOverlay {
+                    id: artPick
+                    width: 132
+                    height: 132
+                    view: editor.view
                 }
+            }
 
-                Column {
-                    id: metaCol
-                    anchors.right: parent.right
-                    width: editor.showMeta ? 210 : 0
-                    visible: editor.showMeta
-                    spacing: 12
+            TagField {
+                id: titleField
+                visible: editor.showArt
+                label: "title"
+                index: 0
+                view: editor.view
+                value: editor.view.tagTitle
+                onEdited: function(text) { if (editor.view.tagTitle !== text) editor.view.tagTitle = text }
+            }
+            TagField {
+                id: artistField
+                visible: editor.showArt
+                label: "artist"
+                index: 1
+                view: editor.view
+                value: editor.view.tagArtist
+                onEdited: function(text) { if (editor.view.tagArtist !== text) editor.view.tagArtist = text }
+            }
 
-                    TagField {
-                        id: yearField
-                        visible: editor.view.tagField === ""
-                        pill: true
-                        label: "year"
-                        choiceKind: "year"
-                        index: editor.view.tagAlbumEdit ? 1 : (editor.view.tagMany ? 1 : 4)
-                        view: editor.view
-                        value: editor.view.tagYear
-                        onEdited: function(text) { if (editor.view.tagYear !== text) editor.view.tagYear = text }
-                    }
-                    TagField {
-                        id: genreField
-                        visible: editor.view.tagField === "" && !editor.view.tagMany
-                        pill: true
-                        label: "genre"
-                        suggest: true
-                        choiceKind: "genre"
-                        index: editor.view.tagAlbumEdit ? 2 : 5
-                        view: editor.view
-                        value: editor.view.tagGenre
-                        onEdited: function(text) { if (editor.view.tagGenre !== text) editor.view.tagGenre = text }
-                    }
-                    TagField {
-                        id: tagsField
-                        visible: editor.view.tagField === "artist" || editor.view.tagField === "album" || (editor.view.tagField === "" && !editor.view.tagMany)
-                        pill: true
-                        label: "tag"
-                        suggest: true
-                        index: editor.view.tagAlbumEdit ? 4 : ((editor.view.tagField === "artist" || editor.view.tagField === "album") ? 1 : 6)
-                        view: editor.view
-                        value: editor.view.tagTags
-                        onEdited: function(text) { if (editor.view.tagTags !== text) editor.view.tagTags = text }
-                    }
-                }
+            Text {
+                width: parent.width
+                visible: editor.view.tagField !== "" || editor.view.tagMany || editor.view.tagAlbumEdit
+                textFormat: Text.PlainText
+                text: editor.heading()
+                color: Theme.foreground
+                font.family: Theme.fontFamily
+                font.bold: true
+                font.pixelSize: Theme.fontSizeL
+                elide: Text.ElideRight
+                wrapMode: Text.Wrap
+                maximumLineCount: 2
+            }
+
+            TagField {
+                id: fieldOnly
+                visible: editor.view.tagField !== ""
+                label: editor.view.tagField
+                index: 0
+                view: editor.view
+                value: editor.view.tagFieldValue
+                onEdited: function(text) { if (editor.view.tagFieldValue !== text) editor.view.tagFieldValue = text }
+            }
+            TagField {
+                id: albumField
+                visible: editor.view.tagField === ""
+                label: "album"
+                index: editor.view.tagAlbumEdit ? 0 : (editor.view.tagMany ? 0 : 2)
+                view: editor.view
+                value: editor.view.tagAlbum
+                onEdited: function(text) { if (editor.view.tagAlbum !== text) editor.view.tagAlbum = text }
+            }
+            TagField {
+                id: labelField
+                visible: editor.view.tagField === "" && !editor.view.tagMany
+                label: "label"
+                index: editor.view.tagAlbumEdit ? 1 : 3
+                view: editor.view
+                value: editor.view.tagLabel
+                onEdited: function(text) { if (editor.view.tagLabel !== text) editor.view.tagLabel = text }
+            }
+            Item {
+                id: metaSlot
+                visible: !editor.showArt && metaCol.implicitHeight > 0
+                width: parent.width
+                height: visible ? metaCol.implicitHeight : 0
             }
             Row {
                 width: parent.width
@@ -374,6 +318,50 @@ Item {
                     }
                 }
             }
+            }
+        }
+
+        Column {
+            id: metaCol
+            parent: editor.showArt ? head : metaSlot
+            x: editor.showArt ? artPick.width + 14 : 0
+            y: editor.showArt ? Math.max(0, (artPick.height - implicitHeight) / 2) : 0
+            width: editor.showArt ? Math.max(0, head.width - artPick.width - 14) : metaSlot.width
+            spacing: 10
+
+            TagField {
+                id: yearField
+                visible: editor.view.tagField === ""
+                pill: true
+                label: "year"
+                choiceKind: "year"
+                index: editor.view.tagAlbumEdit ? 2 : (editor.view.tagMany ? 1 : 4)
+                view: editor.view
+                value: editor.view.tagYear
+                onEdited: function(text) { if (editor.view.tagYear !== text) editor.view.tagYear = text }
+            }
+            TagField {
+                id: genreField
+                visible: editor.view.tagField === "" && !editor.view.tagMany
+                pill: true
+                label: "genre"
+                suggest: true
+                choiceKind: "genre"
+                index: editor.view.tagAlbumEdit ? 3 : 5
+                view: editor.view
+                value: editor.view.tagGenre
+                onEdited: function(text) { if (editor.view.tagGenre !== text) editor.view.tagGenre = text }
+            }
+            TagField {
+                id: tagsField
+                visible: editor.view.tagField === "artist" || editor.view.tagField === "album" || (editor.view.tagField === "" && !editor.view.tagMany)
+                pill: true
+                label: "tag"
+                suggest: true
+                index: editor.view.tagAlbumEdit ? 4 : ((editor.view.tagField === "artist" || editor.view.tagField === "album") ? 1 : 6)
+                view: editor.view
+                value: editor.view.tagTags
+                onEdited: function(text) { if (editor.view.tagTags !== text) editor.view.tagTags = text }
             }
         }
 
@@ -561,90 +549,130 @@ Item {
         spacing: 6
 
         Text {
+            visible: !field.pill
             textFormat: Text.PlainText
-            text: parent.label
-            color: view && view.tagFocus === parent.index ? Theme.foreground : Theme.muted
+            text: field.label
+            color: field.view && field.view.tagFocus === field.index ? Theme.foreground : Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeS
         }
 
-        Flow {
-            visible: field.pill && !field.pillOpen
+        Row {
+            id: line
             width: parent.width
-            spacing: 6
+            spacing: field.pill ? 8 : 0
 
-            Repeater {
-                model: {
-                    if (field.choiceKind === "tags")
-                        return field.tokens()
-                    var shown = String(field.value || "").replace(/^\s+|\s+$/g, "")
-                    return [shown || "add"]
+            Item {
+                id: lineLabel
+                visible: field.pill
+                width: visible ? Math.max(lineLabelText.implicitWidth, labelGauge.implicitWidth) : 0
+                height: control.height
+
+                Text {
+                    id: labelGauge
+                    visible: false
+                    text: "genre"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeS
                 }
 
-                delegate: Chip {
-                    required property var modelData
-                    required property int index
-                    text: String(modelData)
-                    onActivated: field.openPill(field.choiceKind === "tags" ? index : 0)
+                Text {
+                    id: lineLabelText
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: field.label
+                    color: field.view && field.view.tagFocus === field.index ? Theme.foreground : Theme.muted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeS
                 }
             }
 
-            Chip {
-                visible: field.choiceKind === "tags"
-                text: "+"
-                onActivated: field.openPill(-1)
-            }
-        }
+            Item {
+                id: control
+                width: Math.max(0, line.width - lineLabel.width - line.spacing)
+                height: field.pill && !field.pillOpen ? Math.max(22, pillFlow.implicitHeight) : inputBox.height
 
-        Rectangle {
-            visible: !field.pill || field.pillOpen
-            width: parent.width
-            height: visible ? 36 : 0
-            radius: field.pill ? 18 : 8
-            color: Theme.foregroundFaint
-            border.width: view && view.tagFocus === parent.index ? 1 : 0
-            border.color: Theme.border
+                Flow {
+                    id: pillFlow
+                    visible: field.pill && !field.pillOpen
+                    width: parent.width
+                    spacing: 6
 
-            TextInput {
-                id: input
-                anchors.fill: parent
-                anchors.leftMargin: 10
-                anchors.rightMargin: 10
-                verticalAlignment: TextInput.AlignVCenter
-                color: Theme.foreground
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSizeM
-                clip: true
-                selectByMouse: true
-                selectionColor: Theme.good
-                selectedTextColor: Theme.background
-                onTextChanged: {
-                    if (parent.parent.syncing || parent.parent.pill)
-                        return
-                    parent.parent.edited(text)
-                }
-                onActiveFocusChanged: {
-                    if (!parent.parent.view)
-                        return
-                    parent.parent.view.textCapture = activeFocus
-                    if (activeFocus) {
-                        parent.parent.picksOpen = true
-                        if (parent.parent.choiceKind === "genre" && parent.parent.view.prefetchIndex)
-                            parent.parent.view.prefetchIndex("genre")
-                        parent.parent.view.tagFocus = parent.parent.index
-                    } else {
-                        pickClose.restart()
+                    Repeater {
+                        model: {
+                            if (field.choiceKind === "tags")
+                                return field.tokens()
+                            var shown = String(field.value || "").replace(/^\s+|\s+$/g, "")
+                            return [shown || "add"]
+                        }
+
+                        delegate: Chip {
+                            required property var modelData
+                            required property int index
+                            text: String(modelData)
+                            onActivated: field.openPill(field.choiceKind === "tags" ? index : 0)
+                        }
+                    }
+
+                    Chip {
+                        visible: field.choiceKind === "tags"
+                        text: "+"
+                        onActivated: field.openPill(-1)
                     }
                 }
-                Keys.priority: Keys.BeforeItem
-                Keys.onPressed: function(event) {
-                    if (parent.parent.pill && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-                        parent.parent.commitPill()
-                        event.accepted = true
-                        return
+
+                Rectangle {
+                    id: inputBox
+                    visible: !field.pill || field.pillOpen
+                    width: parent.width
+                    height: visible ? 36 : 0
+                    radius: field.pill ? 18 : 8
+                    color: Theme.foregroundFaint
+                    border.width: field.view && field.view.tagFocus === field.index ? 1 : 0
+                    border.color: Theme.border
+
+                    TextInput {
+                        id: input
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: Theme.foreground
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeM
+                        clip: true
+                        selectByMouse: true
+                        selectionColor: Theme.good
+                        selectedTextColor: Theme.background
+                        onTextChanged: {
+                            if (field.syncing || field.pill)
+                                return
+                            field.edited(text)
+                        }
+                        onActiveFocusChanged: {
+                            if (!field.view)
+                                return
+                            field.view.textCapture = activeFocus
+                            if (activeFocus) {
+                                field.picksOpen = true
+                                if (field.choiceKind === "genre" && field.view.prefetchIndex)
+                                    field.view.prefetchIndex("genre")
+                                field.view.tagFocus = field.index
+                            } else {
+                                pickClose.restart()
+                            }
+                        }
+                        Keys.priority: Keys.BeforeItem
+                        Keys.onPressed: function(event) {
+                            if (field.pill && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                                field.commitPill()
+                                event.accepted = true
+                                return
+                            }
+                            if (field.view && field.view.dispatch(event))
+                                event.accepted = true
+                        }
                     }
-                    if (parent.parent.view && parent.parent.view.dispatch(event))
-                        event.accepted = true
                 }
             }
         }

@@ -817,10 +817,19 @@ Item {
                     property bool rangePress: false
                     property bool clearOnClick: false
                     property bool suppressClick: false
+                    property int pressButton: Qt.LeftButton
                     property real grabY: 0
                     onPressed: function(mouse) {
-                        if (mouse.button === Qt.MiddleButton || mouse.button === Qt.RightButton) {
+                        pressButton = mouse.button
+                        if (mouse.button === Qt.MiddleButton) {
                             dragged = false
+                            return
+                        }
+                        if (mouse.button === Qt.RightButton) {
+                            dragged = false
+                            rangePress = false
+                            grabY = mouse.y
+                            clearOnClick = false
                             return
                         }
                         dragged = false
@@ -835,6 +844,8 @@ Item {
                     onPositionChanged: function(mouse) {
                         if (rangePress || !list.canReorder || pane.rowH < 1)
                             return
+                        if (pressButton !== Qt.LeftButton && pressButton !== Qt.RightButton)
+                            return
                         if (!dragged) {
                             if (Math.abs(mouse.y - grabY) < 8)
                                 return
@@ -846,6 +857,8 @@ Item {
                         var pointerY = mapToItem(list, 0, mouse.y).y
                         var rowTop = index * pane.rowH - list.contentY
                         list.dragOffset = pointerY - grabY - rowTop
+                        if (pressButton === Qt.RightButton)
+                            return
                         var dest = Math.floor((list.contentY + pointerY - grabY + pane.rowH / 2) / pane.rowH)
                         if (dest < 0)
                             dest = 0
@@ -857,8 +870,16 @@ Item {
                         if (!dragged)
                             return
                         var from = list.dragFrom
-                        var delta = list.dragTo - from
+                        var dest = list.dragTo
                         var scrollY = list.contentY
+                        if (pressButton === Qt.RightButton) {
+                            dest = list.dragOffset < 0 ? 0 : Math.max(0, list.count - 1)
+                            if (dest === 0)
+                                scrollY = 0
+                            else
+                                scrollY = Math.max(0, list.count * pane.rowH - list.height)
+                        }
+                        var delta = dest - from
                         list.dragFrom = -1
                         list.dragTo = -1
                         list.dragOffset = 0
@@ -871,6 +892,10 @@ Item {
                         list.dragOffset = 0
                     }
                     onClicked: function(mouse) {
+                        if (dragged || suppressClick) {
+                            suppressClick = false
+                            return
+                        }
                         if (mouse.button === Qt.MiddleButton) {
                             if (modelData.path)
                                 view.lookupRelated(modelData)
@@ -878,10 +903,6 @@ Item {
                         }
                         if (mouse.button === Qt.RightButton) {
                             view.editTrack(String(modelData.path || ""))
-                            return
-                        }
-                        if (dragged || suppressClick) {
-                            suppressClick = false
                             return
                         }
                         if (clearOnClick) {

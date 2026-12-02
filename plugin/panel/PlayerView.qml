@@ -3865,7 +3865,7 @@ Item {
         peaks = out
     }
 
-    // The daemon only accepts a move of one slot, so a longer drag is a chain of those.
+    // A drag of several rows is applied locally, then sent as one move per slot.
     function reorderFrom(index, delta, scrollY) {
         if (String(searchQuery || "").replace(/^\s+|\s+$/g, "") !== "")
             return
