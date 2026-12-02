@@ -53,25 +53,7 @@ func (d *Daemon) handleDiscover(req ipc.Request) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
-		path := soundcloud.PreviewPath(d.env().CacheDir, id)
-		if st, err := os.Stat(path); err == nil && !st.IsDir() && st.Size() > 0 {
-			if err := d.playPreview(path); err != nil {
-				return nil, err
-			}
-			return map[string]any{"id": id, "path": path}, nil
-		}
-		st, err := d.jobs.Start("discover-preview", func(ctx context.Context) error {
-			if err := d.runDiscoverPreviewJob(ctx, id); err != nil {
-				return err
-			}
-			path := soundcloud.PreviewPath(d.env().CacheDir, id)
-			d.jobs.SetResult(map[string]any{"id": id, "path": path})
-			return d.playPreview(path)
-		})
-		if err := wrapJobErr(err); err != nil {
-			return nil, err
-		}
-		return st, nil
+		return d.previewSoundCloud(id)
 	case "discover.keep":
 		id, err := discoverID(req)
 		if err != nil {
@@ -289,6 +271,28 @@ func discoverID(req ipc.Request) (int64, error) {
 		return 0, ipc.ErrInvalidParams("id required")
 	}
 	return p.ID, nil
+}
+
+func (d *Daemon) previewSoundCloud(id int64) (any, error) {
+	path := soundcloud.PreviewPath(d.env().CacheDir, id)
+	if st, err := os.Stat(path); err == nil && !st.IsDir() && st.Size() > 0 {
+		if err := d.playPreview(path); err != nil {
+			return nil, err
+		}
+		return map[string]any{"id": id, "path": path}, nil
+	}
+	st, err := d.jobs.Start("discover-preview", func(ctx context.Context) error {
+		if err := d.runDiscoverPreviewJob(ctx, id); err != nil {
+			return err
+		}
+		path := soundcloud.PreviewPath(d.env().CacheDir, id)
+		d.jobs.SetResult(map[string]any{"id": id, "path": path})
+		return d.playPreview(path)
+	})
+	if err := wrapJobErr(err); err != nil {
+		return nil, err
+	}
+	return st, nil
 }
 
 func (d *Daemon) playPreview(path string) error {

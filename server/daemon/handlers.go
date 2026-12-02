@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/sebday/evoplayer/server/download"
 	"github.com/sebday/evoplayer/server/ipc"
 	"github.com/sebday/evoplayer/server/library"
 	"github.com/sebday/evoplayer/server/library/find"
@@ -430,6 +432,43 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 		}
 		status.InvalidateMeta(p.Path)
 		return warm.Result{Path: p.Path, Waveform: file}, nil
+	case "library.link.resolve":
+		var linkParams struct {
+			URL string `json:"url"`
+		}
+		if err := ipc.DecodeParams(req.Params, &linkParams); err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return download.ResolveLink(ctx, d.env(), linkParams.URL)
+	case "library.link.like":
+		var linkLike struct {
+			Source string `json:"source"`
+			ID     string `json:"id"`
+			URL    string `json:"url"`
+			Artist string `json:"artist"`
+			Title  string `json:"title"`
+			Like   *bool  `json:"like"`
+		}
+		if err := ipc.DecodeParams(req.Params, &linkLike); err != nil {
+			return nil, err
+		}
+		want := true
+		if linkLike.Like != nil {
+			want = *linkLike.Like
+		}
+		return d.likeLink(linkLike.Source, linkLike.ID, linkLike.URL, linkLike.Artist, linkLike.Title, want)
+	case "library.link.play":
+		var playParams struct {
+			Source string `json:"source"`
+			ID     string `json:"id"`
+			URL    string `json:"url"`
+		}
+		if err := ipc.DecodeParams(req.Params, &playParams); err != nil {
+			return nil, err
+		}
+		return d.playLink(playParams.Source, playParams.ID, playParams.URL)
 	case "library.soundcloud.like":
 		var likeParams struct {
 			ID     int64  `json:"id"`

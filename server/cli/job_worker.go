@@ -14,7 +14,7 @@ import (
 
 func CmdJobWorker(env paths.Env, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: evoplayer _job <soundcloud-download|import-incoming|download-url|cache|discover-preview|discover-keep> [args]")
+		return fmt.Errorf("usage: evoplayer _job <soundcloud-download|import-incoming|download-url|cache|discover-preview|discover-keep|youtube-preview> [args]")
 	}
 	rest := args[1:]
 	var run func(ctx context.Context) int
@@ -37,6 +37,8 @@ func CmdJobWorker(env paths.Env, args []string) error {
 		run = func(ctx context.Context) int { return worker.RunDiscoverPreview(ctx, env, worker.ParseTrackID(rest)) }
 	case "discover-keep":
 		run = func(ctx context.Context) int { return worker.RunDiscoverKeep(ctx, env, worker.ParseTrackID(rest)) }
+	case "youtube-preview":
+		run = func(ctx context.Context) int { return worker.RunYouTubePreview(ctx, env, firstNonFlagArg(rest)) }
 	default:
 		return fmt.Errorf("evoplayer: unknown job %q", args[0])
 	}

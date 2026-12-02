@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	KindYouTube    = "youtube"
-	KindSCTrack    = "sc-track"
-	KindSCLikes    = "sc-likes"
-	KindSCPlaylist = "sc-playlist"
-	KindSCArtist   = "sc-artist"
-	KindSCShort    = "sc-short"
+	KindYouTube         = "youtube"
+	KindYouTubePlaylist = "youtube-playlist"
+	KindSCTrack         = "sc-track"
+	KindSCLikes         = "sc-likes"
+	KindSCPlaylist      = "sc-playlist"
+	KindSCArtist        = "sc-artist"
+	KindSCShort         = "sc-short"
 )
 
 // ClassifyURL returns the download kind for a YouTube or SoundCloud URL.
@@ -36,14 +37,12 @@ func ClassifyURL(rawURL string) string {
 	}
 	host := strings.TrimPrefix(strings.ToLower(u.Host), "www.")
 	switch host {
-	case "youtube.com", "m.youtube.com", "music.youtube.com":
-		path := strings.Trim(u.Path, "/")
-		if path == "watch" || strings.HasPrefix(path, "watch") {
+	case "youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be":
+		if youtube.VideoID(rawURL) != "" {
 			return KindYouTube
 		}
-	case "youtu.be":
-		if strings.Trim(u.Path, "/") != "" {
-			return KindYouTube
+		if youtube.PlaylistID(rawURL) != "" {
+			return KindYouTubePlaylist
 		}
 	case "on.soundcloud.com":
 		if strings.Trim(u.Path, "/") != "" {

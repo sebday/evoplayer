@@ -96,6 +96,17 @@ Item {
     property var searchAlbums: []
     property var searchLabels: []
     property int searchGen: 0
+    property bool searchBusy: false
+    property string searchSource: ""
+    property string searchNote: ""
+    property string linkBusyId: ""
+    property string playBusyId: ""
+    property string playNote: ""
+    property int playPct: -1
+    property var playRow: null
+    property string linkNote: ""
+    property int linkPct: -1
+    property var linkRow: null
 
     // An open artist, album, genre, or year page, or the artists / genres directory.
     property var page: null
@@ -296,25 +307,138 @@ Item {
 
     function previewRowForPath(path) {
         var id = discoverPreviewId(path)
-        if (!id)
-            return null
-        var lists = [adoptedRelated, relatedTracks, discoverTracks]
-        for (var n = 0; n < lists.length; n++) {
-            var rows = lists[n] || []
-            for (var i = 0; i < rows.length; i++) {
-                if (rows[i] && String(rows[i].id) === id)
-                    return rows[i]
+        if (id) {
+            var lists = [adoptedRelated, relatedTracks, discoverTracks, searchHits]
+            for (var n = 0; n < lists.length; n++) {
+                var rows = lists[n] || []
+                for (var i = 0; i < rows.length; i++) {
+                    if (rows[i] && String(rows[i].id) === id)
+                        return rows[i]
+                }
             }
+            if (playRow && String(playRow.id || "") === id)
+                return playRow
         }
+        var yt = youtubePreviewID(path)
+        if (!yt)
+            return null
+        var hits = searchHits || []
+        for (var h = 0; h < hits.length; h++) {
+            if (hits[h] && String(hits[h].source || "") === "youtube" && String(hits[h].id || "") === yt)
+                return hits[h]
+        }
+        if (playRow && String(playRow.source || "") === "youtube" && String(playRow.id || "") === yt)
+            return playRow
         return null
     }
 
-    function playingPreviewArt() {
-        var id = discoverPreviewId(trackPath)
-        if (!id)
+    function youtubePreviewID(path) {
+        path = String(path || "")
+        var mark = "/play/"
+        var at = path.lastIndexOf(mark)
+        if (at < 0 || path.slice(-4) !== ".mp3")
             return ""
+        return path.slice(at + mark.length, path.length - 4)
+    }
+
+    function playingPreviewArt() {
         var row = previewRowForPath(trackPath)
-        return row ? soundcloudArtURL(row.artwork) : ""
+        if (!row)
+            return ""
+        return soundcloudArtURL(row.artwork || row.art)
+    }
+
+    function remotePlaying(row) {
+        if (!row)
+            return false
+        var id = String(row.id || "")
+        if (!id)
+            return false
+        var source = String(row.source || "")
+        if (source === "soundcloud")
+            return isPreviewing(id)
+        if (source === "youtube")
+            return trackPath.indexOf("/play/" + id + ".mp3") >= 0
+        return false
+    }
+
+    function rememberPlayRow(row) {
+        playRow = {
+            id: String(row && row.id || ""),
+            source: String(row && row.source || ""),
+            title: String(row && row.title || ""),
+            artist: String(row && row.artist || ""),
+            art: String(row && (row.art || row.artwork) || "")
+        }
+    }
+
+    function fetchBusy() {
+        return String(playBusyId || "") !== "" || String(linkBusyId || "") !== ""
+    }
+
+    function fetchPct() {
+        if (String(playBusyId || "") !== "")
+            return playPct
+        if (String(linkBusyId || "") !== "")
+            return linkPct
+        return -1
+    }
+
+    function fetchTitle() {
+        var row = String(playBusyId || "") !== "" ? playRow : linkRow
+        if (!row)
+            return ""
+        var artist = String(row.artist || "").replace(/^\s+|\s+$/g, "")
+        var title = String(row.title || "").replace(/^\s+|\s+$/g, "")
+        if (artist && title)
+            return artist + " — " + title
+        return title || artist
+    }
+
+    function fetchVerb() {
+        var note = String(playBusyId ? playNote : linkNote).toLowerCase()
+        if (note.indexOf("convert") >= 0)
+            return "converting"
+        if (note.indexOf("tag") >= 0)
+            return "tagging"
+        if (note.indexOf("metadata") >= 0 || note.indexOf("reading") >= 0)
+            return "reading"
+        if (note.indexOf("import") >= 0 || note.indexOf(".mp3") >= 0)
+            return "importing"
+        return "downloading"
+    }
+
+    function fetchLabel() {
+        var head = fetchVerb()
+        var pct = fetchPct()
+        if (pct >= 0)
+            head += " " + pct + "%"
+        var title = fetchTitle()
+        if (title)
+            return head + "  ·  " + title
+        return head
+    }
+
+    function rowFetching(row) {
+        var id = String(row && row.id || "")
+        if (!id)
+            return false
+        return id === String(playBusyId || "") || id === String(linkBusyId || "")
+    }
+
+    function jobPct(progress) {
+        if (!progress)
+            return -1
+        var total = Number(progress.total) || 0
+        var done = Number(progress.done) || 0
+        if (total < 2)
+            return -1
+        var pct = Math.round(100 * done / total)
+        if (pct < 0)
+            return 0
+        if (pct > 100)
+            return 100
+        return pct
     }
 
     function artSource() {
@@ -376,6 +500,20 @@ Item {
             b = b.toLowerCase()
             return a < b ? -1 : (a > b ? 1 : 0)
         })
+        return out
+    }
+
+    function genreChoices() {
+        var rows = (indexCache && indexCache.genre) || []
+        var out = []
+        var seen = {}
+        for (var i = 0; i < rows.length; i++) {
+            var name = String(rows[i] && rows[i].name || "").replace(/^\s+|\s+$/g, "")
+            if (!name || seen[name.toLowerCase()])
+                continue
+            seen[name.toLowerCase()] = true
+            out.push(name)
+        }
         return out
     }
 
@@ -1488,6 +1626,9 @@ Item {
             searchArtists = []
             searchAlbums = []
             searchLabels = []
+            searchSource = ""
+            searchNote = ""
+            searchBusy = false
             searchGen++
             textCapture = false
         }
@@ -2137,6 +2278,10 @@ Item {
             togglePlay()
             return
         }
+        if (listSource() === "search") {
+            playSearchHit(selectedListTrack() || (playlistRows() || [])[0])
+            return
+        }
         playTrackList(playlistRows(), "")
     }
 
@@ -2323,6 +2468,53 @@ Item {
         playPaths(paths, start || (paths[0] || ""))
     }
 
+    function playSearchHit(hit) {
+        if (!hit)
+            return
+        var source = String(hit.source || "")
+        if (hit.path && source !== "youtube" && source !== "soundcloud") {
+            playTrack(hit.path)
+            return
+        }
+        if (source === "youtube" || source === "soundcloud") {
+            if (remotePlaying(hit)) {
+                togglePlay()
+                return
+            }
+            if (hit.path) {
+                playTrack(hit.path)
+                return
+            }
+            var id = String(hit.id || "")
+            if (!id || String(playBusyId || "") === id)
+                return
+            rememberPlayRow(hit)
+            playBusyId = id
+            playNote = "downloading…"
+            playPct = -1
+            err = ""
+            ipc("library.link.play", {
+                source: source,
+                id: id,
+                url: String(hit.url || "")
+            }, function(data) {
+                if (!data || String(data.status || "") !== "running") {
+                    root.playBusyId = ""
+                    root.playNote = ""
+                    root.playPct = -1
+                }
+                root.err = ""
+            }, function() {
+                root.playBusyId = ""
+                root.playNote = ""
+                root.playPct = -1
+            })
+            return
+        }
+        if (hit.path)
+            playTrack(hit.path)
+    }
+
     function playSelected() {
         if (mode === "tags")
             return
@@ -2342,9 +2534,7 @@ Item {
         }
         var q = String(searchQuery || "").replace(/^\s+|\s+$/g, "")
         if (q && (pane === "playlist" || pane === "search")) {
-            var hit = (searchHits || [])[playlistIdx]
-            if (hit && hit.path)
-                playTrack(hit.path)
+            playSearchHit((searchHits || [])[playlistIdx])
             return
         }
         if (pane === "playlist") {
@@ -2437,16 +2627,104 @@ Item {
     }
 
     function applySoundCloudLike(previewPath, data) {
-        var likedNow = !!(data && data.liked)
+        applyLinkLike(data)
         var path = String(data && data.path || "")
-        var id = String(data && data.id || "")
+        if (previewPath && previewPath !== path)
+            patchLiked(previewPath, !!(data && data.liked))
+    }
+
+    function applyLinkLike(data) {
+        if (!data)
+            return
+        var likedNow = !!(data && data.liked)
+        var path = String(data.path || "")
+        var id = String(data.id || "")
         if (path)
             patchLiked(path, likedNow)
-        if (previewPath && previewPath !== path)
-            patchLiked(previewPath, likedNow)
-        if (id)
+        if (id && id !== "0")
             patchLikedPreview(id, likedNow)
+        if (id)
+            patchSearchLink(id, path, likedNow)
         refreshPlaylistCounts()
+    }
+
+    function patchSearchLink(id, path, likedNow) {
+        id = String(id || "")
+        if (!id)
+            return
+        var list = searchHits || []
+        var next = []
+        var changed = false
+        for (var i = 0; i < list.length; i++) {
+            var row = list[i]
+            var source = String(row && row.source || "")
+            if (row && (source === "youtube" || source === "soundcloud") && String(row.id || "") === id) {
+                var patch = { liked: likedNow }
+                if (path)
+                    patch.path = path
+                next.push(Object.assign({}, row, patch))
+                changed = true
+            } else
+                next.push(row)
+        }
+        if (changed)
+            searchHits = next
+    }
+
+    function toggleLikeRow(row) {
+        row = row || {}
+        var source = String(row.source || "")
+        if (!String(row.path || "") && (source === "youtube" || source === "soundcloud")) {
+            likeRemote(row)
+            return
+        }
+        toggleLike(String(row.path || ""))
+    }
+
+    function likeRemote(row) {
+        row = row || {}
+        var id = String(row.id || "")
+        var source = String(row.source || "")
+        if (!id || (source !== "youtube" && source !== "soundcloud"))
+            return
+        if (String(linkBusyId || "") === id)
+            return
+        linkBusyId = id
+        linkRow = {
+            id: id,
+            source: source,
+            title: String(row.title || ""),
+            artist: String(row.artist || "")
+        }
+        linkNote = "downloading…"
+        linkPct = -1
+        ipc("library.link.like", {
+            source: source,
+            id: id,
+            url: String(row.url || ""),
+            artist: String(row.artist || ""),
+            title: String(row.title || ""),
+            like: !row.liked
+        }, function(data) {
+            if (!data) {
+                root.linkBusyId = ""
+                root.linkNote = ""
+                root.linkPct = -1
+                return
+            }
+            if (String(data.status || "") === "running") {
+                root.err = ""
+                return
+            }
+            root.linkBusyId = ""
+            root.linkNote = ""
+            root.linkPct = -1
+            root.applyLinkLike(data)
+        }, function() {
+            root.linkBusyId = ""
+            root.linkNote = ""
+            root.linkPct = -1
+        })
     }
 
     function patchLikedPreview(id, likedNow) {
@@ -2482,6 +2760,11 @@ Item {
 
     function like() {
         if (mode === "queue" && (pane === "playlist" || pane === "search")) {
+            var row = selectedListTrack()
+            if (row && !String(row.path || "") && (row.source === "youtube" || row.source === "soundcloud")) {
+                likeRemote(row)
+                return
+            }
             likeNext(pickedPaths(), 0)
             return
         }
@@ -2803,6 +3086,9 @@ Item {
         searchArtists = []
         searchAlbums = []
         searchLabels = []
+        searchSource = ""
+        searchNote = ""
+        searchBusy = false
         searchGen++
         pane = "playlist"
         textCapture = false
@@ -2817,6 +3103,21 @@ Item {
         searchTimer.restart()
     }
 
+    function isMediaLink(text) {
+        var q = String(text || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+        if (q.indexOf("https://") !== 0 && q.indexOf("http://") !== 0)
+            return false
+        var parts = q.split("/")
+        var host = parts.length > 2 ? parts[2] : ""
+        var colon = host.indexOf(":")
+        if (colon >= 0)
+            host = host.slice(0, colon)
+        if (host.indexOf("www.") === 0)
+            host = host.slice(4)
+        return host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com" || host === "youtu.be"
+            || host === "soundcloud.com" || host === "m.soundcloud.com" || host === "on.soundcloud.com"
+    }
+
     function runSearch() {
         var q = String(searchQuery || "").replace(/^\s+|\s+$/g, "")
         searchGen++
@@ -2826,8 +3127,44 @@ Item {
             searchArtists = []
             searchAlbums = []
             searchLabels = []
+            searchSource = ""
+            searchNote = ""
+            searchBusy = false
             return
         }
+        if (isMediaLink(q)) {
+            searchArtists = []
+            searchAlbums = []
+            searchLabels = []
+            searchHits = []
+            searchSource = ""
+            searchNote = ""
+            searchBusy = true
+            err = ""
+            ipc("library.link.resolve", { url: q }, function(data) {
+                if (gen !== root.searchGen)
+                    return
+                data = data || {}
+                var items = data.tracks || []
+                root.searchBusy = false
+                root.searchHits = items
+                root.searchSource = String(data.source || "")
+                root.searchNote = data.truncated ? "first " + items.length : ""
+                root.err = ""
+                root.selectOnly(0)
+            }, function() {
+                if (gen !== root.searchGen)
+                    return
+                root.searchBusy = false
+                root.searchHits = []
+                root.searchSource = ""
+                root.searchNote = ""
+            })
+            return
+        }
+        searchBusy = false
+        searchSource = ""
+        searchNote = ""
         refreshSearchArtists()
         refreshSearchAlbums()
         refreshSearchLabels()
@@ -4014,36 +4351,67 @@ Item {
             }
             if (name === "download" || name === "download-url") {
                 root.libraryJob = data
-                if (String(data.status || "") === "done" && data.result && data.result.path)
-                    root.applySoundCloudLike("", data.result)
-                if (name === "download" && String(data.status || "") === "done")
-                    root.refreshPlaylistCounts()
+                var jobStatus = String(data.status || "")
+                if (name === "download-url" && root.linkBusyId) {
+                    var likePhase = data.progress && data.progress.phase ? String(data.progress.phase) : ""
+                    if (jobStatus === "running") {
+                        root.linkNote = likePhase || "downloading…"
+                        root.linkPct = root.jobPct(data.progress)
+                    }
+                }
+                if (jobStatus === "done") {
+                    root.linkBusyId = ""
+                    root.linkNote = ""
+                    root.linkPct = -1
+                    if (data.result)
+                        root.applyLinkLike(data.result)
+                    if (name === "download")
+                        root.refreshPlaylistCounts()
+                } else if (jobStatus === "error") {
+                    root.linkBusyId = ""
+                    root.linkNote = ""
+                    root.linkPct = -1
+                    root.err = root.jobError(data)
+                }
                 return
             }
-            if (name !== "discover-preview" && name !== "discover-keep")
+            if (name !== "discover-preview" && name !== "discover-keep" && name !== "link-play")
                 return
             var status = String(data.status || "")
             if (status === "running") {
                 var phase = data.progress && data.progress.phase ? String(data.progress.phase) : ""
-                root.discoverNote = phase || (name === "discover-keep" ? "keeping…" : "previewing…")
+                if (name === "link-play" || root.playBusyId) {
+                    root.playNote = phase || "downloading…"
+                    root.playPct = root.jobPct(data.progress)
+                }
+                if (name !== "link-play")
+                    root.discoverNote = phase || (name === "discover-keep" ? "keeping…" : "previewing…")
                 return
             }
             if (status === "error") {
                 var discoverErr = root.jobError(data)
-                if (name === "discover-preview" && root.playDRMInBrave(discoverErr))
+                root.playBusyId = ""
+                root.playNote = ""
+                root.playPct = -1
+                if ((name === "discover-preview" || name === "link-play") && root.playDRMInBrave(discoverErr))
                     return
-                root.discoverNote = ""
+                if (name !== "link-play")
+                    root.discoverNote = ""
                 root.err = discoverErr
                 return
             }
             if (status === "done") {
+                root.playBusyId = ""
+                root.playNote = ""
+                root.playPct = -1
                 root.err = ""
                 var id = data.result && data.result.id
                 if (name === "discover-keep" && id) {
                     root.markDiscoverKept(id)
                     root.markRelatedKept(id)
                 }
-                root.showDiscoverSeed()
+                if (name !== "link-play")
+                    root.showDiscoverSeed()
             }
         }
     }

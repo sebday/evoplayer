@@ -58,16 +58,58 @@ func VideoID(rawURL string) string {
 	if err != nil {
 		return ""
 	}
-	host := strings.TrimPrefix(strings.ToLower(u.Host), "www.")
-	switch host {
+	return videoID(u)
+}
+
+// PlaylistID returns a YouTube playlist id when the URL is a playlist rather than one video.
+func PlaylistID(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" || VideoID(rawURL) != "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	switch youtubeHost(u) {
+	case "youtube.com", "m.youtube.com", "music.youtube.com":
+		return strings.TrimSpace(u.Query().Get("list"))
+	default:
+		return ""
+	}
+}
+
+func videoID(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	switch youtubeHost(u) {
 	case "youtu.be":
-		return strings.Trim(u.Path, "/")
+		id := strings.Trim(u.Path, "/")
+		if i := strings.IndexByte(id, '/'); i >= 0 {
+			id = id[:i]
+		}
+		return id
 	case "youtube.com", "m.youtube.com", "music.youtube.com":
 		if id := strings.TrimSpace(u.Query().Get("v")); id != "" {
 			return id
 		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) >= 2 {
+			switch parts[0] {
+			case "shorts", "live", "embed", "v":
+				return parts[1]
+			}
+		}
 	}
 	return ""
+}
+
+func youtubeHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Host), "www.")
 }
 
 func defaultGenre(musicConfig string) string {
@@ -109,14 +151,7 @@ func DownloadURLCtx(ctx context.Context, env paths.Env, pageURL string, progress
 	if err != nil {
 		return "", err
 	}
-	artist := info.artist()
-	title := strings.TrimSpace(info.Title)
-	if artist == "" {
-		artist = "YouTube"
-	}
-	if title == "" {
-		title = info.ID
-	}
+	artist, title := taggedNames(info)
 	label := trackLabel(artist, title)
 	if archive.HasYT(info.ID) {
 		report(stage("already downloaded", label), 100)
@@ -180,6 +215,140 @@ func DownloadURLCtx(ctx context.Context, env paths.Env, pageURL string, progress
 		fmt.Fprintf(os.Stderr, "evoplayer: warn: archive write: %v\n", err)
 	}
 	return dest, nil
+}
+
+// PreviewPath is the cached copy used to play a video without importing it.
+func PreviewPath(cacheDir, id string) string {
+	return filepath.Join(cacheDir, "play", id+".mp3")
+}
+
+// SafeID reports whether id can be used as a single cache filename.
+func SafeID(id string) bool {
+	if len(id) < 6 || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// DownloadPreview saves one video into the play cache. It does not import it or mark it downloaded.
+func DownloadPreview(ctx context.Context, cacheDir, pageURL string, progress ProgressFunc) (string, error) {
+	report := func(phase string, pct int) {
+		if progress != nil {
+			progress(phase, pct)
+		}
+	}
+	id := VideoID(pageURL)
+	if !SafeID(id) {
+		return "", fmt.Errorf("youtube: unsupported url")
+	}
+	dir := filepath.Join(cacheDir, "play")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	dest := PreviewPath(cacheDir, id)
+	if st, err := os.Stat(dest); err == nil && !st.IsDir() && st.Size() > 0 {
+		now := time.Now()
+		_ = os.Chtimes(dest, now, now)
+		return dest, nil
+	}
+	bin, err := ytdlp.Bin()
+	if err != nil {
+		return "", fmt.Errorf("youtube: yt-dlp is required")
+	}
+	report("reading metadata", 0)
+	info, browser, err := ytdlpDump(ctx, bin, pageURL)
+	if err != nil {
+		return "", err
+	}
+	if got := strings.TrimSpace(info.ID); SafeID(got) {
+		id = got
+		dest = PreviewPath(cacheDir, id)
+	}
+	artist, title := taggedNames(info)
+	label := trackLabel(artist, title)
+	tmpDir, err := os.MkdirTemp("", "evoplayer-yt-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmpDir)
+	report(stage("downloading", label), 0)
+	raw, err := ytdlpFetch(ctx, bin, pageURL, tmpDir, browser, label, progress)
+	if err != nil {
+		return "", err
+	}
+	report(stage("converting", label), 0)
+	var onConvert func(float64)
+	if progress != nil && info.Duration > 0 {
+		onConvert = func(sec float64) {
+			pct := min(100, int(sec/info.Duration*100))
+			progress(stage(fmt.Sprintf("converting %d%%", pct), label), pct)
+		}
+	}
+	if err := ytdlp.ToMP3(ctx, raw, dest, onConvert); err != nil {
+		os.Remove(dest)
+		return "", fmt.Errorf("youtube: convert to mp3: %w", err)
+	}
+	meta := map[string]string{
+		"artist":  artist,
+		"title":   title,
+		"comment": "source:youtube",
+	}
+	if info.Duration > 0 {
+		meta["duration_ms"] = fmt.Sprintf("%.0f", info.Duration*1000)
+	}
+	picture, mime := fetchThumbnail(info)
+	if err := tags.EmbedMP3(dest, meta, picture, mime); err != nil {
+		fmt.Fprintf(os.Stderr, "evoplayer: warn: youtube tag embed: %v\n", err)
+	}
+	prunePlayDir(dir, 8)
+	return dest, nil
+}
+
+func prunePlayDir(dir string, keep int) {
+	if keep < 1 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path string
+		mod  time.Time
+	}
+	var files []item
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".mp3") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, item{path: filepath.Join(dir, entry.Name()), mod: info.ModTime()})
+	}
+	if len(files) <= keep {
+		return
+	}
+	for i := 1; i < len(files); i++ {
+		cur := files[i]
+		j := i
+		for j > 0 && files[j-1].mod.Before(cur.mod) {
+			files[j] = files[j-1]
+			j--
+		}
+		files[j] = cur
+	}
+	for _, file := range files[keep:] {
+		_ = os.Remove(file.path)
+	}
 }
 
 func (info ytdlpInfo) artist() string {

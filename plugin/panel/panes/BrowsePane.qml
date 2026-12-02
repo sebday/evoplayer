@@ -324,7 +324,7 @@ Item {
 
         Item {
             id: tabs
-            width: parent.width - searchSlot.width - transport.width - bar.spacing * 2
+            width: Math.max(0, parent.width - searchSlot.width - transport.width - fetchSlot.width - bar.spacing * (fetchSlot.visible ? 3 : 2))
             height: parent.height
             clip: true
 
@@ -409,6 +409,55 @@ Item {
                         }
                     }
                 }
+            }
+        }
+
+        Item {
+            id: fetchSlot
+            visible: view.fetchBusy()
+            width: visible ? Math.min(340, Math.max(180, bar.width * 0.32)) : 0
+            height: parent.height
+
+            Rectangle {
+                id: fetchPill
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width
+                height: 32
+                radius: height / 2
+                color: Theme.foregroundFaint
+                clip: true
+
+                Rectangle {
+                    height: parent.height
+                    width: view.fetchPct() >= 0 ? parent.width * view.fetchPct() / 100 : parent.width * 0.34
+                    x: view.fetchPct() >= 0 ? 0 : (fetchSlide.travel * (parent.width + width) - width)
+                    color: Theme.withOpacity(Theme.good, 0.28)
+                }
+
+                Text {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    verticalAlignment: Text.AlignVCenter
+                    textFormat: Text.PlainText
+                    text: view.fetchLabel()
+                    elide: Text.ElideRight
+                    color: Theme.foreground
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeS
+                }
+            }
+
+            NumberAnimation {
+                id: fetchSlide
+                property real travel: 0
+                target: fetchSlide
+                property: "travel"
+                from: 0
+                to: 1
+                duration: 1400
+                loops: Animation.Infinite
+                running: fetchSlot.visible && view.fetchPct() < 0
             }
         }
 

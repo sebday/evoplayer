@@ -138,6 +138,11 @@ func resolveSeed(client *Client, seed Seed) (*Track, string, string, error) {
 	return track, artist, title, err
 }
 
+// TrackArtwork is the image URL shown for a SoundCloud track.
+func TrackArtwork(track Track) string {
+	return artworkThumb(track)
+}
+
 func artworkThumb(track Track) string {
 	raw := strings.TrimSpace(track.ArtworkURL)
 	if raw == "" {

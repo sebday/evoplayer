@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import "../compat"
 import "../widgets"
@@ -45,6 +46,23 @@ Item {
         if (n >= list.length)
             n = list.length - 1
         list[n].grab()
+        Qt.callLater(function() { editor.revealField(list[n]) })
+    }
+
+    function revealField(item) {
+        if (!item)
+            return
+        var y = item.y
+        var bottom = y + item.height
+        var top = formScroll.contentY
+        var viewBottom = top + formScroll.height
+        if (y >= top && bottom <= viewBottom)
+            return
+        var maxY = Math.max(0, formScroll.contentHeight - formScroll.height)
+        if (y < top)
+            formScroll.contentY = Math.max(0, Math.min(maxY, y))
+        else
+            formScroll.contentY = Math.max(0, Math.min(maxY, bottom - formScroll.height))
     }
 
     readonly property bool showArt: view.tagField === "" && !view.tagMany && !view.tagAlbumEdit
@@ -62,11 +80,10 @@ Item {
     Rectangle {
         id: card
         width: Math.min(editor.showArt ? 780 : 440, parent.width - 32)
-        height: editor.showArt
-            ? Math.min(parent.height - 40, Math.max(form.implicitHeight + 36, 520))
-            : form.implicitHeight + 36
+        height: Math.min(parent.height - 40, Math.max(editor.showArt ? 520 : 0, form.implicitHeight + 36))
         anchors.centerIn: parent
         radius: 14
+        clip: true
         color: Theme.overlaySurface
         border.width: 1
         border.color: Theme.foregroundFaint
@@ -84,10 +101,42 @@ Item {
             anchors.margins: 18
             spacing: 18
 
+            Flickable {
+                id: formScroll
+                width: editor.showArt ? Math.min(340, Math.max(0, body.width * 0.46)) : body.width
+                height: body.height
+                contentWidth: width
+                contentHeight: form.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
+
+                ScrollBar.vertical: ScrollBar {
+                    id: formBar
+                    policy: ScrollBar.AsNeeded
+                    implicitWidth: 7
+                    leftPadding: 3
+                    rightPadding: 1
+                    minimumSize: 0.06
+                    contentItem: Rectangle {
+                        implicitWidth: 3
+                        radius: width / 2
+                        color: Theme.muted
+                        opacity: formBar.active || formBar.hovered ? 0.9 : 0.35
+                    }
+                    background: Item {}
+                }
+
             Column {
                 id: form
-                width: editor.showArt ? Math.min(340, body.width * 0.46) : body.width
+                width: Math.max(0, formScroll.width - 12)
                 spacing: 14
+                onImplicitHeightChanged: {
+                    var list = editor.fields()
+                    var i = editor.view.tagFocus
+                    if (i >= 0 && i < list.length && list[i].picksOpen)
+                        editor.revealField(list[i])
+                }
 
             Text {
                 width: parent.width - 28
@@ -152,6 +201,8 @@ Item {
                 id: genreField
                 visible: editor.view.tagField === "" && !editor.view.tagMany
                 label: "genre"
+                suggest: true
+                choiceKind: "genre"
                 index: editor.view.tagAlbumEdit ? 2 : 4
                 view: editor.view
                 value: editor.view.tagGenre
@@ -280,10 +331,11 @@ Item {
                 }
             }
             }
+            }
 
             ArtPickerOverlay {
                 visible: editor.showArt
-                width: editor.showArt ? body.width - form.width - body.spacing : 0
+                width: editor.showArt ? Math.max(0, body.width - formScroll.width - body.spacing) : 0
                 height: body.height
                 view: editor.view
             }
@@ -321,6 +373,7 @@ Item {
         property int index: 0
         property string value: ""
         property bool suggest: false
+        property string choiceKind: "tags"
         property bool syncing: false
         property bool picksOpen: false
         property var view: null
@@ -338,7 +391,21 @@ Item {
         }
 
         function suggestChoices() {
-            if (!suggest || !view || !view.tagChoices)
+            if (!suggest || !view)
+                return []
+            if (choiceKind === "genre") {
+                if (!view.genreChoices)
+                    return []
+                var current = String(input.text || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+                var genres = view.genreChoices()
+                var genreOut = []
+                for (var g = 0; g < genres.length; g++) {
+                    if (String(genres[g] || "").toLowerCase() !== current)
+                        genreOut.push(genres[g])
+                }
+                return genreOut
+            }
+            if (!view.tagChoices)
                 return []
             var have = chosenKeys()
             var all = view.tagChoices()
@@ -352,7 +419,18 @@ Item {
 
         function addTag(name) {
             name = String(name || "").replace(/^\s+|\s+$/g, "")
-            if (!name || chosenKeys()[name.toLowerCase()])
+            if (!name)
+                return
+            if (choiceKind === "genre") {
+                syncing = true
+                input.text = name
+                syncing = false
+                edited(name)
+                picksOpen = false
+                input.forceActiveFocus()
+                return
+            }
+            if (chosenKeys()[name.toLowerCase()])
                 return
             var parts = String(input.text || "").split(/[;,]/)
             var kept = []
@@ -413,6 +491,8 @@ Item {
                     parent.parent.view.textCapture = activeFocus
                     if (activeFocus) {
                         parent.parent.picksOpen = true
+                        if (parent.parent.choiceKind === "genre" && parent.parent.view.prefetchIndex)
+                            parent.parent.view.prefetchIndex("genre")
                         parent.parent.view.artPicking = false
                         parent.parent.view.artQueryFocus = false
                         parent.parent.view.tagFocus = parent.parent.index
@@ -439,8 +519,9 @@ Item {
 
             readonly property var picks: {
                 var listed = field.view ? field.view.playlists : null
+                var genres = field.view ? field.view.indexCache : null
                 var typed = input.text
-                return listed !== undefined && typed !== undefined ? field.suggestChoices() : []
+                return listed !== undefined && genres !== undefined && typed !== undefined ? field.suggestChoices() : []
             }
 
             MouseArea {
@@ -523,6 +604,7 @@ Item {
         target: view
         function onModeChanged() {
             editor.confirmDelete = false
+            formScroll.contentY = 0
             if (view.mode === "tags")
                 Qt.callLater(function() { editor.focusIndex(view.tagFocus) })
         }

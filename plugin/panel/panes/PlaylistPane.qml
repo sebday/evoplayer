@@ -420,12 +420,13 @@ Item {
             anchors.bottom: parent.bottom
             visible: pane.showLibrary && !view.indexPage() && view.listSource() !== "lists"
             clip: true
+            interactive: view.mode !== "tags"
             boundsBehavior: Flickable.StopAtBounds
             highlightMoveDuration: 0
             highlightFollowsCurrentItem: false
             ScrollBar.vertical: ThinScrollBar {
                 parent: list.parent
-                visible: list.visible
+                visible: list.visible && view.mode !== "tags"
                 anchors.top: list.top
                 anchors.bottom: list.bottom
                 anchors.left: list.right
@@ -440,6 +441,7 @@ Item {
 
             WheelHandler {
                 blocking: true
+                enabled: view.mode !== "tags"
                 onWheel: function(event) {
                     var dy = event.pixelDelta.y
                     if (dy)
@@ -490,7 +492,16 @@ Item {
                     bottomPadding: 6
                     leftPadding: 8
                     textFormat: Text.PlainText
-                    text: "Tracks"
+                    text: {
+                        var title = "Tracks"
+                        if (view.searchSource === "youtube")
+                            title = "YouTube"
+                        else if (view.searchSource === "soundcloud")
+                            title = "SoundCloud"
+                        if (view.searchNote)
+                            return title + "  ·  " + view.searchNote
+                        return title
+                    }
                     color: Theme.withOpacity(Theme.foreground, 0.38)
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontSizeS
@@ -520,7 +531,7 @@ Item {
                         anchors.centerIn: parent
                         textFormat: Text.PlainText
                         visible: list.count === 0 && !parent.searchSections
-                        text: view.pageBusy ? "loading…"
+                        text: view.searchBusy || view.pageBusy ? "loading…"
                             : (view.listSource() === "search" ? "no matches" : "no tracks")
                         color: Theme.muted
                         font.family: Theme.fontFamily
@@ -760,7 +771,8 @@ Item {
                     border.color: Theme.good
                 }
 
-                readonly property bool playing: String(modelData.path || "") !== "" && String(modelData.path) === view.trackPath
+                readonly property bool playing: (String(modelData.path || "") !== "" && String(modelData.path) === view.trackPath) || view.remotePlaying(modelData)
+                readonly property bool fetching: view.rowFetching(modelData)
                 readonly property bool filled: playing
                 readonly property bool hovered: rowHover.hovered
                 readonly property color ink: filled ? Theme.background : Theme.foreground
@@ -789,6 +801,10 @@ Item {
                     acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                     preventStealing: list.canReorder
                     onWheel: function(wheel) {
+                        if (view.mode === "tags") {
+                            wheel.accepted = true
+                            return
+                        }
                         var dy = wheel.pixelDelta.y
                         if (!dy)
                             dy = wheel.angleDelta.y / 8
@@ -919,7 +935,37 @@ Item {
                         anchors.bottom: parent.bottom
                         height: 1
                         color: Theme.foregroundGhost
-                        visible: !row.filled && !row.hovered
+                        visible: !row.filled && !row.hovered && !row.fetching
+                    }
+
+                    Rectangle {
+                        id: fetchTrack
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 2
+                        visible: row.fetching
+                        color: Theme.withOpacity(Theme.good, 0.18)
+                        clip: true
+
+                        Rectangle {
+                            height: parent.height
+                            color: Theme.good
+                            width: view.fetchPct() >= 0 ? parent.width * view.fetchPct() / 100 : parent.width * 0.28
+                            x: view.fetchPct() >= 0 ? 0 : (rowFetchSlide.travel * (parent.width + width) - width)
+                        }
+                    }
+
+                    NumberAnimation {
+                        id: rowFetchSlide
+                        property real travel: 0
+                        target: rowFetchSlide
+                        property: "travel"
+                        from: 0
+                        to: 1
+                        duration: 1400
+                        loops: Animation.Infinite
+                        running: fetchTrack.visible && view.fetchPct() < 0
                     }
 
                     Cover {
@@ -1094,18 +1140,19 @@ Item {
                             width: pane.timeCol
                             horizontalAlignment: Text.AlignRight
                             textFormat: Text.PlainText
-                            text: view.trackClock(modelData)
-                            color: row.filled ? Theme.background : Theme.withOpacity(Theme.foreground, 0.75)
+                            text: row.fetching ? (view.fetchPct() >= 0 ? view.fetchPct() + "%" : "…") : view.trackClock(modelData)
+                            color: row.fetching ? Theme.good : (row.filled ? Theme.background : Theme.withOpacity(Theme.foreground, 0.75))
                             font.family: Theme.fontFamily
                             font.pointSize: pane.metaPt
                         }
 
                         Text {
+                            readonly property bool linkBusy: String(view.linkBusyId || "") !== "" && String(view.linkBusyId) === String(modelData.id || "")
                             anchors.verticalCenter: parent.verticalCenter
                             textFormat: Text.PlainText
                             width: pane.heartCol
                             horizontalAlignment: Text.AlignHCenter
-                            text: modelData.liked || row.hovered ? "♥" : ""
+                            text: linkBusy ? "…" : (modelData.liked || row.hovered ? "♥" : "")
                             color: modelData.liked ? Theme.liked : (row.filled ? Theme.background : Theme.muted)
                             font.family: Theme.fontFamily
                             font.pointSize: pane.termPt
@@ -1113,9 +1160,9 @@ Item {
                             MouseArea {
                                 anchors.fill: parent
                                 anchors.margins: -4
-                                enabled: row.hovered || !!modelData.liked
+                                enabled: parent.linkBusy || row.hovered || !!modelData.liked
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: view.toggleLike(String(modelData.path || ""))
+                                onClicked: view.toggleLikeRow(modelData)
                             }
                         }
                     }
