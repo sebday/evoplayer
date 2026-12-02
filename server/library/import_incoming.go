@@ -151,6 +151,7 @@ func RunImportCtx(ctx context.Context, env Env, rep jobs.Reporter) error {
 		item := trackFromProbe(dest, genre, probed)
 		item.Label = ""
 		item.Tags = nil
+		item.Art, item.Waveform = adoptImportedArt(env, src, dest)
 		if err := upsertTrack(tx, env, item, st.ModTime().UnixNano(), st.Size()); err != nil {
 			_ = tx.Rollback()
 			return err
@@ -336,6 +337,21 @@ func capitaliseFirst(name string) string {
 		return name
 	}
 	return strings.ToUpper(name[:1]) + name[1:]
+}
+
+// adoptImportedArt keeps the cover and waveform that were cached for the
+// incoming file, then extracts an embedded cover when that cache is missing.
+func adoptImportedArt(env Env, from, to string) (string, string) {
+	art, wave := moveTrackSidecars(env, from, to)
+	if art == "" {
+		if got, _, err := EnsureArt(env, to); err == nil {
+			art = got
+		}
+	}
+	if art != "" {
+		_, _ = EnsureThumb(env, art)
+	}
+	return art, wave
 }
 
 // ImportBasename is the filename import uses for an artist and title.

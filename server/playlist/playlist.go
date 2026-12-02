@@ -438,7 +438,10 @@ func tracksPageFromDB(env Env, db *sql.DB, name string, offset, limit int) (Trac
 	default:
 		if paths, err := library.LikedPathsForGenreTag(db, name); err != nil {
 			return TracksPage{}, true, err
-		} else if len(paths) > 0 {
+		} else if len(paths) > 0 || genrePlaylistFile(env, name) {
+			if len(paths) == 0 {
+				_ = writeGenreM3U(env, name)
+			}
 			paths, err = orderedPaths(env, name, paths)
 			if err != nil {
 				return TracksPage{}, true, err

@@ -50,6 +50,10 @@ func TestLikedGenrePlaylists(t *testing.T) {
 	if len(liquidPaths) != 1 || liquidPaths[0] != liquid.Path {
 		t.Fatalf("liquid paths = %v", liquidPaths)
 	}
+	got := DistinctGenres(db, []string{liquid.Path, jungle.Path, unliked.Path})
+	if len(got) != 2 || got[0] != "Liquid" || got[1] != "Jungle" {
+		t.Fatalf("distinct genres = %v", got)
+	}
 }
 
 func TestLikedTagPlaylists(t *testing.T) {

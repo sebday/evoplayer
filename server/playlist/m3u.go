@@ -92,15 +92,58 @@ func writeGenreM3U(env Env, genre string) error {
 		_ = os.Remove(out)
 		return nil
 	}
-	return writeM3U(out, paths)
+	return writeMarkedM3U(out, paths, "genre")
+}
+
+// SyncGenreLists rewrites the generated lists for these genre tags.
+// An empty list removes the file so a stale copy cannot keep the old tracks.
+func SyncGenreLists(env Env, names ...string) {
+	seen := map[string]struct{}{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		_ = writeGenreM3U(env, name)
+	}
+}
+
+func genrePlaylistFile(env Env, name string) bool {
+	f, err := os.Open(filepath.Join(env.PlaylistDir, name+".m3u"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return false
+	}
+	if strings.TrimSpace(sc.Text()) != "#EXTM3U" {
+		return false
+	}
+	if !sc.Scan() {
+		return false
+	}
+	return strings.TrimSpace(sc.Text()) == "#EVOPLAYER:genre"
 }
 
 func writeM3U(path string, paths []string) error {
+	return writeMarkedM3U(path, paths, "")
+}
+
+func writeMarkedM3U(path string, paths []string, mark string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	var b strings.Builder
 	b.WriteString("#EXTM3U\n")
+	if mark != "" {
+		b.WriteString("#EVOPLAYER:" + mark + "\n")
+	}
 	for _, p := range paths {
 		b.WriteString(p + "\n")
 	}

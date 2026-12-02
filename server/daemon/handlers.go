@@ -274,6 +274,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		libEnv := library.EnvFrom(d.env())
+		before, _ := library.ReadTrackTags(p.Path)
 		row, err := library.UpdateTrackTags(libEnv, p.Path, library.TrackTagsPatch{
 			Title:  p.Title,
 			Artist: p.Artist,
@@ -287,6 +288,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		status.InvalidateMeta(p.Path)
+		d.syncTrackGenres([]string{p.Path}, before.Genre)
 		if snap := d.Actor.Snapshot(); snap.Path == p.Path {
 			d.broadcastStateFull()
 		}
@@ -336,6 +338,10 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		libEnv := library.EnvFrom(d.env())
+		var previous []string
+		if album.Genre != nil {
+			previous = d.trackGenres(album.Paths)
+		}
 		n, err := library.UpdateAlbumTags(libEnv, album.Paths, library.AlbumTagPatch{
 			Album: album.Album,
 			Year:  album.Year,
@@ -345,6 +351,9 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 		})
 		if err != nil {
 			return nil, err
+		}
+		if album.Genre != nil {
+			d.syncTrackGenres(album.Paths, previous...)
 		}
 		d.invalidatePaths(album.Paths)
 		return map[string]any{"updated": n}, nil
@@ -388,6 +397,10 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		libEnv := library.EnvFrom(d.env())
+		var previous []string
+		if one.Field == "genre" {
+			previous = d.trackGenres(one.Paths)
+		}
 		var n int
 		var err error
 		if one.Tags != nil && (one.Field == "artist" || one.Field == "album") {
@@ -397,6 +410,9 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if one.Field == "genre" {
+			d.syncTrackGenres(one.Paths, previous...)
 		}
 		d.invalidatePaths(one.Paths)
 		return map[string]any{"updated": n}, nil
@@ -515,6 +531,20 @@ func (d *Daemon) invalidatePaths(paths []string) {
 			d.broadcastStateFull()
 		}
 	}
+}
+
+func (d *Daemon) trackGenres(paths []string) []string {
+	db, err := library.EnsureDB(library.EnvFrom(d.env()))
+	if err != nil {
+		return nil
+	}
+	return library.DistinctGenres(db, paths)
+}
+
+func (d *Daemon) syncTrackGenres(paths []string, previous ...string) {
+	names := append([]string{}, previous...)
+	names = append(names, d.trackGenres(paths)...)
+	playlist.SyncGenreLists(playlist.EnvFrom(d.env()), names...)
 }
 
 func wrapJobErr(err error) error {

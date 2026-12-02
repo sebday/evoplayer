@@ -86,6 +86,36 @@ ORDER BY name`)
 	return out, rows.Err()
 }
 
+// DistinctGenres returns the genre tags currently stored for paths.
+func DistinctGenres(db *sql.DB, paths []string) []string {
+	if db == nil || !Ready(db) || len(paths) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, path := range paths {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
+		}
+		var genre string
+		err := db.QueryRow(`SELECT replace(trim(COALESCE(genre,'')), char(0), '') FROM tracks WHERE path=?`, path).Scan(&genre)
+		if err != nil {
+			continue
+		}
+		genre = strings.TrimSpace(genre)
+		if genre == "" {
+			continue
+		}
+		if _, ok := seen[genre]; ok {
+			continue
+		}
+		seen[genre] = struct{}{}
+		out = append(out, genre)
+	}
+	return out
+}
+
 // LikedPathsForGenreTag returns liked tracks whose genre tag is name.
 func LikedPathsForGenreTag(db *sql.DB, name string) ([]string, error) {
 	return likedPathsForColumn(db, "genre", name)

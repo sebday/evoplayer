@@ -1870,11 +1870,13 @@ Item {
             loadIncoming()
             return
         }
+        loadPlaylistIndex()
         if (entityPage())
             reloadPage()
+        else if (shownPlaylist && shownPlaylist !== "current")
+            reloadShownPlaylist()
         else
             showNowPlaying()
-        loadPlaylistIndex()
     }
 
     function indexCount(kind) {
@@ -2351,6 +2353,10 @@ Item {
             root.shownTracks = items
             if (playlist && playlist.restoreActiveScroll)
                 playlist.restoreActiveScroll()
+        }, function() {
+            if (gen !== root.shownGen || root.shownPlaylist !== name)
+                return
+            root.clearShownPlaylist()
         })
         endViewChange()
     }
@@ -2408,7 +2414,7 @@ Item {
             sidebar = nextRows
     }
 
-    function loadPlaylistItems(name, done) {
+    function loadPlaylistItems(name, done, failed) {
         ipc("library.playlist.tracks", { name: name, offset: 0, limit: 500 }, function(data) {
             data = data || {}
             var items = data.items || []
@@ -2423,7 +2429,7 @@ Item {
             }
             root.patchPlaylistCount(name, total)
             done(items)
-        })
+        }, failed)
     }
 
     function playBrowseAt(index) {
@@ -2804,6 +2810,10 @@ Item {
             root.reorderScroll = scroll
             root.shownTracks = items
             root.playlistIdx = next
+        }, function() {
+            if (gen !== root.shownGen || root.shownPlaylist !== name)
+                return
+            root.clearShownPlaylist()
         })
     }
 
