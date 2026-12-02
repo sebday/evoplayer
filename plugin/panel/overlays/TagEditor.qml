@@ -111,6 +111,7 @@ Item {
                 ScrollBar.vertical: ScrollBar {
                     id: formBar
                     policy: ScrollBar.AsNeeded
+                    visible: formScroll.contentHeight > formScroll.height + 1
                     implicitWidth: 7
                     leftPadding: 3
                     rightPadding: 1
