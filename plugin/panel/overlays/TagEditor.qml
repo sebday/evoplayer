@@ -35,7 +35,7 @@ Item {
             return [albumField, yearField, genreField, labelField, tagsField]
         if (editor.view.tagMany)
             return [albumField, yearField]
-        return [titleField, artistField, albumField, yearField, genreField, labelField, tagsField]
+        return [titleField, artistField, albumField, labelField, yearField, genreField, tagsField]
     }
 
     function focusIndex(i) {
@@ -52,7 +52,7 @@ Item {
     function revealField(item) {
         if (!item)
             return
-        var y = item.y
+        var y = item.mapToItem(form, 0, 0).y
         var bottom = y + item.height
         var top = formScroll.contentY
         var viewBottom = top + formScroll.height
@@ -66,6 +66,7 @@ Item {
     }
 
     readonly property bool showArt: view.tagField === "" && !view.tagMany && !view.tagAlbumEdit
+    readonly property bool showMeta: view.tagField === "" || view.tagField === "artist" || view.tagField === "album"
 
     Rectangle {
         anchors.fill: parent
@@ -79,8 +80,8 @@ Item {
 
     Rectangle {
         id: card
-        width: Math.min(editor.showArt ? 780 : 440, parent.width - 32)
-        height: Math.min(parent.height - 40, Math.max(editor.showArt ? 520 : 0, form.implicitHeight + 36))
+        width: Math.min(editor.showArt ? 680 : 440, parent.width - 32)
+        height: Math.min(parent.height - 40, form.implicitHeight + 36)
         anchors.centerIn: parent
         radius: 14
         clip: true
@@ -92,21 +93,18 @@ Item {
             anchors.fill: parent
         }
 
-        Row {
-            id: body
+        Flickable {
+            id: formScroll
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.bottom: parent.bottom
-            anchors.margins: 18
-            spacing: 18
-
-            Flickable {
-                id: formScroll
-                width: editor.showArt ? Math.min(340, Math.max(0, body.width * 0.46)) : body.width
-                height: body.height
-                contentWidth: width
-                contentHeight: form.implicitHeight
+            anchors.leftMargin: 18
+            anchors.rightMargin: 36
+            anchors.topMargin: 16
+            anchors.bottomMargin: 16
+            contentWidth: width
+            contentHeight: form.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 flickableDirection: Flickable.VerticalFlick
@@ -138,94 +136,140 @@ Item {
                         editor.revealField(list[i])
                 }
 
-            Text {
-                width: parent.width - 28
-                visible: editor.view.tagField !== "" || editor.view.tagMany || editor.view.tagAlbumEdit
-                textFormat: Text.PlainText
-                text: editor.heading()
-                color: Theme.foreground
-                font.family: Theme.fontFamily
-                font.bold: true
-                font.pixelSize: Theme.fontSizeL
-                elide: Text.ElideRight
-                wrapMode: Text.Wrap
-                maximumLineCount: 2
-            }
+            Item {
+                id: split
+                width: parent.width
+                height: Math.max(mainCol.implicitHeight, metaCol.implicitHeight)
 
-            TagField {
-                id: fieldOnly
-                visible: editor.view.tagField !== ""
-                label: editor.view.tagField
-                index: 0
-                view: editor.view
-                value: editor.view.tagFieldValue
-                onEdited: function(text) { if (editor.view.tagFieldValue !== text) editor.view.tagFieldValue = text }
-            }
-            TagField {
-                id: titleField
-                visible: editor.view.tagField === "" && !editor.view.tagMany && !editor.view.tagAlbumEdit
-                label: "title"
-                index: 0
-                view: editor.view
-                value: editor.view.tagTitle
-                onEdited: function(text) { if (editor.view.tagTitle !== text) editor.view.tagTitle = text }
-            }
-            TagField {
-                id: artistField
-                visible: editor.view.tagField === "" && !editor.view.tagMany && !editor.view.tagAlbumEdit
-                label: "artist"
-                index: 1
-                view: editor.view
-                value: editor.view.tagArtist
-                onEdited: function(text) { if (editor.view.tagArtist !== text) editor.view.tagArtist = text }
-            }
-            TagField {
-                id: albumField
-                visible: editor.view.tagField === ""
-                label: "album"
-                index: editor.view.tagAlbumEdit ? 0 : (editor.view.tagMany ? 0 : 2)
-                view: editor.view
-                value: editor.view.tagAlbum
-                onEdited: function(text) { if (editor.view.tagAlbum !== text) editor.view.tagAlbum = text }
-            }
-            TagField {
-                id: yearField
-                visible: editor.view.tagField === ""
-                label: "year"
-                index: editor.view.tagAlbumEdit ? 1 : (editor.view.tagMany ? 1 : 3)
-                view: editor.view
-                value: editor.view.tagYear
-                onEdited: function(text) { if (editor.view.tagYear !== text) editor.view.tagYear = text }
-            }
-            TagField {
-                id: genreField
-                visible: editor.view.tagField === "" && !editor.view.tagMany
-                label: "genre"
-                suggest: true
-                choiceKind: "genre"
-                index: editor.view.tagAlbumEdit ? 2 : 4
-                view: editor.view
-                value: editor.view.tagGenre
-                onEdited: function(text) { if (editor.view.tagGenre !== text) editor.view.tagGenre = text }
-            }
-            TagField {
-                id: labelField
-                visible: editor.view.tagField === "" && !editor.view.tagMany
-                label: "label"
-                index: editor.view.tagAlbumEdit ? 3 : 5
-                view: editor.view
-                value: editor.view.tagLabel
-                onEdited: function(text) { if (editor.view.tagLabel !== text) editor.view.tagLabel = text }
-            }
-            TagField {
-                id: tagsField
-                visible: editor.view.tagField === "artist" || editor.view.tagField === "album" || (editor.view.tagField === "" && !editor.view.tagMany)
-                label: "tags"
-                suggest: true
-                index: editor.view.tagAlbumEdit ? 4 : ((editor.view.tagField === "artist" || editor.view.tagField === "album") ? 1 : 6)
-                view: editor.view
-                value: editor.view.tagTags
-                onEdited: function(text) { if (editor.view.tagTags !== text) editor.view.tagTags = text }
+                Column {
+                    id: mainCol
+                    width: editor.showMeta ? parent.width - metaCol.width - 18 : parent.width
+                    spacing: 14
+
+                    Row {
+                        id: identity
+                        visible: editor.showArt
+                        width: parent.width
+                        spacing: 14
+
+                        ArtPickerOverlay {
+                            width: 132
+                            height: 132
+                            view: editor.view
+                        }
+
+                        Column {
+                            id: identityFields
+                            width: Math.max(0, identity.width - 132 - identity.spacing)
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 14
+
+                            TagField {
+                                id: titleField
+                                visible: editor.showArt
+                                label: "title"
+                                index: 0
+                                view: editor.view
+                                value: editor.view.tagTitle
+                                onEdited: function(text) { if (editor.view.tagTitle !== text) editor.view.tagTitle = text }
+                            }
+                            TagField {
+                                id: artistField
+                                visible: editor.showArt
+                                label: "artist"
+                                index: 1
+                                view: editor.view
+                                value: editor.view.tagArtist
+                                onEdited: function(text) { if (editor.view.tagArtist !== text) editor.view.tagArtist = text }
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: editor.view.tagField !== "" || editor.view.tagMany || editor.view.tagAlbumEdit
+                        textFormat: Text.PlainText
+                        text: editor.heading()
+                        color: Theme.foreground
+                        font.family: Theme.fontFamily
+                        font.bold: true
+                        font.pixelSize: Theme.fontSizeL
+                        elide: Text.ElideRight
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
+                    }
+
+                    TagField {
+                        id: fieldOnly
+                        visible: editor.view.tagField !== ""
+                        label: editor.view.tagField
+                        index: 0
+                        view: editor.view
+                        value: editor.view.tagFieldValue
+                        onEdited: function(text) { if (editor.view.tagFieldValue !== text) editor.view.tagFieldValue = text }
+                    }
+                    TagField {
+                        id: albumField
+                        visible: editor.view.tagField === ""
+                        label: "album"
+                        index: editor.view.tagAlbumEdit ? 0 : (editor.view.tagMany ? 0 : 2)
+                        view: editor.view
+                        value: editor.view.tagAlbum
+                        onEdited: function(text) { if (editor.view.tagAlbum !== text) editor.view.tagAlbum = text }
+                    }
+                    TagField {
+                        id: labelField
+                        visible: editor.view.tagField === "" && !editor.view.tagMany
+                        label: "label"
+                        index: editor.view.tagAlbumEdit ? 3 : 3
+                        view: editor.view
+                        value: editor.view.tagLabel
+                        onEdited: function(text) { if (editor.view.tagLabel !== text) editor.view.tagLabel = text }
+                    }
+                }
+
+                Column {
+                    id: metaCol
+                    anchors.right: parent.right
+                    width: editor.showMeta ? 210 : 0
+                    visible: editor.showMeta
+                    spacing: 12
+
+                    TagField {
+                        id: yearField
+                        visible: editor.view.tagField === ""
+                        pill: true
+                        label: "year"
+                        choiceKind: "year"
+                        index: editor.view.tagAlbumEdit ? 1 : (editor.view.tagMany ? 1 : 4)
+                        view: editor.view
+                        value: editor.view.tagYear
+                        onEdited: function(text) { if (editor.view.tagYear !== text) editor.view.tagYear = text }
+                    }
+                    TagField {
+                        id: genreField
+                        visible: editor.view.tagField === "" && !editor.view.tagMany
+                        pill: true
+                        label: "genre"
+                        suggest: true
+                        choiceKind: "genre"
+                        index: editor.view.tagAlbumEdit ? 2 : 5
+                        view: editor.view
+                        value: editor.view.tagGenre
+                        onEdited: function(text) { if (editor.view.tagGenre !== text) editor.view.tagGenre = text }
+                    }
+                    TagField {
+                        id: tagsField
+                        visible: editor.view.tagField === "artist" || editor.view.tagField === "album" || (editor.view.tagField === "" && !editor.view.tagMany)
+                        pill: true
+                        label: "tag"
+                        suggest: true
+                        index: editor.view.tagAlbumEdit ? 4 : ((editor.view.tagField === "artist" || editor.view.tagField === "album") ? 1 : 6)
+                        view: editor.view
+                        value: editor.view.tagTags
+                        onEdited: function(text) { if (editor.view.tagTags !== text) editor.view.tagTags = text }
+                    }
+                }
             }
             Row {
                 width: parent.width
@@ -331,14 +375,6 @@ Item {
                 }
             }
             }
-            }
-
-            ArtPickerOverlay {
-                visible: editor.showArt
-                width: editor.showArt ? Math.max(0, body.width - formScroll.width - body.spacing) : 0
-                height: body.height
-                view: editor.view
-            }
         }
 
         Text {
@@ -373,14 +409,28 @@ Item {
         property int index: 0
         property string value: ""
         property bool suggest: false
+        property bool pill: false
+        property bool pillOpen: false
+        property int pillIndex: -1
         property string choiceKind: "tags"
         property bool syncing: false
         property bool picksOpen: false
         property var view: null
         signal edited(string text)
 
+        function tokens() {
+            var parts = String(value || "").split(/[;,]/)
+            var out = []
+            for (var i = 0; i < parts.length; i++) {
+                var name = parts[i].replace(/^\s+|\s+$/g, "")
+                if (name)
+                    out.push(name)
+            }
+            return out
+        }
+
         function chosenKeys() {
-            var parts = String(input.text || "").split(/[;,]/)
+            var parts = String((pill && choiceKind === "tags") ? tokens().concat(pillOpen ? [input.text] : []).join(";") : input.text).split(/[;,]/)
             var keys = {}
             for (var i = 0; i < parts.length; i++) {
                 var name = parts[i].replace(/^\s+|\s+$/g, "")
@@ -427,6 +477,21 @@ Item {
                 syncing = false
                 edited(name)
                 picksOpen = false
+                pillOpen = false
+                return
+            }
+            if (pill && choiceKind === "tags") {
+                if (chosenKeys()[name.toLowerCase()])
+                    return
+                var have = tokens()
+                have.push(name)
+                edited(have.join("; "))
+                syncing = true
+                input.text = ""
+                syncing = false
+                pillIndex = -1
+                pillOpen = true
+                picksOpen = true
                 input.forceActiveFocus()
                 return
             }
@@ -449,6 +514,49 @@ Item {
             input.forceActiveFocus()
         }
 
+        function openPill(index) {
+            pillIndex = index
+            pillOpen = true
+            var list = tokens()
+            syncing = true
+            input.text = choiceKind === "tags"
+                ? (index >= 0 && index < list.length ? list[index] : "")
+                : String(value || "")
+            syncing = false
+            Qt.callLater(function() {
+                input.forceActiveFocus()
+                input.selectAll()
+            })
+        }
+
+        function commitPill() {
+            if (!pillOpen)
+                return
+            var draft = String(input.text || "").replace(/^\s+|\s+$/g, "")
+            if (choiceKind === "tags") {
+                var list = tokens()
+                if (pillIndex >= 0 && pillIndex < list.length) {
+                    if (draft)
+                        list[pillIndex] = draft
+                    else
+                        list.splice(pillIndex, 1)
+                } else if (draft) {
+                    var exists = false
+                    for (var n = 0; n < list.length; n++) {
+                        if (list[n].toLowerCase() === draft.toLowerCase())
+                            exists = true
+                    }
+                    if (!exists)
+                        list.push(draft)
+                }
+                edited(list.join("; "))
+            } else {
+                edited(draft)
+            }
+            pillOpen = false
+            picksOpen = false
+        }
+
         width: parent.width
         spacing: 6
 
@@ -460,10 +568,39 @@ Item {
             font.pixelSize: Theme.fontSizeS
         }
 
-        Rectangle {
+        Flow {
+            visible: field.pill && !field.pillOpen
             width: parent.width
-            height: 36
-            radius: 8
+            spacing: 6
+
+            Repeater {
+                model: {
+                    if (field.choiceKind === "tags")
+                        return field.tokens()
+                    var shown = String(field.value || "").replace(/^\s+|\s+$/g, "")
+                    return [shown || "add"]
+                }
+
+                delegate: Chip {
+                    required property var modelData
+                    required property int index
+                    text: String(modelData)
+                    onActivated: field.openPill(field.choiceKind === "tags" ? index : 0)
+                }
+            }
+
+            Chip {
+                visible: field.choiceKind === "tags"
+                text: "+"
+                onActivated: field.openPill(-1)
+            }
+        }
+
+        Rectangle {
+            visible: !field.pill || field.pillOpen
+            width: parent.width
+            height: visible ? 36 : 0
+            radius: field.pill ? 18 : 8
             color: Theme.foregroundFaint
             border.width: view && view.tagFocus === parent.index ? 1 : 0
             border.color: Theme.border
@@ -482,8 +619,9 @@ Item {
                 selectionColor: Theme.good
                 selectedTextColor: Theme.background
                 onTextChanged: {
-                    if (!parent.parent.syncing)
-                        parent.parent.edited(text)
+                    if (parent.parent.syncing || parent.parent.pill)
+                        return
+                    parent.parent.edited(text)
                 }
                 onActiveFocusChanged: {
                     if (!parent.parent.view)
@@ -493,8 +631,6 @@ Item {
                         parent.parent.picksOpen = true
                         if (parent.parent.choiceKind === "genre" && parent.parent.view.prefetchIndex)
                             parent.parent.view.prefetchIndex("genre")
-                        parent.parent.view.artPicking = false
-                        parent.parent.view.artQueryFocus = false
                         parent.parent.view.tagFocus = parent.parent.index
                     } else {
                         pickClose.restart()
@@ -502,6 +638,11 @@ Item {
                 }
                 Keys.priority: Keys.BeforeItem
                 Keys.onPressed: function(event) {
+                    if (parent.parent.pill && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                        parent.parent.commitPill()
+                        event.accepted = true
+                        return
+                    }
                     if (parent.parent.view && parent.parent.view.dispatch(event))
                         event.accepted = true
                 }
@@ -574,13 +715,19 @@ Item {
             id: pickClose
             interval: 180
             onTriggered: {
-                if (!pickHover.containsMouse)
-                    field.picksOpen = false
+                if (pickHover.containsMouse || input.activeFocus)
+                    return
+                field.picksOpen = false
+                if (field.pill && field.pillOpen)
+                    field.commitPill()
             }
         }
 
         function grab() {
-            input.forceActiveFocus()
+            if (pill)
+                openPill(choiceKind === "tags" ? -1 : 0)
+            else
+                input.forceActiveFocus()
         }
 
         onValueChanged: {

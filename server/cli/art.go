@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/sebday/evoplayer/server/art"
@@ -12,59 +11,11 @@ import (
 
 func CmdArt(env paths.Env, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: evoplayer art <search|set|apply|clear|maintain|notify-cache>")
+		return fmt.Errorf("usage: evoplayer art <set|apply|clear|maintain|notify-cache>")
 	}
 	libEnv := library.EnvFrom(env)
 	jsonOut := false
 	switch args[0] {
-	case "search":
-		path := ""
-		query := ""
-		for _, a := range args[1:] {
-			switch a {
-			case "--json":
-				jsonOut = true
-			case "--query":
-				continue
-			default:
-				if strings.HasPrefix(a, "--") {
-					continue
-				}
-				if path == "" && !strings.Contains(a, " ") {
-					if st, err := os.Stat(a); err == nil && !st.IsDir() {
-						path = a
-						continue
-					}
-				}
-				if query == "" {
-					query = a
-				}
-			}
-		}
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--query" && i+1 < len(args) {
-				query = args[i+1]
-			}
-		}
-		var res art.SearchResponse
-		var err error
-		if query != "" {
-			res = art.SearchQuery(query)
-		} else if path != "" {
-			res, err = art.SearchTrack(env, path)
-		} else {
-			return fmt.Errorf("usage: evoplayer art search <path> [--json] | --query <text>")
-		}
-		if err != nil {
-			return err
-		}
-		if jsonOut {
-			return printJSON(res)
-		}
-		for _, r := range res.Results {
-			fmt.Printf("%s\t%s\n", r.Label, r.URL)
-		}
-		return nil
 	case "set":
 		clean, extra, scope, jsonOut := splitArtFlags(args[1:])
 		path, image, err := parseArtPathImage(clean)

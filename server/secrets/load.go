@@ -10,7 +10,6 @@ var passEnvKeys = map[string]string{
 	"LASTFM_API_KEY":     "lastfm/api-key",
 	"LASTFM_API_SECRET":  "lastfm/api-secret",
 	"LASTFM_SESSION_KEY": "lastfm/session-key",
-	"DISCOGS_TOKEN":      "discogs/token",
 }
 
 func passPrefix() string {

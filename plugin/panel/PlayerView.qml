@@ -150,17 +150,8 @@ Item {
     property string artOverride: ""
     property string artOverridePath: ""
     property int artEpoch: 0
-    property var artHits: []
-    property int artIdx: 0
     property bool artBusy: false
-    property string artTarget: ""
-    property string artQuery: ""
-    property bool artQueryFocus: false
-    property bool artPicking: false
-    property bool artRestart: false
-    property string artNextQuery: ""
     property bool artDropAlbum: false
-    property string artPreview: ""
 
     property string tagPath: ""
     property bool tagBusy: false
@@ -185,8 +176,6 @@ Item {
 
     property string _waveBuf: ""
     property bool _waveOverflow: false
-    property string _artBuf: ""
-    property bool _artOverflow: false
     property string _applyBuf: ""
     property bool _applyOverflow: false
 
@@ -206,7 +195,6 @@ Item {
     onWaveFileChanged: loadWave()
     onPlayingChanged: syncViz()
     onVizOnChanged: syncViz()
-    onArtIdxChanged: showArtPreview()
 
     function activate() {
         active = true
@@ -443,9 +431,7 @@ Item {
 
     function artSource() {
         var url = ""
-        if (artPreview)
-            url = artPreview
-        else if (mode === "tags" && tagPath && tagPath !== trackPath)
+        if (mode === "tags" && tagPath && tagPath !== trackPath)
             url = Util.fileUrl(rowArt(tagPath))
         else if (artOverride && artOverridePath === trackPath)
             url = Util.fileUrl(artOverride)
@@ -1406,7 +1392,7 @@ Item {
     function stepIndex(name, len, delta) {
         if (len < 1 || !delta)
             return
-        var cur = name === "playlist" ? playlistIdx : artIdx
+        var cur = playlistIdx
         var step = delta < 0 ? -1 : 1
         var left = Math.abs(delta)
         var i = cur
@@ -1417,10 +1403,7 @@ Item {
             i = n
             left--
         }
-        if (name === "playlist")
-            playlistIdx = i
-        else
-            artIdx = i
+        playlistIdx = i
     }
 
     function moveActive(delta) {
@@ -3053,12 +3036,7 @@ Item {
         var back = savedFocus || "playlist"
         eqKeys = false
         mode = "queue"
-        artPreview = ""
-        artHits = []
         artBusy = false
-        artRestart = false
-        artQueryFocus = false
-        artPicking = false
         tagMany = false
         tagAlbumEdit = false
         tagField = ""
@@ -3285,21 +3263,8 @@ Item {
         tagLabel = ""
         tagTags = ""
         pushOverlay("tags")
-        if (tagMany) {
-            artTarget = ""
-            artPreview = ""
-            artHits = []
-            artPicking = false
+        if (tagMany)
             return
-        }
-        artTarget = path
-        artQuery = ""
-        artQueryFocus = false
-        artPicking = false
-        artPreview = ""
-        artHits = []
-        artIdx = 0
-        runArtSearch("")
         ipc("library.track.tags.get", { path: tagPath }, function(data) {
             data = data || {}
             root.tagBusy = false
@@ -3558,69 +3523,6 @@ Item {
         if (mode === "tags" && !tagMany && tagField === "" && tagPath === target)
             return
         beginTagEdit([target], target)
-    }
-
-    function searchDiscogs() {
-        runArtSearch(String(artQuery || "").replace(/^\s+|\s+$/g, ""))
-    }
-
-    function runArtSearch(query) {
-        var q = String(query || "").replace(/^\s+|\s+$/g, "")
-        artBusy = true
-        err = ""
-        if (artSearchProc.running) {
-            artRestart = true
-            artNextQuery = q
-            artSearchProc.signal(15)
-            return
-        }
-        launchArtSearch(q)
-    }
-
-    function launchArtSearch(query) {
-        var q = String(query || "").replace(/^\s+|\s+$/g, "")
-        artHits = []
-        artIdx = 0
-        artPreview = ""
-        _artBuf = ""
-        _artOverflow = false
-        var bin = Util.evoplayerBinPath(service ? service.home : "")
-        if (q)
-            artSearchProc.command = [bin, "art", "search", "--query", q, "--json"]
-        else if (artTarget)
-            artSearchProc.command = [bin, "art", "search", artTarget, "--json"]
-        else {
-            artBusy = false
-            return
-        }
-        artSearchProc.running = true
-    }
-
-    function showArtPreview() {
-        var hit = artHits[artIdx]
-        if (!hit) {
-            artPreview = ""
-            return
-        }
-        artPreview = safeArtURL(hit.url) || safeArtURL(hit.thumb)
-    }
-
-    function applyArt(scope) {
-        if (artBusy || mode !== "tags" || tagMany || tagField)
-            return
-        var hit = artHits[artIdx]
-        var url = hit ? safeArtURL(hit.url) || safeArtURL(hit.thumb) : ""
-        var target = artEditPath()
-        if (!url || !target || artApplyProc.running)
-            return
-        artBusy = true
-        var cmd = [Util.evoplayerBinPath(service ? service.home : ""), "art", "apply", target, url, "--json"]
-        if (scope === "album")
-            cmd.splice(cmd.length - 1, 0, "--album")
-        _applyBuf = ""
-        _applyOverflow = false
-        artApplyProc.command = cmd
-        artApplyProc.running = true
     }
 
     function dropArt(raw) {
@@ -4069,14 +3971,6 @@ Item {
         focusPane("playlist")
     }
 
-    function clickArt(index) {
-        artIdx = index
-        artQueryFocus = false
-        artPicking = true
-        focusPane("playlist")
-        showArtPreview()
-    }
-
     function applyDisplayArt(path, artPath) {
         if (String(path || "") !== trackPath)
             return
@@ -4138,42 +4032,6 @@ Item {
         }
         if (mode === "tags") {
             if (key === Qt.Key_Escape) { closeMode(); return true }
-            if (artQueryFocus && !tagMany && tagField === "") {
-                if (key === Qt.Key_Return || key === Qt.Key_Enter) {
-                    searchDiscogs()
-                    return true
-                }
-                if (key === Qt.Key_Down) {
-                    artQueryFocus = false
-                    artPicking = true
-                    textCapture = false
-                    if (host && host.forceKeyFocus)
-                        host.forceKeyFocus()
-                    return true
-                }
-                if (key === Qt.Key_Up)
-                    return true
-                return false
-            }
-            if (artPicking && !tagMany && tagField === "") {
-                if (key === Qt.Key_Return || key === Qt.Key_Enter) {
-                    applyArt("album")
-                    return true
-                }
-                if (key === Qt.Key_Up) {
-                    if (artIdx <= 0) {
-                        artPicking = false
-                        artQueryFocus = true
-                        return true
-                    }
-                    stepIndex("art", (artHits || []).length, -1)
-                    return true
-                }
-                if (key === Qt.Key_Down) {
-                    stepIndex("art", (artHits || []).length, 1)
-                    return true
-                }
-            }
             if (key === Qt.Key_Up) { moveTag(-1); return true }
             if (key === Qt.Key_Down) { moveTag(1); return true }
             return false
@@ -4435,55 +4293,6 @@ Item {
             if (!root._waveOverflow)
                 root.applyWave(root._waveBuf)
             root._waveBuf = ""
-        }
-    }
-
-    Process {
-        id: artSearchProc
-        stdout: SplitParser {
-            splitMarker: ""
-            onRead: function(chunk) {
-                if (root._artOverflow)
-                    return
-                root._artBuf += String(chunk || "")
-                if (root._artBuf.length > 65536) {
-                    root._artOverflow = true
-                    root._artBuf = ""
-                    artSearchProc.signal(15)
-                }
-            }
-        }
-        onExited: function(code) {
-            if (root.artRestart && root.mode === "tags" && !root.tagMany && root.tagField === "") {
-                root.artRestart = false
-                var next = root.artNextQuery
-                Qt.callLater(function() { root.launchArtSearch(next) })
-                return
-            }
-            root.artRestart = false
-            root.artBusy = false
-            if (root.mode !== "tags" || root.tagMany || root.tagField !== "") {
-                root._artBuf = ""
-                return
-            }
-            if (root._artOverflow || code !== 0) {
-                root.err = "art search failed"
-                root._artBuf = ""
-                return
-            }
-            var parsed
-            try {
-                parsed = JSON.parse(root._artBuf || "{}")
-            } catch (e) {
-                root.err = "art search failed"
-                root._artBuf = ""
-                return
-            }
-            root._artBuf = ""
-            root.err = ""
-            root.artHits = parsed.results || []
-            root.artIdx = 0
-            root.artPreview = ""
         }
     }
 

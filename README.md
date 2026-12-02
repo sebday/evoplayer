@@ -55,7 +55,6 @@ flowchart TB
   fetch --> sc["SoundCloud"]
   fetch --> yt["YouTube"]
   side --> lfm["Last.fm"]
-  side --> discogs["Discogs"]
 ```
 
 Playback keeps the queue, EQ, and spectrum in-process and publishes MPRIS on the session bus. Library browse, tags, and playlists read the music tree and the SQLite cache under `~/.cache/evoplayer`. Downloads, likes import, and cache rebuilds run as worker processes. Secrets come from `pass` at daemon startup.
@@ -145,7 +144,7 @@ evoplayer current [load|save|clear] [--json]
 ```bash
 evoplayer tags read|standardize <path>
 evoplayer tags sanitize|slugify <string>
-evoplayer art search|set|apply|clear|maintain|notify-cache …
+evoplayer art set|apply|clear|maintain|notify-cache …
 evoplayer sort <folder> [--json]
 evoplayer vinyl by-label [root] [--execute]
 evoplayer warm <path> [--json]
@@ -191,6 +190,5 @@ The daemon loads secrets from `pass` once at startup, under `evoshell/` (overrid
 | Variable                                                    | pass entry                                                  | Used for                                                                                         |
 | ----------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_SESSION_KEY` | `lastfm/api-key`, `lastfm/api-secret`, `lastfm/session-key` | Scrobbling (the daemon is the only scrobbler; failed submits retry from `scrobble-pending.json`) |
-| `DISCOGS_TOKEN`                                             | `discogs/token`                                             | Discogs cover search                                                                             |
 
 The SoundCloud token comes from Brave/Chromium cookies or pass. Daemon startup output goes to `daemon.log` in the state directory.
