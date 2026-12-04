@@ -10,7 +10,9 @@ Item {
     property bool opened: false
     property bool closingFromHost: false
 
-    readonly property var dashScreen: Util.screenForOutput(
+    // Workspace 10's monitor. The bar output is only a fallback when Hyprland
+    // has not published that workspace yet.
+    readonly property var dashScreen: Util.screenForWorkspace(10) || Util.screenForOutput(
         shell && shell.barConfig ? shell.barConfig.output : "",
         ""
     )

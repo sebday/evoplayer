@@ -1,6 +1,7 @@
 pragma Singleton
 
 import Quickshell
+import Quickshell.Hyprland
 import QtQuick
 
 QtObject {
@@ -55,6 +56,52 @@ QtObject {
             cmd.push(String(args))
         }
         return cmd
+    }
+
+    function screenForMonitor(monitor) {
+        if (!monitor)
+            return null
+        var screens = Quickshell.screens
+        var name = String(monitor.name || "")
+        for (var i = 0; i < screens.length; i++) {
+            if (screens[i] && String(screens[i].name || "") === name)
+                return screens[i]
+        }
+        for (var j = 0; j < screens.length; j++) {
+            var screen = screens[j]
+            if (screen && screen.x === monitor.x && screen.y === monitor.y)
+                return screen
+        }
+        return null
+    }
+
+    function screenForWorkspace(workspaceId) {
+        var wanted = Number(workspaceId)
+        if (!isFinite(wanted))
+            return null
+        var workspaces = Hyprland.workspaces
+        var values = workspaces ? workspaces.values : null
+        if (values) {
+            for (var i = 0; i < values.length; i++) {
+                var ws = values[i]
+                if (!ws || Number(ws.id) !== wanted)
+                    continue
+                var found = screenForMonitor(ws.monitor)
+                if (found)
+                    return found
+            }
+        }
+        var monitors = Hyprland.monitors
+        var mons = monitors ? monitors.values : null
+        if (!mons)
+            return null
+        for (var m = 0; m < mons.length; m++) {
+            var monitor = mons[m]
+            var active = monitor ? monitor.activeWorkspace : null
+            if (active && Number(active.id) === wanted)
+                return screenForMonitor(monitor)
+        }
+        return null
     }
 
     function screenForOutput(outputName, fallbackOutput) {
