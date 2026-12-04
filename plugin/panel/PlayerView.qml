@@ -531,12 +531,15 @@ Item {
     function rebuildSidebar() {
         var current = (queue || []).length
         var others = 0
+        var mixCount = 0
         var items = playlists || []
         for (var i = 0; i < items.length; i++) {
             var name = String(items[i].name || "")
             var count = Number(items[i].count) || 0
             if (name === "current")
                 current = count || current
+            else if (name === "mixes")
+                mixCount = count
             else if (name && name !== "all")
                 others++
         }
@@ -544,6 +547,7 @@ Item {
         rows.push({ kind: "playlist", type: "", label: "Now Playing", path: "", count: current, id: "current", depth: 0 })
         rows.push({ kind: "lists", type: "", label: "Playlists", path: "", count: others, id: "playlists", depth: 0 })
         rows.push({ kind: "page", type: "", label: "Genres", path: "", count: indexCount("genre"), id: "genres", depth: 0 })
+        rows.push({ kind: "playlist", type: "", label: "Mixes", path: "", count: mixCount, id: "mixes", depth: 0 })
         sidebar = rows
         var tab = tabIndexForView()
         if (tab >= 0)
@@ -587,6 +591,11 @@ Item {
         }
         if (row.id === "current") {
             showNowPlaying()
+            endViewChange()
+            return
+        }
+        if (row.id === "mixes") {
+            openMixes()
             endViewChange()
             return
         }
@@ -1478,6 +1487,37 @@ Item {
         endViewChange()
     }
 
+    function openMixes() {
+        beginViewChange()
+        leaveOverlays()
+        libraryView = ""
+        if (searchActive()) {
+            searchQuery = ""
+            searchHits = []
+            searchArtists = []
+            searchAlbums = []
+            searchLabels = []
+            searchSource = ""
+            searchNote = ""
+            searchBusy = false
+            searchGen++
+            textCapture = false
+        }
+        closePages()
+        pane = "playlist"
+        textCapture = false
+        if (shownPlaylist !== "mixes")
+            showPlaylist("mixes")
+        var rows = sidebar || []
+        for (var i = 0; i < rows.length; i++) {
+            if (rows[i] && rows[i].id === "mixes") {
+                browseIdx = i
+                break
+            }
+        }
+        endViewChange()
+    }
+
     function backToPlaylists() {
         beginViewChange()
         clearShownPlaylist()
@@ -1502,7 +1542,7 @@ Item {
         var out = []
         for (var i = 0; i < items.length; i++) {
             var name = String(items[i].name || "")
-            if (!name || name === "current" || name === "all")
+            if (!name || name === "current" || name === "all" || name === "mixes")
                 continue
             var cover = playlistCovers[name] || {}
             var row = {
@@ -1978,7 +2018,7 @@ Item {
         var gen = ++playlistCoverGen
         for (var i = 0; i < items.length; i++) {
             var name = String(items[i].name || "")
-            if (!name || name === "current" || name === "all")
+            if (!name || name === "current" || name === "all" || name === "mixes")
                 continue
             fetchPlaylistCover(name, gen)
         }
