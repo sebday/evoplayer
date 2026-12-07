@@ -22,7 +22,8 @@ Item {
     readonly property bool playing: String(player.state || "") === "playing"
     readonly property bool shuffle: !!player.shuffle
     readonly property bool repeatOn: !!player.repeat
-    readonly property bool liked: !!player.liked
+    readonly property bool liked: !!player.liked || !!likedIds[discoverPreviewId(trackPath)]
+    property var likedIds: ({})
     readonly property int queueRevision: Number(player.queue_revision) || 0
     readonly property string waveFile: String(player.waveform || "")
 
@@ -100,6 +101,7 @@ Item {
     property string searchSource: ""
     property string searchNote: ""
     property string linkBusyId: ""
+    property string likePendingId: ""
     property string playBusyId: ""
     property string playNote: ""
     property int playPct: -1
@@ -2635,13 +2637,42 @@ Item {
         return null
     }
 
+    function likeRecommendation(row) {
+        row = row || {}
+        var id = String(row.id || "")
+        if (!id)
+            return
+        var on = !!(row.liked || (likedIds && likedIds[id]))
+        var preview = discoverPreviewId(trackPath) === id ? trackPath : ""
+        likeSoundCloud(id, preview, row.artist, row.title, on)
+    }
+
+    function rememberLike(id, likedNow) {
+        id = String(id || "")
+        if (!id || id === "0")
+            return
+        var next = Object.assign({}, likedIds || {})
+        if (likedNow)
+            next[id] = true
+        else
+            delete next[id]
+        likedIds = next
+    }
+
     function likeSoundCloud(id, previewPath, artist, title, likedNow) {
         id = String(id || "")
         if (!id || id === "0")
             return
+        if (String(likePendingId || "") === id)
+            return
+        var want = !likedNow
+        if (want) {
+            likePendingId = id
+            rememberLike(id, true)
+        }
         ipc("library.soundcloud.like", {
             id: Number(id),
-            like: !likedNow,
+            like: want,
             artist: String(artist || ""),
             title: String(title || "")
         }, function(data) {
@@ -2651,7 +2682,14 @@ Item {
                 root.err = ""
                 return
             }
+            if (String(root.likePendingId) === id)
+                root.likePendingId = ""
             root.applySoundCloudLike(previewPath, data)
+        }, function() {
+            if (String(root.likePendingId) === id) {
+                root.rememberLike(id, false)
+                root.likePendingId = ""
+            }
         })
     }
 
@@ -2760,6 +2798,7 @@ Item {
         id = String(id || "")
         if (!id)
             return
+        rememberLike(id, likedNow)
         function mark(rows) {
             var list = rows || []
             var next = []
@@ -4269,6 +4308,7 @@ Item {
                 }
                 if (jobStatus === "done") {
                     root.linkBusyId = ""
+                    root.likePendingId = ""
                     root.linkNote = ""
                     root.linkPct = -1
                     if (data.result)
@@ -4276,7 +4316,10 @@ Item {
                     if (name === "download")
                         root.refreshPlaylistCounts()
                 } else if (jobStatus === "error") {
+                    if (root.likePendingId)
+                        root.rememberLike(root.likePendingId, false)
                     root.linkBusyId = ""
+                    root.likePendingId = ""
                     root.linkNote = ""
                     root.linkPct = -1
                     root.err = root.jobError(data)

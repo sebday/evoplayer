@@ -99,6 +99,12 @@ func RunImportCtx(ctx context.Context, env Env, rep jobs.Reporter) error {
 			continue
 		}
 		if gone {
+			if prev := firstKnown(known, candidates...); prev != "" {
+				if _, err := MoveLike(env, src, prev); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+			}
 			noteSoundcloudID(scArchive, probed.Tag.SoundcloudID)
 			removed++
 			rep.Line(jobs.LogSkip(base + " (already in library)"))
@@ -124,6 +130,10 @@ func RunImportCtx(ctx context.Context, env Env, rep jobs.Reporter) error {
 				rep.Line(jobs.LogFail(base))
 				rep.Progress(jobs.Progress{Phase: base, Done: i + 1, Total: total})
 				continue
+			}
+			if _, err := MoveLike(env, src, dest); err != nil {
+				_ = tx.Rollback()
+				return err
 			}
 			noteSoundcloudID(scArchive, probed.Tag.SoundcloudID)
 			removed++
@@ -151,6 +161,14 @@ func RunImportCtx(ctx context.Context, env Env, rep jobs.Reporter) error {
 		item := trackFromProbe(dest, genre, probed)
 		item.Label = ""
 		item.Tags = nil
+		likedNow, err := MoveLike(env, src, dest)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if likedNow {
+			item.Liked = true
+		}
 		item.Art, item.Waveform = adoptImportedArt(env, src, dest)
 		if err := upsertTrack(tx, env, item, st.ModTime().UnixNano(), st.Size()); err != nil {
 			_ = tx.Rollback()
@@ -219,6 +237,18 @@ func noteSoundcloudID(archive *syncarchive.Archive, id string) {
 		return
 	}
 	_ = archive.AddSC(n)
+}
+
+func firstKnown(known map[string]string, bases ...string) string {
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		if path := known[base]; path != "" {
+			return path
+		}
+	}
+	return ""
 }
 
 func trackBases(db *sql.DB) (map[string]string, error) {

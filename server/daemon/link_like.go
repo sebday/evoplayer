@@ -107,17 +107,23 @@ func (d *Daemon) likeYouTube(id, pageURL, artist, title string, like bool) (any,
 		return map[string]any{"id": id, "source": "youtube", "liked": false, "imported": false}, nil
 	}
 	st, err := d.jobs.Start("download-url", func(ctx context.Context) error {
-		if err := d.runDownloadURLJob(ctx, pageURL, true); err != nil {
-			return err
-		}
-		got, err := d.youtubeLibraryPath(ctx, artist, title, pageURL)
+		path, imported, err := d.stageLikedDownload(ctx, pageURL, artist, title)
 		if err != nil {
 			return err
 		}
-		if got == "" {
+		if path == "" || !imported {
+			got, err := d.youtubeLibraryPath(ctx, artist, title, pageURL)
+			if err != nil {
+				return err
+			}
+			if got != "" {
+				path, imported = got, true
+			}
+		}
+		if path == "" {
 			return fmt.Errorf("left in incoming")
 		}
-		row, err := d.finishYouTubeLike(playlist.EnvFrom(d.env()), id, got, true, true)
+		row, err := d.finishYouTubeLike(playlist.EnvFrom(d.env()), id, path, true, imported)
 		if err != nil {
 			return err
 		}

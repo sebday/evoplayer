@@ -3,13 +3,17 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/sebday/evoplayer/server/ipc"
 	"github.com/sebday/evoplayer/server/library"
+	"github.com/sebday/evoplayer/server/paths"
 	"github.com/sebday/evoplayer/server/playlist"
 	"github.com/sebday/evoplayer/server/soundcloud"
 	"github.com/sebday/evoplayer/server/status"
+	"github.com/sebday/evoplayer/server/tags"
 )
 
 func (d *Daemon) likeSoundCloud(id int64, artist, title string, like bool) (any, error) {
@@ -54,17 +58,14 @@ func (d *Daemon) likeSoundCloud(id int64, artist, title string, like bool) (any,
 	}
 	artist, title = strings.TrimSpace(artist), strings.TrimSpace(title)
 	st, err := d.jobs.Start("download-url", func(ctx context.Context) error {
-		if err := d.runDownloadURLJob(ctx, pageURL, true); err != nil {
-			return err
-		}
-		got, err := importedSoundCloudPath(playlist.EnvFrom(d.env()), artist, title)
+		path, imported, err := d.stageLikedDownload(ctx, pageURL, artist, title)
 		if err != nil {
 			return err
 		}
-		if got == "" {
+		if path == "" {
 			return fmt.Errorf("left in incoming")
 		}
-		row, err := d.finishSoundCloudLike(playlist.EnvFrom(d.env()), id, got, true, true)
+		row, err := d.finishSoundCloudLike(playlist.EnvFrom(d.env()), id, path, true, imported)
 		if err != nil {
 			return err
 		}
@@ -76,6 +77,50 @@ func (d *Daemon) likeSoundCloud(id int64, artist, title string, like bool) (any,
 		return nil, err
 	}
 	return st, nil
+}
+
+// stageLikedDownload saves the like on the incoming file, then imports.
+// Import moves that like onto the library path. The returned path is the
+// library file when import filed it, otherwise the incoming file.
+func (d *Daemon) stageLikedDownload(ctx context.Context, pageURL, artist, title string) (string, bool, error) {
+	if err := d.runDownloadURLJob(ctx, pageURL, false); err != nil {
+		return "", false, err
+	}
+	env := playlist.EnvFrom(d.env())
+	incoming := incomingLikeFile(env.MusicRoot, artist, title)
+	if incoming != "" {
+		if _, err := playlist.SetFavorite(env, incoming, true); err != nil {
+			return "", false, err
+		}
+		status.InvalidateMeta(incoming)
+	}
+	if err := d.runImportJob(ctx); err != nil {
+		return "", false, err
+	}
+	env = playlist.EnvFrom(d.env())
+	got, err := importedSoundCloudPath(env, artist, title)
+	if err != nil {
+		return "", false, err
+	}
+	if got != "" {
+		return got, true, nil
+	}
+	if incoming != "" {
+		if st, statErr := os.Stat(incoming); statErr == nil && !st.IsDir() && st.Size() > 0 {
+			return incoming, false, nil
+		}
+	}
+	return "", false, nil
+}
+
+func incomingLikeFile(musicRoot, artist, title string) string {
+	name := tags.SanitizeFilenamePart(artist) + " - " + tags.SanitizeFilenamePart(title) + ".mp3"
+	path := filepath.Join(paths.IncomingDir(musicRoot), name)
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || st.Size() == 0 {
+		return ""
+	}
+	return path
 }
 
 func importedSoundCloudPath(env playlist.Env, artist, title string) (string, error) {

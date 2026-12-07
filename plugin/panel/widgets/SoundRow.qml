@@ -7,6 +7,7 @@ Item {
     signal clicked()
     signal activated()
     signal playRequested()
+    signal likeRequested()
 
     property string art: ""
     property string upper: ""
@@ -21,6 +22,8 @@ Item {
     property bool selected: false
     property bool current: false
     property bool audible: false
+    property bool likeable: false
+    property bool liked: false
     property int artSide: 46
     property int titlePt: 12
     default property alias actions: actionRow.data
@@ -165,6 +168,23 @@ Item {
         anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
         spacing: 8
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            visible: row.likeable && (row.liked || row.hovered)
+            textFormat: Text.PlainText
+            text: "♥"
+            color: row.liked ? Theme.liked : row.dim
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontSizeM
+
+            MouseArea {
+                anchors.fill: parent
+                anchors.margins: -6
+                cursorShape: Qt.PointingHandCursor
+                onClicked: row.likeRequested()
+            }
+        }
 
         Row {
             id: actionRow

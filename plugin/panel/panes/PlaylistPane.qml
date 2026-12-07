@@ -601,8 +601,11 @@ Item {
                                 year: modelData.year ? String(modelData.year) : ""
                                 clock: view.trackClock(modelData)
                                 badge: modelData.kept ? "kept" : ""
+                                likeable: true
+                                liked: !!(modelData.liked || (view.likedIds && view.likedIds[String(modelData.id || "")]))
                                 current: view.isPreviewing(modelData.id)
                                 audible: view.playing
+                                onLikeRequested: view.likeRecommendation(modelData)
                                 onClicked: view.previewRelated(index)
                                 onActivated: view.previewRelated(index)
                                 onPlayRequested: view.previewRelated(index)
@@ -1169,12 +1172,13 @@ Item {
 
                         Text {
                             readonly property bool linkBusy: String(view.linkBusyId || "") !== "" && String(view.linkBusyId) === String(modelData.id || "")
+                            readonly property bool rowLiked: !!modelData.liked || !!(view.likedIds && view.likedIds[String(modelData.id || "")])
                             anchors.verticalCenter: parent.verticalCenter
                             textFormat: Text.PlainText
                             width: pane.heartCol
                             horizontalAlignment: Text.AlignHCenter
-                            text: linkBusy ? "…" : (modelData.liked || row.hovered ? "♥" : "")
-                            color: modelData.liked ? Theme.liked : (row.filled ? Theme.background : Theme.muted)
+                            text: linkBusy ? "…" : (rowLiked || row.hovered ? "♥" : "")
+                            color: rowLiked ? Theme.liked : (row.filled ? Theme.background : Theme.muted)
                             font.family: Theme.fontFamily
                             font.pointSize: pane.termPt
 
@@ -1287,9 +1291,12 @@ Item {
                 year: modelData.year ? String(modelData.year) : ""
                 clock: view.trackClock(modelData)
                 badge: modelData.kept ? "kept" : ""
+                likeable: true
+                liked: !!(modelData.liked || (view.likedIds && view.likedIds[String(modelData.id || "")]))
                 selected: view.pane === "playlist" && view.mode === "discover" && index === view.discoverIdx
                 current: view.isPreviewing(modelData.id)
                 audible: view.playing
+                onLikeRequested: view.likeRecommendation(modelData)
                 onClicked: view.clickDiscover(index)
                 onActivated: view.discoverAction(index, "play")
                 onPlayRequested: view.discoverAction(index, "play")

@@ -216,110 +216,97 @@ Item {
 
     Item {
         id: logPane
+        readonly property bool shown: pane.jobActive()
+        readonly property int logCount: pane.jobLines().length
+        readonly property int logVisibleLines: Math.min(5, logCount)
+
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: helpCol.left
-        anchors.bottom: files.open ? files.top : eqPanel.top
         anchors.leftMargin: 8
         anchors.rightMargin: 8
-        anchors.topMargin: 8
-        anchors.bottomMargin: 8
-
-        Rectangle {
-            anchors.fill: parent
-            radius: 8
-            color: Theme.foregroundFaint
-        }
-
-        Row {
-            id: logHead
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            anchors.topMargin: 10
-            spacing: 10
-            visible: pane.jobActive()
-
-            Text {
-                id: jobName
-                textFormat: Text.PlainText
-                text: pane.jobTitle()
-                color: Theme.foreground
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSizeS
-                font.bold: true
-            }
-
-            Text {
-                width: Math.max(0, logHead.width - jobName.implicitWidth - (stopChip.visible ? stopChip.width + logHead.spacing : 0) - logHead.spacing)
-                textFormat: Text.PlainText
-                text: pane.jobDetail()
-                color: view.libraryJob && view.libraryJob.status === "error" ? Theme.liked : Theme.muted
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSizeS
-                elide: Text.ElideRight
-            }
-
-            Chip {
-                id: stopChip
-                visible: pane.jobRunning()
-                text: "stop"
-                danger: true
-                onActivated: view.cancelLibraryJob()
-            }
-        }
+        anchors.topMargin: shown ? 4 : 0
+        visible: shown
+        height: shown ? logStack.implicitHeight : 0
 
         Text {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            anchors.topMargin: 10
-            visible: !pane.jobActive()
-            textFormat: Text.PlainText
-            text: "Nothing running."
-            color: Theme.muted
+            id: logMetric
+            visible: false
+            text: "Ag"
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeS
         }
 
-        Flickable {
-            id: logFlick
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: logHead.bottom
-            anchors.bottom: parent.bottom
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            anchors.topMargin: 6
-            anchors.bottomMargin: 10
-            visible: pane.jobActive()
-            contentWidth: width
-            contentHeight: logCol.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
+        Column {
+            id: logStack
+            width: parent.width
+            spacing: 4
 
-            Column {
-                id: logCol
-                width: logFlick.width
-                spacing: 2
+            Row {
+                id: logHead
+                width: parent.width
+                spacing: 10
 
-                Repeater {
-                    model: pane.jobLines()
+                Text {
+                    id: jobName
+                    textFormat: Text.PlainText
+                    text: pane.jobTitle()
+                    color: Theme.foreground
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeS
+                    font.bold: true
+                }
 
-                    Text {
-                        required property string modelData
-                        width: logCol.width
-                        textFormat: Text.PlainText
-                        text: modelData
-                        color: pane.logColor(modelData)
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeS
-                        elide: Text.ElideRight
+                Text {
+                    width: Math.max(0, logHead.width - jobName.implicitWidth - (stopChip.visible ? stopChip.width + logHead.spacing : 0) - logHead.spacing)
+                    textFormat: Text.PlainText
+                    text: pane.jobDetail()
+                    color: view.libraryJob && view.libraryJob.status === "error" ? Theme.liked : Theme.muted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeS
+                    elide: Text.ElideRight
+                }
+
+                Chip {
+                    id: stopChip
+                    visible: pane.jobRunning()
+                    text: "stop"
+                    danger: true
+                    onActivated: view.cancelLibraryJob()
+                }
+            }
+
+            Flickable {
+                id: logFlick
+                width: parent.width
+                height: logPane.logVisibleLines <= 0 ? 0
+                    : logPane.logVisibleLines * logMetric.implicitHeight + Math.max(0, logPane.logVisibleLines - 1) * logCol.spacing
+                visible: logPane.logCount > 0
+                contentWidth: width
+                contentHeight: logCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
+                onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
+
+                Column {
+                    id: logCol
+                    width: logFlick.width
+                    spacing: 2
+
+                    Repeater {
+                        model: pane.jobLines()
+
+                        Text {
+                            required property string modelData
+                            width: logCol.width
+                            textFormat: Text.PlainText
+                            text: modelData
+                            color: pane.logColor(modelData)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSizeS
+                            elide: Text.ElideRight
+                        }
                     }
                 }
             }
@@ -339,11 +326,12 @@ Item {
         id: files
         readonly property bool open: (view.incomingFiles || []).length > 0
         visible: open
+        anchors.top: logPane.bottom
+        anchors.topMargin: open ? 8 : 0
+        anchors.bottom: open ? folders.top : logPane.bottom
         anchors.left: parent.left
         anchors.right: helpCol.left
         anchors.rightMargin: 8
-        anchors.bottom: folders.top
-        height: open ? Math.min(Math.max(contentHeight, 1), Math.max(52, (parent.height - eqPanel.height) * 0.4)) : 0
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         model: view.incomingFiles || []
