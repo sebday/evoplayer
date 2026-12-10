@@ -27,7 +27,7 @@ func CmdJobWorker(env paths.Env, args []string) error {
 		run = func(ctx context.Context) int { return worker.RunImportIncoming(ctx, env) }
 	case "download-url":
 		run = func(ctx context.Context) int {
-			return worker.RunDownloadURL(ctx, env, firstNonFlagArg(rest), hasFlag(rest, "--import"))
+			return worker.RunDownloadURL(ctx, env, firstNonFlagArg(rest), flagValue(rest, "--genre"), hasFlag(rest, "--import"))
 		}
 	case "cache":
 		run = func(ctx context.Context) int {

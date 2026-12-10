@@ -66,22 +66,30 @@ func (d *Daemon) previewYouTube(id, pageURL string) (any, error) {
 	return st, nil
 }
 
-func (d *Daemon) likeLink(source, id, pageURL, artist, title string, like bool) (any, error) {
+func linkFolder(folder, genre string) string {
+	folder = strings.TrimSpace(folder)
+	if folder != "" {
+		return folder
+	}
+	return strings.TrimSpace(genre)
+}
+
+func (d *Daemon) likeLink(source, id, pageURL, artist, title, genre string, like bool) (any, error) {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "soundcloud":
 		n, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
 		if err != nil || n == 0 {
 			return nil, ipc.ErrInvalidParams("id required")
 		}
-		return d.likeSoundCloud(n, artist, title, like)
+		return d.likeSoundCloud(n, artist, title, genre, like)
 	case "youtube":
-		return d.likeYouTube(id, pageURL, artist, title, like)
+		return d.likeYouTube(id, pageURL, artist, title, genre, like)
 	default:
 		return nil, ipc.ErrInvalidParams("source required")
 	}
 }
 
-func (d *Daemon) likeYouTube(id, pageURL, artist, title string, like bool) (any, error) {
+func (d *Daemon) likeYouTube(id, pageURL, artist, title, genre string, like bool) (any, error) {
 	env := playlist.EnvFrom(d.env())
 	id = strings.TrimSpace(id)
 	pageURL = strings.TrimSpace(pageURL)
@@ -107,7 +115,7 @@ func (d *Daemon) likeYouTube(id, pageURL, artist, title string, like bool) (any,
 		return map[string]any{"id": id, "source": "youtube", "liked": false, "imported": false}, nil
 	}
 	st, err := d.jobs.Start("download-url", func(ctx context.Context) error {
-		path, imported, err := d.stageLikedDownload(ctx, pageURL, artist, title)
+		path, imported, err := d.stageLikedDownload(ctx, pageURL, artist, title, genre)
 		if err != nil {
 			return err
 		}

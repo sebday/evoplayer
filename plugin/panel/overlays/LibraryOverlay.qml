@@ -52,9 +52,38 @@ Item {
         return out
     }
 
+    // Finished jobs keep the files that were skipped or failed on screen.
+    // A long run of successful imports otherwise pushes those lines away.
+    function shownJobLines() {
+        var lines = jobLines()
+        var running = String(view.libraryJob && view.libraryJob.status || "") === "running"
+        var limit = running ? 5 : 8
+        if (running || lines.length <= 5)
+            return lines.slice(Math.max(0, lines.length - limit))
+        var problems = []
+        var summary = ""
+        for (var i = 0; i < lines.length; i++) {
+            var text = lines[i]
+            if (text.indexOf("↷") === 0 || text.indexOf("✗") === 0)
+                problems.push(text)
+            else if (text.indexOf("·") === 0)
+                summary = text
+        }
+        if (!problems.length)
+            return lines.slice(lines.length - 5)
+        var out = problems
+        if (summary)
+            out = problems.concat([summary])
+        if (out.length > limit)
+            out = out.slice(out.length - limit)
+        return out
+    }
+
     function logColor(line) {
         var text = String(line || "")
         if (text.indexOf("✗") === 0)
+            return Theme.liked
+        if (text.indexOf("↷") === 0 && text.indexOf("no genre") >= 0)
             return Theme.liked
         if (text.indexOf("✓") === 0)
             return Theme.good
@@ -217,7 +246,7 @@ Item {
     Item {
         id: logPane
         readonly property bool shown: pane.jobActive()
-        readonly property int logCount: pane.jobLines().length
+        readonly property int logCount: pane.shownJobLines().length
         readonly property int logVisibleLines: Math.min(5, logCount)
 
         anchors.top: parent.top
@@ -295,7 +324,7 @@ Item {
                     spacing: 2
 
                     Repeater {
-                        model: pane.jobLines()
+                        model: pane.shownJobLines()
 
                         Text {
                             required property string modelData

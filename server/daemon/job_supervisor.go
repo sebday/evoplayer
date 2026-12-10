@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,10 +31,13 @@ func (d *Daemon) runImportJob(ctx context.Context) error {
 	return d.runWorkerJob(ctx, "import-incoming")
 }
 
-func (d *Daemon) runDownloadURLJob(ctx context.Context, rawURL string, importAfter bool) error {
+func (d *Daemon) runDownloadURLJob(ctx context.Context, rawURL string, importAfter bool, genre string) error {
 	args := []string{"download-url", rawURL}
 	if importAfter {
 		args = append(args, "--import")
+	}
+	if genre = strings.TrimSpace(genre); genre != "" {
+		args = append(args, "--genre", genre)
 	}
 	return d.runWorkerJob(ctx, args...)
 }

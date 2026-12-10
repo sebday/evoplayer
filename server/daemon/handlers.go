@@ -465,6 +465,8 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			URL    string `json:"url"`
 			Artist string `json:"artist"`
 			Title  string `json:"title"`
+			Folder string `json:"folder"`
+			Genre  string `json:"genre"`
 			Like   *bool  `json:"like"`
 		}
 		if err := ipc.DecodeParams(req.Params, &linkLike); err != nil {
@@ -474,7 +476,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 		if linkLike.Like != nil {
 			want = *linkLike.Like
 		}
-		return d.likeLink(linkLike.Source, linkLike.ID, linkLike.URL, linkLike.Artist, linkLike.Title, want)
+		return d.likeLink(linkLike.Source, linkLike.ID, linkLike.URL, linkLike.Artist, linkLike.Title, linkFolder(linkLike.Folder, linkLike.Genre), want)
 	case "library.link.play":
 		var playParams struct {
 			Source string `json:"source"`
@@ -490,6 +492,8 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			ID     int64  `json:"id"`
 			Artist string `json:"artist"`
 			Title  string `json:"title"`
+			Folder string `json:"folder"`
+			Genre  string `json:"genre"`
 			Like   *bool  `json:"like"`
 		}
 		if err := ipc.DecodeParams(req.Params, &likeParams); err != nil {
@@ -499,7 +503,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 		if likeParams.Like != nil {
 			want = *likeParams.Like
 		}
-		return d.likeSoundCloud(likeParams.ID, likeParams.Artist, likeParams.Title, want)
+		return d.likeSoundCloud(likeParams.ID, likeParams.Artist, likeParams.Title, linkFolder(likeParams.Folder, likeParams.Genre), want)
 	default:
 		return nil, ipc.ErrUnknownMethod(req.Method)
 	}
@@ -641,7 +645,7 @@ func (d *Daemon) handleJob(req ipc.Request) (interface{}, error) {
 			if isSoundCloudLikesURL(p.URL) {
 				err = d.runSoundCloudDownloadJob(ctx, doImport)
 			} else {
-				err = d.runDownloadURLJob(ctx, p.URL, doImport)
+				err = d.runDownloadURLJob(ctx, p.URL, doImport, "")
 			}
 			if err != nil {
 				return err

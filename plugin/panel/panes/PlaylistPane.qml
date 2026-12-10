@@ -411,13 +411,60 @@ Item {
             }
         }
 
+        Item {
+            id: searchGenres
+            visible: view.listSource() === "search" && String(view.searchGenreId || "") !== ""
+            anchors.left: parent.left
+            anchors.right: pane.releaseColumn ? releaseCol.left : parent.right
+            anchors.rightMargin: pane.scrollGutter
+            anchors.bottom: parent.bottom
+            height: visible ? 40 : 0
+
+            Flickable {
+                anchors.fill: parent
+                anchors.leftMargin: 8
+                contentWidth: searchGenreRow.implicitWidth
+                flickableDirection: Flickable.HorizontalFlick
+                clip: true
+
+                Row {
+                    id: searchGenreRow
+                    height: searchGenres.height
+                    spacing: 6
+
+                    Text {
+                        height: searchGenreRow.height
+                        verticalAlignment: Text.AlignVCenter
+                        textFormat: Text.PlainText
+                        text: "Folder"
+                        color: Theme.muted
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSizeS
+                        font.bold: true
+                        font.capitalization: Font.AllUppercase
+                        font.letterSpacing: 1
+                    }
+
+                    Repeater {
+                        model: view.incomingFolders || []
+
+                        Chip {
+                            required property var modelData
+                            text: String(modelData)
+                            onActivated: view.setSearchGenre(view.searchGenreId, String(modelData))
+                        }
+                    }
+                }
+            }
+        }
+
         ListView {
             id: list
             anchors.top: pane.trackHeading ? tracksLabel.bottom : head.bottom
             anchors.left: parent.left
             anchors.right: pane.releaseColumn ? releaseCol.left : parent.right
             anchors.rightMargin: (pane.releaseColumn ? 16 : 0) + pane.scrollGutter
-            anchors.bottom: parent.bottom
+            anchors.bottom: searchGenres.visible ? searchGenres.top : parent.bottom
             visible: pane.showLibrary && !view.indexPage() && view.listSource() !== "lists"
             clip: true
             interactive: view.mode !== "tags"
@@ -774,6 +821,7 @@ Item {
                     border.color: Theme.good
                 }
 
+                readonly property bool remote: !String(modelData.path || "") && (String(modelData.source || "") === "youtube" || String(modelData.source || "") === "soundcloud")
                 readonly property bool playing: (String(modelData.path || "") !== "" && String(modelData.path) === view.trackPath) || view.remotePlaying(modelData)
                 readonly property bool fetching: view.rowFetching(modelData)
                 readonly property bool filled: playing
@@ -1123,9 +1171,17 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 8
 
+                        Chip {
+                            visible: row.remote
+                            text: String(modelData.folder || "") !== "" ? String(modelData.folder) : (view.searchGenreId === String(modelData.id || "") ? "close" : "genre")
+                            maxWidth: pane.genreCol
+                            inverted: row.filled
+                            onActivated: view.toggleSearchGenre(String(modelData.id || ""))
+                        }
+
                         Item {
                             anchors.verticalCenter: parent.verticalCenter
-                            visible: row.roomy && list.width > 820
+                            visible: !row.remote && row.roomy && list.width > 820
                             width: visible ? pane.genreCol : 0
                             height: 22
 

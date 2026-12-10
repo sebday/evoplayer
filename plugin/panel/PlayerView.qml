@@ -100,6 +100,7 @@ Item {
     property bool searchBusy: false
     property string searchSource: ""
     property string searchNote: ""
+    property string searchGenreId: ""
     property string linkBusyId: ""
     property string likePendingId: ""
     property string playBusyId: ""
@@ -2771,6 +2772,7 @@ Item {
             url: String(row.url || ""),
             artist: String(row.artist || ""),
             title: String(row.title || ""),
+            folder: String(row.folder || ""),
             like: !row.liked
         }, function(data) {
             if (!data) {
@@ -3155,6 +3157,7 @@ Item {
         searchLabels = []
         searchSource = ""
         searchNote = ""
+        searchGenreId = ""
         searchBusy = false
         searchGen++
         pane = "playlist"
@@ -3185,8 +3188,32 @@ Item {
             || host === "soundcloud.com" || host === "m.soundcloud.com" || host === "on.soundcloud.com"
     }
 
+    function toggleSearchGenre(id) {
+        id = String(id || "")
+        searchGenreId = searchGenreId === id ? "" : id
+        if (searchGenreId && !(incomingFolders && incomingFolders.length))
+            loadIncoming()
+    }
+
+    function setSearchGenre(id, folder) {
+        id = String(id || "")
+        folder = String(folder || "")
+        var list = searchHits || []
+        var next = []
+        for (var i = 0; i < list.length; i++) {
+            var row = list[i]
+            if (row && String(row.id || "") === id)
+                next.push(Object.assign({}, row, { folder: folder }))
+            else
+                next.push(row)
+        }
+        searchHits = next
+        searchGenreId = ""
+    }
+
     function runSearch() {
         var q = String(searchQuery || "").replace(/^\s+|\s+$/g, "")
+        searchGenreId = ""
         searchGen++
         var gen = searchGen
         if (!q) {
@@ -4299,6 +4326,8 @@ Item {
             if (name === "download" || name === "download-url") {
                 root.libraryJob = data
                 var jobStatus = String(data.status || "")
+                if (jobStatus === "done" || jobStatus === "error")
+                    root.loadIncoming()
                 if (name === "download-url" && root.linkBusyId) {
                     var likePhase = data.progress && data.progress.phase ? String(data.progress.phase) : ""
                     if (jobStatus === "running") {

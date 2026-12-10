@@ -16,7 +16,7 @@ import (
 	"github.com/sebday/evoplayer/server/tags"
 )
 
-func (d *Daemon) likeSoundCloud(id int64, artist, title string, like bool) (any, error) {
+func (d *Daemon) likeSoundCloud(id int64, artist, title, genre string, like bool) (any, error) {
 	env := playlist.EnvFrom(d.env())
 	path, err := importedSoundCloudPath(env, artist, title)
 	if err != nil {
@@ -58,7 +58,7 @@ func (d *Daemon) likeSoundCloud(id int64, artist, title string, like bool) (any,
 	}
 	artist, title = strings.TrimSpace(artist), strings.TrimSpace(title)
 	st, err := d.jobs.Start("download-url", func(ctx context.Context) error {
-		path, imported, err := d.stageLikedDownload(ctx, pageURL, artist, title)
+		path, imported, err := d.stageLikedDownload(ctx, pageURL, artist, title, genre)
 		if err != nil {
 			return err
 		}
@@ -82,8 +82,8 @@ func (d *Daemon) likeSoundCloud(id int64, artist, title string, like bool) (any,
 // stageLikedDownload saves the like on the incoming file, then imports.
 // Import moves that like onto the library path. The returned path is the
 // library file when import filed it, otherwise the incoming file.
-func (d *Daemon) stageLikedDownload(ctx context.Context, pageURL, artist, title string) (string, bool, error) {
-	if err := d.runDownloadURLJob(ctx, pageURL, false); err != nil {
+func (d *Daemon) stageLikedDownload(ctx context.Context, pageURL, artist, title, genre string) (string, bool, error) {
+	if err := d.runDownloadURLJob(ctx, pageURL, false, genre); err != nil {
 		return "", false, err
 	}
 	env := playlist.EnvFrom(d.env())
