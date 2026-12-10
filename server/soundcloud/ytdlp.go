@@ -68,12 +68,15 @@ func downloadYtDlp(ctx context.Context, pageURL, dest, oauthToken, clientID stri
 	var lastErr error
 	for _, browser := range cookieOrder(oauthToken) {
 		args := slices.Concat(base, ytdlp.CookieArgs(browser), []string{"--no-playlist", "-f", "ba", "-o", out, "--", pageURL})
-		if lastErr = ytdlp.Run(ctx, bin, args, nil); lastErr == nil {
+		err := ytdlp.Run(ctx, bin, args, nil)
+		if err == nil {
 			return finalizeYtDlpOutput(ctx, tmpDir, dest)
 		}
-		if isDRMError(lastErr) || ctx.Err() != nil {
-			return lastErr
+		next, stop := preferYtDlpErr(lastErr, err)
+		if stop || ctx.Err() != nil {
+			return next
 		}
+		lastErr = next
 	}
 	return lastErr
 }
@@ -261,6 +264,31 @@ func isRetryableYtDlpErr(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "cookies database") ||
 		strings.Contains(msg, "could not find") && strings.Contains(msg, "cookie")
+}
+
+func isGeoError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "geo restriction") ||
+		strings.Contains(msg, "not available from your location") ||
+		strings.Contains(msg, "not available in your country")
+}
+
+// preferYtDlpErr keeps a real failure ahead of a missing cookie database.
+// Geo and DRM stops are final: another browser will not change them.
+func preferYtDlpErr(prev, next error) (error, bool) {
+	if next == nil {
+		return nil, true
+	}
+	if isDRMError(next) || isGeoError(next) {
+		return next, true
+	}
+	if isRetryableYtDlpErr(next) && prev != nil && !isRetryableYtDlpErr(prev) {
+		return prev, false
+	}
+	return next, false
 }
 
 func ytdlpProgressPhase(line string) string {

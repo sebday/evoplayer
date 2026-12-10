@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -20,16 +21,62 @@ func Bin() (string, error) {
 }
 
 // Browsers returns cookie sources to try in order; "" means no browser cookies.
+// A browser with no cookie database is left out, so a missing Chromium
+// install cannot replace an earlier, more specific failure.
 func Browsers(first ...string) []string {
+	return selectBrowsers(append(first, "", "brave", "chromium"), browserHasCookies)
+}
+
+func selectBrowsers(candidates []string, has func(string) bool) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, b := range append(first, "", "brave", "chromium") {
-		if !seen[b] {
-			seen[b] = true
-			out = append(out, b)
+	for _, b := range candidates {
+		if seen[b] {
+			continue
 		}
+		seen[b] = true
+		if b != "" && (has == nil || !has(b)) {
+			continue
+		}
+		out = append(out, b)
 	}
 	return out
+}
+
+func browserHasCookies(name string) bool {
+	root := browserConfigDir(name)
+	if root == "" {
+		return false
+	}
+	file := "Cookies"
+	if name == "firefox" {
+		file = "cookies.sqlite"
+	}
+	matches, err := filepath.Glob(filepath.Join(root, "*", file))
+	return err == nil && len(matches) > 0
+}
+
+func browserConfigDir(name string) string {
+	config := os.Getenv("XDG_CONFIG_HOME")
+	if config == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		config = filepath.Join(home, ".config")
+	}
+	switch name {
+	case "brave":
+		return filepath.Join(config, "BraveSoftware", "Brave-Browser")
+	case "chromium":
+		return filepath.Join(config, "chromium")
+	case "chrome":
+		return filepath.Join(config, "google-chrome")
+	case "edge":
+		return filepath.Join(config, "microsoft-edge")
+	default:
+		return ""
+	}
 }
 
 func CookieArgs(browser string) []string {

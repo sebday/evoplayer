@@ -311,6 +311,8 @@ func downloadTrack(ctx context.Context, client *Client, track *Track, dest strin
 				err = nil
 			} else if isDRMError(yerr) || isDRMError(err) {
 				return ytdlp.ErrDRM
+			} else if isGeoError(yerr) {
+				err = fmt.Errorf("not available in this region")
 			} else {
 				err = fmt.Errorf("%w; %v", err, yerr)
 			}
