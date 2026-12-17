@@ -758,8 +758,66 @@ Item {
                 })
             }
 
+            // Follow the playing row on the now-playing list only when that row
+            // was already on screen, so a scrolled-away queue stays where it is.
+            readonly property bool onNowPlaying: view.mode === "queue" && view.listSource() === "queue" && visible
+            property string followedPath: ""
+            property bool followedHere: false
+
+            function playingRow(path) {
+                var rows = view.playlistRows() || []
+                path = String(path || "")
+                if (!path)
+                    return -1
+                for (var i = 0; i < rows.length; i++) {
+                    if (String(rows[i] && rows[i].path || "") === path)
+                        return i
+                }
+                return -1
+            }
+
+            function rowOnScreen(index) {
+                if (index < 0 || index >= count)
+                    return false
+                var headerH = headerItem ? headerItem.height : 0
+                var top = headerH + index * pane.rowH
+                var bottom = top + pane.rowH
+                return bottom > contentY + 1 && top < contentY + height - 1
+            }
+
+            function followNowPlaying() {
+                var path = String(view.trackPath || "")
+                var prev = followedPath
+                var watching = followedHere && onNowPlaying
+                followedPath = path
+                if (!watching || !prev || prev === path || view.holdScroll || view.reorderScroll >= 0)
+                    return
+                var prevAt = playingRow(prev)
+                if (!rowOnScreen(prevAt))
+                    return
+                Qt.callLater(function() {
+                    if (!list.onNowPlaying)
+                        return
+                    var at = list.playingRow(path)
+                    if (at < 0 || at >= list.count)
+                        return
+                    list.positionViewAtIndex(at, ListView.Contain)
+                })
+            }
+
+            function noteNowPlaying() {
+                followedPath = String(view.trackPath || "")
+                followedHere = onNowPlaying
+            }
+
+            onOnNowPlayingChanged: noteNowPlaying()
+            Component.onCompleted: noteNowPlaying()
+
             Connections {
                 target: view
+                function onTrackPathChanged() {
+                    list.followNowPlaying()
+                }
                 function onPlaylistIdxChanged() {
                     if (view.mode !== "queue" || view.playlistIdx < 0 || view.holdScroll)
                         return
