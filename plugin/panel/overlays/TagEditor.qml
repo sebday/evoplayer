@@ -364,6 +364,17 @@ Item {
                 value: editor.view.tagTags
                 onEdited: function(text) { if (editor.view.tagTags !== text) editor.view.tagTags = text }
             }
+            Text {
+                visible: editor.showArt && text !== ""
+                width: parent.width
+                textFormat: Text.PlainText
+                text: editor.fileName(editor.view.tagPath)
+                color: Theme.muted
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeXs
+                elide: Text.ElideMiddle
+                wrapMode: Text.NoWrap
+            }
         }
 
         Text {
