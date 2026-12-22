@@ -34,6 +34,8 @@ Item {
 
                     Canvas {
                         anchors.fill: parent
+                        property string paletteKey: Theme.paletteKey
+                        onPaletteKeyChanged: requestPaint()
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onPaint: {
@@ -85,6 +87,8 @@ Item {
 
                     Canvas {
                         anchors.fill: parent
+                        property string paletteKey: Theme.paletteKey
+                        onPaletteKeyChanged: requestPaint()
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onPaint: {
@@ -126,8 +130,10 @@ Item {
                         anchors.fill: parent
                         property bool shuffleOn: view.shuffle
                         property bool repeating: view.repeatOn
+                        property string paletteKey: Theme.paletteKey
                         onShuffleOnChanged: requestPaint()
                         onRepeatingChanged: requestPaint()
+                        onPaletteKeyChanged: requestPaint()
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onPaint: {
@@ -218,7 +224,9 @@ Item {
                     Canvas {
                         anchors.fill: parent
                         property bool liked: view.liked
+                        property string paletteKey: Theme.paletteKey
                         onLikedChanged: requestPaint()
+                        onPaletteKeyChanged: requestPaint()
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onPaint: {
@@ -264,7 +272,9 @@ Item {
                     Canvas {
                         anchors.fill: parent
                         property bool open: view.mode === "library"
+                        property string paletteKey: Theme.paletteKey
                         onOpenChanged: requestPaint()
+                        onPaletteKeyChanged: requestPaint()
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onPaint: {

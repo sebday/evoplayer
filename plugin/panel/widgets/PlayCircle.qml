@@ -27,7 +27,9 @@ Item {
     Canvas {
         anchors.fill: parent
         property bool pause: circle.pause
+        property string paletteKey: Theme.paletteKey
         onPauseChanged: requestPaint()
+        onPaletteKeyChanged: requestPaint()
         onWidthChanged: requestPaint()
         onPaint: {
             var ctx = getContext("2d")

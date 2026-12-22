@@ -117,6 +117,8 @@ Item {
 
     signal seekRequested(real fraction)
 
+    property string paletteKey: Theme.paletteKey
+    onPaletteKeyChanged: wave.requestPaint()
     onPeaksChanged: wave.requestPaint()
     onProgressChanged: wave.requestPaint()
     onWidthChanged: wave.requestPaint()
