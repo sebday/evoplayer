@@ -109,6 +109,37 @@ func CmdSeek(env paths.Env, exe, sec string) error {
 	return err
 }
 
+func CmdDaemon(env paths.Env, args []string) error {
+	if len(args) == 0 || args[0] != "stop" {
+		return fmt.Errorf("usage: evoplayer daemon stop")
+	}
+	restartDaemon(env)
+	return nil
+}
+
+func CmdRepeat(env paths.Env, exe, mode string) error {
+	if err := EnsureDaemon(env, exe); err != nil {
+		return err
+	}
+	on := false
+	switch mode {
+	case "toggle":
+		st, err := PlaybackStatus(env)
+		if err != nil {
+			return err
+		}
+		on = !st.Repeat
+	case "on":
+		on = true
+	case "off":
+		on = false
+	default:
+		return fmt.Errorf("unknown repeat mode: %s", mode)
+	}
+	_, err := ipcOK(env, "playback.repeat.set", map[string]bool{"on": on})
+	return err
+}
+
 func CmdShuffle(env paths.Env, exe, mode string) error {
 	if err := EnsureDaemon(env, exe); err != nil {
 		return err
@@ -128,7 +159,7 @@ func CmdShuffle(env paths.Env, exe, mode string) error {
 	default:
 		return fmt.Errorf("unknown shuffle mode: %s", mode)
 	}
-	_, err := ipcOK(env, "playback.shuffle", map[string]bool{"on": on})
+	_, err := ipcOK(env, "playback.shuffle.set", map[string]bool{"on": on})
 	return err
 }
 

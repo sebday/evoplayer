@@ -146,14 +146,14 @@ func CmdPlaylist(env paths.Env, args []string) error {
 	return nil
 }
 
-func CmdFavorite(env paths.Env, args []string) error {
+func CmdLike(env paths.Env, args []string) error {
 	jsonOut := false
 	path := ""
 	for _, a := range args {
 		switch a {
 		case "--json":
 			jsonOut = true
-		case "favorite", "toggle":
+		case "like", "favorite", "toggle":
 			continue
 		default:
 			if !strings.HasPrefix(a, "-") && path == "" {
@@ -162,7 +162,7 @@ func CmdFavorite(env paths.Env, args []string) error {
 		}
 	}
 	if path == "" {
-		return fmt.Errorf("usage: evoplayer favorite toggle <path> [--json]")
+		return fmt.Errorf("usage: evoplayer like <path> [--json]")
 	}
 	out, err := playlist.FavoriteToggle(playlist.EnvFrom(env), path)
 	if err != nil {

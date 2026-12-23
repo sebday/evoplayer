@@ -17,7 +17,7 @@ import (
 
 func CmdScrobble(env paths.Env, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: evoplayer scrobble <auth|token|nowplaying|submit|recent|touch>")
+		return fmt.Errorf("usage: evoplayer scrobble <auth|token|now-playing|submit|recent|touch>")
 	}
 	switch args[0] {
 	case "auth":
@@ -27,7 +27,7 @@ func CmdScrobble(env paths.Env, args []string) error {
 			return fmt.Errorf("usage: evoplayer scrobble token <token>")
 		}
 		return scrobbleToken(args[1])
-	case "nowplaying":
+	case "now-playing", "nowplaying":
 		return scrobbleNowPlaying(env)
 	case "submit":
 		started := int64(0)
@@ -54,7 +54,7 @@ func CmdScrobble(env paths.Env, args []string) error {
 		}
 		return scrobbleRecent(env, limit, jsonOut)
 	default:
-		return fmt.Errorf("usage: evoplayer scrobble <auth|token|nowplaying|submit|recent|touch>")
+		return fmt.Errorf("usage: evoplayer scrobble <auth|token|now-playing|submit|recent|touch>")
 	}
 }
 
@@ -95,7 +95,7 @@ func scrobbleToken(token string) error {
 func scrobbleNowPlaying(env paths.Env) error {
 	secrets.Load()
 	if DaemonUp(env) {
-		_, err := ipcOK(env, "scrobble.nowplaying", nil)
+		_, err := ipcOK(env, "scrobble.now_playing", nil)
 		return err
 	}
 	st, err := currentTrack(env)

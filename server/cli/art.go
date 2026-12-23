@@ -75,7 +75,7 @@ func CmdArt(env paths.Env, args []string) error {
 		fmt.Printf("cleared %s\n", path)
 		return nil
 	case "maintain":
-		return runLibraryJob(env, "library.art.maintain", nil)
+		return runLibraryJob(env, "job.art_maintain", nil)
 	case "notify-cache":
 		path, err := parseArtPath(args[1:])
 		if err != nil {

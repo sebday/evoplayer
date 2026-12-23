@@ -32,7 +32,7 @@ func warnLastfmCredentialsMissing() {
 
 func (d *Daemon) handleScrobble(req ipc.Request) (interface{}, error) {
 	switch req.Method {
-	case "scrobble.nowplaying":
+	case "scrobble.now_playing":
 		return nil, d.scrobbleNowPlaying()
 	case "scrobble.submit":
 		var p struct {

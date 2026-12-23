@@ -309,7 +309,7 @@ Item {
             return
         enrichBusy = true
         enrichCurrentPath = p
-        ipcCall("library.meta", { path: p }, function(ok, msg) {
+        ipcCall("library.track.get", { path: p }, function(ok, msg) {
             enrichBusy = false
             var requested = String(enrichCurrentPath || "")
             if (ok && msg && msg.data && requested && requested === String(root.enrichPath || "")) {
@@ -411,7 +411,7 @@ Item {
             if (ok && msg && msg.data)
                 root.applyStatePayload(msg.data)
         }
-        ipcCall("subscribe", undefined, applyState)
+        ipcCall("state.subscribe", undefined, applyState)
         ipcCall("state.get", undefined, applyState)
         ipcCall("job.status", {}, function(ok, msg) {
             if (!ok || !msg || !msg.data)

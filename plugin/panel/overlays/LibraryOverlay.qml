@@ -198,7 +198,7 @@ Item {
                 detail: "Rescan the library"
                 action: "Rebuild"
                 ready: !pane.jobRunning()
-                onActivated: view.startLibraryJob("library.cache", { force: true })
+                onActivated: view.startLibraryJob("job.cache", { force: true })
             }
 
             LibraryRow {
@@ -207,7 +207,7 @@ Item {
                 detail: "Bring in files from incoming"
                 action: "Import"
                 ready: !pane.jobRunning() && (view.incomingFiles || []).length > 0
-                onActivated: view.startLibraryJob("library.import", {})
+                onActivated: view.startLibraryJob("job.import", {})
             }
 
             LibraryRow {
@@ -216,7 +216,7 @@ Item {
                 detail: "Download liked SoundCloud tracks"
                 action: "Sync Likes"
                 ready: !pane.jobRunning()
-                onActivated: view.startLibraryJob("library.soundcloud.download", { import: false })
+                onActivated: view.startLibraryJob("job.likes_sync", { import: false })
             }
 
             LibraryRow {

@@ -31,7 +31,7 @@ func ipcTraceInteresting(method string) bool {
 		strings.HasPrefix(method, "queue."),
 		method == "viz.subscribe",
 		method == "viz.unsubscribe",
-		method == "subscribe":
+		method == "state.subscribe":
 		return true
 	default:
 		return false
@@ -65,7 +65,7 @@ func traceIPCParams(method string, params json.RawMessage) string {
 			start = filepath.Base(start)
 		}
 		return fmt.Sprintf("paths=%d start=%q", len(p.Paths), start)
-	case "queue.play_path":
+	case "queue.play":
 		var p struct {
 			Path string `json:"path"`
 		}

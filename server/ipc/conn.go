@@ -41,7 +41,7 @@ func (c *clientConn) writeRaw(b []byte) error {
 func isSlowMethod(method string) bool {
 	switch {
 	case strings.HasPrefix(method, "library."):
-		return method != "library.meta"
+		return method != "library.track.get"
 	case strings.HasPrefix(method, "job."):
 		return true
 	case strings.HasPrefix(method, "scrobble."):

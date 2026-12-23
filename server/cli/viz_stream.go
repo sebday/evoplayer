@@ -46,7 +46,7 @@ func cmdVizStream(env paths.Env, exe string, fps int) error {
 		case <-sig:
 			return nil
 		case <-ticker.C:
-			resp, err := conn.Call("spectrum.get", nil)
+			resp, err := conn.Call("viz.get", nil)
 			if err != nil {
 				return err
 			}
@@ -72,7 +72,7 @@ func cmdSpectrumGet(env paths.Env, exe string) error {
 	if err := EnsureDaemon(env, exe); err != nil {
 		return err
 	}
-	resp, err := ipcOK(env, "spectrum.get", nil)
+	resp, err := ipcOK(env, "viz.get", nil)
 	if err != nil {
 		return err
 	}

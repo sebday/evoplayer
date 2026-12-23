@@ -35,6 +35,8 @@ func main() {
 		err = cli.CmdStart(env, exe)
 	case "restart":
 		err = cli.CmdRestart(env, exe)
+	case "daemon":
+		err = cli.CmdDaemon(env, args)
 	case "stop":
 		err = cli.CmdStop(env)
 	case "close":
@@ -73,6 +75,12 @@ func main() {
 		err = cli.CmdStatus(env, exe, hasJSON(args))
 	case "open":
 		err = cli.CmdOpen(env, exe, hasJSON(args))
+	case "repeat":
+		mode := "toggle"
+		if len(args) > 0 {
+			mode = args[0]
+		}
+		err = cli.CmdRepeat(env, exe, mode)
 	case "queue":
 		if len(args) == 0 {
 			err = fmt.Errorf("usage: evoplayer queue <append|play|extend|up-next>")
@@ -112,6 +120,8 @@ func main() {
 		err = cli.CmdLibrary(env, args)
 	case "cache":
 		err = cli.CmdCache(env, args)
+	case "stats":
+		err = cli.CmdStats(env, args)
 	case "scrobble":
 		err = cli.CmdScrobble(env, args)
 	case "playback":
@@ -124,20 +134,24 @@ func main() {
 		err = cli.CmdLastfm(env, args)
 	case "playlist":
 		err = cli.CmdPlaylist(env, args)
-	case "favorite":
-		err = cli.CmdFavorite(env, args)
+	case "like", "favorite":
+		err = cli.CmdLike(env, args)
 	case "current":
-		err = cli.CmdCurrent(env, args)
+		if len(args) > 0 && args[0] == "path" {
+			err = cli.CmdOpen(env, exe, hasJSON(args))
+		} else {
+			err = cli.CmdCurrent(env, args)
+		}
 	case "warm":
 		err = cli.CmdWarm(env, args)
+	case "likes":
+		err = cli.CmdLikes(env, args)
 	case "download":
 		err = cli.CmdDownload(env, args)
 	case "soundcloud":
 		err = cli.CmdSoundCloud(env, args)
 	case "discover":
 		err = cli.CmdDiscover(env, args)
-	case "stats":
-		err = cli.CmdStats(env, args)
 	case "job":
 		err = cli.CmdJob(env, args)
 	case "art":

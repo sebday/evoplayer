@@ -708,7 +708,7 @@ Item {
     }
 
     function setIncomingGenre(path, folder) {
-        ipc("library.incoming.set_genre", { path: path, folder: folder }, function() {
+        ipc("library.incoming.set_folder", { path: path, folder: folder }, function() {
             root.incomingGenrePath = ""
             root.err = ""
             root.loadIncoming()
@@ -754,7 +754,7 @@ Item {
         } else if (!path) {
             seedArt = artSource()
         }
-        discoverCall("discover.similar", params, function(data) {
+        discoverCall("discover.list", params, function(data) {
             if (root.mode !== "discover")
                 return
             data = data || {}
@@ -1085,7 +1085,7 @@ Item {
         if (!service || !service.ipcCall)
             return
         var gen = ++relatedGen
-        service.ipcCall("discover.similar", { paths: paths }, function(ok, msg) {
+        service.ipcCall("discover.list", { paths: paths }, function(ok, msg) {
             if (gen !== root.relatedGen || root.queuePaths().join("\n") !== key)
                 return
             if (!ok) {
@@ -1163,7 +1163,7 @@ Item {
         relatedFollowKey = key
         if (!service || !service.ipcCall)
             return
-        service.ipcCall("playback.follow", { ids: ids }, function() {})
+        service.ipcCall("playback.follow.set", { ids: ids }, function() {})
     }
 
     function relatedRow(index) {
@@ -1580,13 +1580,13 @@ Item {
         if (!path)
             return
         if (queueHas(path)) {
-            ipc("queue.play_path", { path: path }, null)
+            ipc("queue.play", { path: path }, null)
             return
         }
         ipc("queue.append", { paths: [path] }, function() {
             root.err = ""
             root.loadQueue()
-            root.ipc("queue.play_path", { path: path }, null)
+            root.ipc("queue.play", { path: path }, null)
         })
     }
 
@@ -1615,13 +1615,13 @@ Item {
             paths.push(path)
         }
         if (!paths.length) {
-            ipc("queue.play_path", { path: start }, null)
+            ipc("queue.play", { path: start }, null)
             return
         }
         ipc("queue.append", { paths: paths }, function() {
             root.err = ""
             root.loadQueue()
-            root.ipc("queue.play_path", { path: start }, null)
+            root.ipc("queue.play", { path: start }, null)
         })
     }
 
@@ -1744,11 +1744,11 @@ Item {
         if (!name)
             return
         var kind = page.kind
-        var method = "library.artist.favorite"
+        var method = "library.artist.star"
         if (kind === "album")
-            method = "library.album.favorite"
+            method = "library.album.star"
         else if (kind === "label")
-            method = "library.label.favorite"
+            method = "library.label.star"
         ipc(method, { name: name }, function(data) {
             var starred = !!(data && data.starred)
             if (root.page && root.page.kind === kind && String(root.page.name || "") === name && root.pageData)
@@ -2578,7 +2578,7 @@ Item {
             }
             var track = queue[playlistIdx]
             if (track && track.path)
-                ipc("queue.play_path", { path: track.path }, null)
+                ipc("queue.play", { path: track.path }, null)
             return
         }
     }
@@ -2616,7 +2616,7 @@ Item {
             likeSoundCloud(id, path, row && row.artist, row && row.title, !!(row && row.liked))
             return
         }
-        ipc("library.favorite.toggle", { path: path }, function(data) {
+        ipc("library.like.toggle", { path: path }, function(data) {
             root.err = ""
             root.patchLiked(path, !!(data && data.liked))
             root.refreshPlaylistCounts()
@@ -2671,8 +2671,9 @@ Item {
             likePendingId = id
             rememberLike(id, true)
         }
-        ipc("library.soundcloud.like", {
-            id: Number(id),
+        ipc("library.link.like", {
+            source: "soundcloud",
+            id: id,
             like: want,
             artist: String(artist || ""),
             title: String(title || "")
@@ -2848,7 +2849,7 @@ Item {
             return
         }
         var path = paths[i]
-        ipc("library.favorite.toggle", { path: path }, function(data) {
+        ipc("library.like.toggle", { path: path }, function(data) {
             root.err = ""
             root.patchLiked(path, !!(data && data.liked))
             root.likeNext(paths, i + 1)
@@ -3265,7 +3266,7 @@ Item {
         prefetchIndex("artist")
         prefetchIndex("album")
         prefetchIndex("label")
-        ipc("library.search", { mode: "search", query: q }, function(data) {
+        ipc("library.track.search", { mode: "search", query: q }, function(data) {
             if (gen !== root.searchGen)
                 return
             var items = Array.isArray(data) ? data : []
@@ -3750,9 +3751,9 @@ Item {
         var wantShuffle = next === 1 || next === 3
         var wantRepeat = next === 2 || next === 3
         if (wantShuffle !== shuffle)
-            ipc("playback.shuffle", { on: wantShuffle }, null)
+            ipc("playback.shuffle.set", { on: wantShuffle }, null)
         if (wantRepeat !== repeatOn)
-            ipc("playback.repeat", { on: wantRepeat }, null)
+            ipc("playback.repeat.set", { on: wantRepeat }, null)
     }
 
     function seekTo(sec) {

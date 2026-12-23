@@ -229,7 +229,7 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 	switch req.Method {
 	case "state.get":
 		return status.EnrichLight(d.env(), d.Actor.Snapshot()), nil
-	case "subscribe":
+	case "state.subscribe":
 		return status.EnrichFull(d.env(), d.Actor.Snapshot()), nil
 	case "playback.toggle":
 		st := d.Actor.Snapshot()
@@ -249,7 +249,7 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return nil, nil
-	case "playback.follow":
+	case "playback.follow.set":
 		var p struct {
 			IDs []int64 `json:"ids"`
 		}
@@ -285,7 +285,7 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 			"paths":          len(p.Paths),
 			"queue_revision": d.Actor.QueueRevision(),
 		}, nil
-	case "queue.play_path":
+	case "queue.play":
 		var p struct {
 			Path string `json:"path"`
 		}
@@ -365,7 +365,7 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 		}
 		go func() { d.Actor.AdjustVolume(p.Delta) }()
 		return nil, nil
-	case "playback.shuffle":
+	case "playback.shuffle.set":
 		var p struct {
 			On bool `json:"on"`
 		}
@@ -374,7 +374,7 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 		}
 		go func() { d.Actor.SetShuffle(p.On) }()
 		return nil, nil
-	case "playback.repeat":
+	case "playback.repeat.set":
 		var p struct {
 			On bool `json:"on"`
 		}
@@ -419,7 +419,7 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 		return map[string]any{"subscribed": true}, nil
 	case "viz.unsubscribe":
 		return map[string]any{"subscribed": false}, nil
-	case "spectrum.get":
+	case "viz.get":
 		levels := d.Actor.VizAnalyzer().Snapshot()
 		out := make([]float64, len(levels))
 		for i, v := range levels {
@@ -434,9 +434,6 @@ func (d *Daemon) handle(req ipc.Request) (interface{}, error) {
 		domain := methodDomain(req.Method)
 		switch domain {
 		case "library":
-			if req.Method == "library.import" || req.Method == "library.cache" || req.Method == "library.soundcloud.download" || req.Method == "library.download" || req.Method == "library.art.maintain" {
-				return d.handleJob(req)
-			}
 			return d.handleLibrary(req)
 		case "job":
 			return d.handleJob(req)

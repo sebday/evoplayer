@@ -8,7 +8,7 @@ import (
 
 func CmdPlaybackGroup(env paths.Env, exe string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle>")
+		return fmt.Errorf("usage: evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle|repeat>")
 	}
 	switch args[0] {
 	case "toggle":
@@ -41,7 +41,13 @@ func CmdPlaybackGroup(env paths.Env, exe string, args []string) error {
 			mode = args[1]
 		}
 		return CmdShuffle(env, exe, mode)
+	case "repeat":
+		mode := "toggle"
+		if len(args) > 1 {
+			mode = args[1]
+		}
+		return CmdRepeat(env, exe, mode)
 	default:
-		return fmt.Errorf("usage: evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle>")
+		return fmt.Errorf("usage: evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle|repeat>")
 	}
 }

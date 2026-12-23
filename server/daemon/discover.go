@@ -20,7 +20,7 @@ const (
 
 func (d *Daemon) handleDiscover(req ipc.Request) (interface{}, error) {
 	switch req.Method {
-	case "discover.similar":
+	case "discover.list":
 		var p struct {
 			Path  string   `json:"path"`
 			Paths []string `json:"paths"`

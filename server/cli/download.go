@@ -8,6 +8,14 @@ import (
 	"github.com/sebday/evoplayer/server/paths"
 )
 
+func CmdLikes(env paths.Env, args []string) error {
+	if len(args) == 0 || args[0] != "sync" {
+		return fmt.Errorf("usage: evoplayer likes sync [--import]")
+	}
+	doImport := hasFlag(args, "--import")
+	return runLibraryJob(env, "job.likes_sync", map[string]any{"import": doImport})
+}
+
 func CmdDownload(env paths.Env, args []string) error {
 	if len(args) > 0 && strings.EqualFold(args[0], "url") {
 		return fmt.Errorf("usage: evoplayer download <youtube-or-soundcloud-url> [--no-import]")
@@ -15,8 +23,10 @@ func CmdDownload(env paths.Env, args []string) error {
 	if url, rest := popHTTPArg(args); url != "" {
 		return runDownloadURL(env, append([]string{url}, rest...))
 	}
-	doImport := hasFlag(args, "--import")
-	return runLibraryJob(env, "library.soundcloud.download", map[string]any{"import": doImport})
+	if len(args) == 0 || hasFlag(args, "--import") {
+		return CmdLikes(env, append([]string{"sync"}, args...))
+	}
+	return fmt.Errorf("usage: evoplayer download <youtube-or-soundcloud-url> [--no-import]")
 }
 
 func runDownloadURL(env paths.Env, args []string) error {
@@ -40,7 +50,7 @@ func runDownloadURL(env paths.Env, args []string) error {
 	if noImport {
 		params["import"] = false
 	}
-	return runLibraryJob(env, "library.download", params)
+	return runLibraryJob(env, "job.download", params)
 }
 
 func popHTTPArg(args []string) (string, []string) {

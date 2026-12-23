@@ -78,8 +78,8 @@ evoplayer                    # open the panel (default)
 evoplayer serve              # daemon only (playback, IPC, MPRIS, jobs)
 evoplayer start              # start daemon if needed
 evoplayer restart
-evoplayer stop
-evoplayer close              # stop playback
+evoplayer daemon stop        # stop the daemon
+evoplayer playback stop      # stop playback
 evoplayer version
 ```
 
@@ -91,11 +91,12 @@ evoplayer next
 evoplayer prev
 evoplayer seek <seconds>
 evoplayer shuffle [on|off|toggle]
+evoplayer repeat [on|off|toggle]
 evoplayer volume <delta|set> [value]
 evoplayer load <path> [--folder] [--json]
 evoplayer status [--json]
-evoplayer open [--json]
-evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle> …
+evoplayer current path [--json]
+evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle|repeat> …
 ```
 
 ### Queue
@@ -110,33 +111,33 @@ evoplayer queue up-next [--limit N] [--json]
 ### Library
 
 ```bash
-evoplayer browse <path> [--json] [--offset N] [--limit N]
-evoplayer meta <path> [--json]
-evoplayer genres [--json]
-evoplayer tracks <genre> [--json]
-evoplayer find <query> [--artist|--genre|--year|--album|--label <value>] [--json]
-evoplayer cache [--force] [<genre>] [--prune-art] [--json]
-evoplayer stats [--json]
-evoplayer library browse|meta|import|cache|download …
+evoplayer library browse <path> [--json] [--offset N] [--limit N]
+evoplayer library meta <path> [--json]
+evoplayer library genres [--json]
+evoplayer library tracks <genre> [--json]
+evoplayer library search <query> [--artist|--genre|--year|--album|--label <value>] [--json]
+evoplayer library cache [--force] [<genre>] [--prune-art] [--json]
+evoplayer library stats [--json]
+evoplayer library browse|meta|search|import|incoming|cache|download …
 ```
 
 ### Downloads and jobs
 
 ```bash
-evoplayer download [--import]                    # SoundCloud likes sync
+evoplayer likes sync [--import]                  # SoundCloud likes sync
 evoplayer download <url> [--no-import]           # YouTube or SoundCloud URL
 evoplayer discover [--json]                      # similar SoundCloud tracks for the current song
 evoplayer discover keep|dismiss <id>
-evoplayer job status|stop|cancel [--json]
+evoplayer job status|cancel [--json]
 ```
 
-### Playlists and favorites
+### Playlists and likes
 
 ```bash
 evoplayer playlist [name] [--json] [--offset N] [--limit N]
 evoplayer playlist create|rename|delete|star <name> …
-evoplayer favorite <path>
-evoplayer current [load|save|clear] [--json]
+evoplayer like <path>
+evoplayer current [load|save|clear|path] [--json]
 ```
 
 ### Tags, art, and library tools
@@ -156,7 +157,7 @@ evoplayer placement log|undo-plan [--json] [--undoable] [--limit N]
 ### Scrobbling and history
 
 ```bash
-evoplayer scrobble auth|token|nowplaying|submit|recent|touch …
+evoplayer scrobble auth|token|now-playing|submit|recent|touch …
 evoplayer lastfm recording-mbid …
 evoplayer history report [--json] [--week N] [--limit N]
 evoplayer jsonlog scrobble-recent|queue-up-next …
@@ -172,8 +173,9 @@ evoplayer viz apply|stream [--fps N]|get
 ### Examples
 
 ```bash
-evoplayer download https://soundcloud.com/you/likes
-evoplayer cache --force drum&bass
+evoplayer likes sync
+evoplayer download https://soundcloud.com/artist/track
+evoplayer library cache --force drum&bass
 evoplayer viz stream --fps 30
 ```
 

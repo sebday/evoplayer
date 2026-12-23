@@ -8,7 +8,7 @@ import (
 
 func CmdJob(env paths.Env, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: evoplayer job <status|stop> [--json]")
+		return fmt.Errorf("usage: evoplayer job <status|cancel> [--json]")
 	}
 	switch args[0] {
 	case "status":

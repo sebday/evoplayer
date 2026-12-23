@@ -99,7 +99,7 @@ func (d *Daemon) broadcastViz(levels []float32) {
 func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 	libEnv := library.EnvFrom(d.env())
 	switch req.Method {
-	case "library.meta":
+	case "library.track.get":
 		var p struct {
 			Path string `json:"path"`
 		}
@@ -121,7 +121,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			"folders": folders,
 			"genres":  folders,
 		}, nil
-	case "library.incoming.set_genre":
+	case "library.incoming.set_folder":
 		var p struct {
 			Path   string `json:"path"`
 			Genre  string `json:"genre"`
@@ -135,7 +135,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			folder = strings.TrimSpace(p.Genre)
 		}
 		return library.SetIncomingGenre(libEnv, p.Path, folder)
-	case "library.search":
+	case "library.track.search":
 		var p struct {
 			Mode  string `json:"mode"`
 			Query string `json:"query"`
@@ -165,15 +165,15 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return library.Index(libEnv, p.Kind)
-	case "library.artist.favorite":
+	case "library.artist.star":
 		return toggleNamedStar(req, func(name string) (bool, error) {
 			return library.ToggleArtistStar(libEnv, name)
 		})
-	case "library.album.favorite":
+	case "library.album.star":
 		return toggleNamedStar(req, func(name string) (bool, error) {
 			return library.ToggleAlbumStar(libEnv, name)
 		})
-	case "library.label.favorite":
+	case "library.label.star":
 		return toggleNamedStar(req, func(name string) (bool, error) {
 			return library.ToggleLabelStar(libEnv, name)
 		})
@@ -216,7 +216,7 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return playlist.TracksPageFor(playlist.EnvFrom(d.env()), p.Name, p.Offset, p.Limit)
-	case "library.favorite.toggle":
+	case "library.like.toggle":
 		var p struct {
 			Path string `json:"path"`
 		}
@@ -487,23 +487,6 @@ func (d *Daemon) handleLibrary(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return d.playLink(playParams.Source, playParams.ID, playParams.URL)
-	case "library.soundcloud.like":
-		var likeParams struct {
-			ID     int64  `json:"id"`
-			Artist string `json:"artist"`
-			Title  string `json:"title"`
-			Folder string `json:"folder"`
-			Genre  string `json:"genre"`
-			Like   *bool  `json:"like"`
-		}
-		if err := ipc.DecodeParams(req.Params, &likeParams); err != nil {
-			return nil, err
-		}
-		want := true
-		if likeParams.Like != nil {
-			want = *likeParams.Like
-		}
-		return d.likeSoundCloud(likeParams.ID, likeParams.Artist, likeParams.Title, linkFolder(likeParams.Folder, likeParams.Genre), want)
 	default:
 		return nil, ipc.ErrUnknownMethod(req.Method)
 	}
@@ -577,7 +560,7 @@ func (d *Daemon) handleJob(req ipc.Request) (interface{}, error) {
 			name = st.Name
 		}
 		return map[string]any{"cancelled": cancelled, "name": name}, nil
-	case "library.import":
+	case "job.import":
 		st, err := d.jobs.Start("import", func(ctx context.Context) error {
 			if err := d.runImportJob(ctx); err != nil {
 				return err
@@ -596,7 +579,7 @@ func (d *Daemon) handleJob(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return st, nil
-	case "library.cache":
+	case "job.cache":
 		var p struct {
 			Genre string `json:"genre"`
 			Force bool   `json:"force"`
@@ -614,7 +597,7 @@ func (d *Daemon) handleJob(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return st, nil
-	case "library.soundcloud.download":
+	case "job.likes_sync":
 		var p struct {
 			Import bool `json:"import"`
 		}
@@ -630,7 +613,7 @@ func (d *Daemon) handleJob(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return st, nil
-	case "library.download":
+	case "job.download":
 		var p struct {
 			URL    string `json:"url"`
 			Import *bool  `json:"import"`
@@ -668,7 +651,7 @@ func (d *Daemon) handleJob(req ipc.Request) (interface{}, error) {
 			return nil, err
 		}
 		return st, nil
-	case "library.art.maintain":
+	case "job.art_maintain":
 		st, err := d.jobs.Start("art-maintain", func(context.Context) error {
 			return d.runArtMaintain(true)
 		})

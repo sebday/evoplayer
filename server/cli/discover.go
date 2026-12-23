@@ -58,7 +58,7 @@ func discoverSimilar(env paths.Env, args []string) error {
 	if strings.TrimSpace(st.Path) == "" {
 		return fmt.Errorf("evoplayer: nothing playing")
 	}
-	resp, err := ipcOK(env, "discover.similar", map[string]any{"path": st.Path})
+	resp, err := ipcOK(env, "discover.list", map[string]any{"path": st.Path})
 	if err != nil {
 		return err
 	}

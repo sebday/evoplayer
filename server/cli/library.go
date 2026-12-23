@@ -126,7 +126,7 @@ func CmdTracks(env paths.Env, args []string) error {
 
 func CmdLibrary(env paths.Env, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: evoplayer library <browse|meta|import|incoming|cache|download>")
+		return fmt.Errorf("usage: evoplayer library <browse|meta|search|genres|tracks|stats|import|incoming|cache|download>")
 	}
 	switch args[0] {
 	case "browse":
@@ -136,11 +136,22 @@ func CmdLibrary(env paths.Env, args []string) error {
 			return fmt.Errorf("usage: evoplayer library meta <path> [--json]")
 		}
 		return CmdMeta(env, args[1:])
+	case "search":
+		return CmdFind(env, args[1:])
+	case "genres":
+		return CmdGenres(env, args[1:])
+	case "tracks":
+		return CmdTracks(env, args[1:])
+	case "stats":
+		return CmdStats(env, args[1:])
 	case "import":
-		return runLibraryJob(env, "library.import", nil)
+		return runLibraryJob(env, "job.import", nil)
 	case "incoming":
 		return CmdIncoming(env, args[1:])
 	case "cache":
+		if hasFlag(args, "--prune-art") {
+			return CmdCache(env, args[1:])
+		}
 		params := map[string]any{"force": hasFlag(args, "--force")}
 		for _, a := range args[1:] {
 			if !strings.HasPrefix(a, "-") {
@@ -148,7 +159,7 @@ func CmdLibrary(env paths.Env, args []string) error {
 				break
 			}
 		}
-		return runLibraryJob(env, "library.cache", params)
+		return runLibraryJob(env, "job.cache", params)
 	case "download":
 		return CmdDownload(env, args[1:])
 	default:

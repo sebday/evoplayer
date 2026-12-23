@@ -229,7 +229,7 @@ func (s *Server) handleConn(cc *clientConn) {
 			continue
 		}
 		switch req.Method {
-		case "subscribe":
+		case "state.subscribe":
 			s.subscribe(cc)
 		case "viz.subscribe":
 			s.setViz(cc, true)
