@@ -380,6 +380,12 @@ fn paint_circle_plus(mut ctx: ui.canvas.Ctx, fill: ui.Color, glyph: ui.Color) {
     ctx.line(ui.canvas.Pt.new(14.0, 9.5), ui.canvas.Pt.new(14.0, 18.5), st)
 }
 
+fn paint_edit_dots(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    paint_disc(mut ctx, 12.0, 6.5, 1.6, ink)
+    paint_disc(mut ctx, 12.0, 12.0, 1.6, ink)
+    paint_disc(mut ctx, 12.0, 17.5, 1.6, ink)
+}
+
 fn paint_rect_solid(mut ctx: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
     ctx.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x0, y1), ink, 0)
     ctx.tri_solid(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), ink, 0)
