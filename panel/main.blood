@@ -709,7 +709,7 @@ priv fn list_total_rows(s: Model) -> u64 {
 }
 
 priv fn list_chrome_h(s: Model, vw: f32) -> f64 {
-    let banner_h: f64 = if vw > 900.0 { 212.0 } else { 218.0 }
+    let banner_h: f64 = if vw > 900.0 { 212.0 } else { 204.0 }
     let h: f64 = 18.0 + 46.0
     if s.query.trim().len() > 0 && s.incoming_folders.len() > 0 {
         h += 42.0
@@ -1833,7 +1833,7 @@ priv fn load_tags(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, 
         return
     }
     let params = std.json.object()
-    params.push("path", std.json.Value.Str(path))
+    params.push("path", std.json.Value.Str(path.clone()))
     let data = call("library.track.tags.get", params.finish()).data
     s.tag_title = field(data, "title", "")
     s.tag_artist = field(data, "artist", "")
@@ -1842,6 +1842,20 @@ priv fn load_tags(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, 
     s.tag_year = field(data, "year", "")
     s.tag_genre = field(data, "genre", "")
     s.tag_list = field(data, "tags", "")
+    let art_file = if path == s.path && s.art.len() > 0 {
+        s.art.clone()
+    } else {
+        let mp = std.json.object()
+        mp.push("path", std.json.Value.Str(path.clone()))
+        let md = call("library.track.meta", mp.finish()).data
+        let full_art = field(md, "art", "")
+        if full_art.len() > 0 {
+            full_art
+        } else {
+            field(md, "thumb", "")
+        }
+    }
+    s.tag_art_file = art_file
 }
 
 priv fn load_eq(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
@@ -2199,6 +2213,13 @@ priv fn blank_model(move error: str) -> Model {
         thumb_start: 0,
         ui_rev: 1,
         thumb_rev: 1,
+        tag_open: false,
+        tag_art_open: false,
+        tag_genre_open: false,
+        tag_tags_open: false,
+        tag_art_file: "",
+        tag_art_img: ui.ImageId.none(),
+        tag_art_loaded: "",
     }
 }
 
@@ -2347,6 +2368,13 @@ priv fn load_state() -> Model needs { std.sys.Unix, std.sys.Net, std.sys.Env, st
             thumb_start: 0,
             ui_rev: 1,
             thumb_rev: 1,
+            tag_open: false,
+            tag_art_open: false,
+            tag_genre_open: false,
+            tag_tags_open: false,
+            tag_art_file: "",
+            tag_art_img: ui.ImageId.none(),
+            tag_art_loaded: "",
         }
     }
     load_library(mut mut_model)
@@ -3206,6 +3234,33 @@ priv fn sync_thumbs(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.Win
     s.thumb_rev = s.thumb_rev.wrapping_add(1u64)
 }
 
+priv fn sync_tag_art(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    if !s.tag_open {
+        if !s.tag_art_img.is_none() {
+            win.release_image(s.tag_art_img)
+            s.tag_art_img = ui.ImageId.none()
+            s.tag_art_loaded = ""
+        }
+        return
+    }
+    if s.tag_art_file == s.tag_art_loaded && (!s.tag_art_img.is_none() || s.tag_art_file.len() == 0) {
+        return
+    }
+    if !s.tag_art_img.is_none() {
+        win.release_image(s.tag_art_img)
+        s.tag_art_img = ui.ImageId.none()
+    }
+    if s.tag_art_file.len() == 0 {
+        s.tag_art_loaded = ""
+        return
+    }
+    let uploaded = decode_upload(s.tag_art_file, mut win)
+    s.tag_art_img = uploaded
+    if !s.tag_art_img.is_none() {
+        s.tag_art_loaded = s.tag_art_file.clone()
+    }
+}
+
 priv fn row_label(row: TrackRow) -> str {
     if row.artist.len() > 0 {
         let text = row.artist.clone()
@@ -3353,11 +3408,14 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let show_genre = vw > 820.0
     let show_extra_tabs = vw > 980.0
     let search_w = if vw > 900.0 { fmin(240.0, fmax(140.0, vw * 0.28)) } else { fmin(160.0, fmax(96.0, vw * 0.22)) }
-    let banner_h = if vw > 900.0 { 212.0 } else { 218.0 }
-    let cover_side = if vw > 900.0 { 204.0 } else { fmax(120.0, banner_h - 40.0) }
-    let wave_h = if vw > 900.0 { 88.0 } else { 70.0 }
-    let clock_w = 56.0
-    let wave_w = fmax(80.0, vw - 28.0 - 18.0 - 8.0 - (if show_art && !s.cover.is_none() { cover_side + 16.0 } else { 0.0 }) - clock_w - clock_w - 20.0)
+    let banner_h = if vw > 900.0 { 212.0 } else { 204.0 }
+    let cover_side = banner_h
+    let wave_h = if vw > 900.0 { 88.0 } else { 78.0 }
+    let pos_text = if s.position.len() > 0 { s.position.clone() } else { "0:00" }
+    let dur_text = if s.duration.len() > 0 { s.duration.clone() } else { "0:00" }
+    let clock_sample = if dur_text.len() > 5 || pos_text.len() > 5 { "000:00" } else { "00:00" }
+    let clock_w = fmax(38.0, v.measure_text(clock_sample, ui_font(12.5)) + 4.0)
+    let wave_w = fmax(80.0, vw - 28.0 - 18.0 - 4.0 - (if show_art && !s.cover.is_none() { cover_side + 12.0 } else { 0.0 }) - clock_w - clock_w - 16.0)
     let wave_part = wave_w / 4.0
     let grid_cols: i64 = if vw > 1100.0 { 8 } else if vw > 860.0 { 6 } else if vw > 620.0 { 4 } else { 3 }
     let col_n = grid_cols.to_u64()
@@ -3368,24 +3426,25 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let stats_style = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
     let title_style = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(24.0)))
     let sub_style = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(12.0)))
-    let time_style = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(13.0)))
-    let clock_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.75)).with_font(ui.Font.aligned(12.0, 16u8, ui.TextAlign.Right)))
+    let time_style = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(12.5)))
+    let time_style_r = v.style(ui.Style.plain().with_color(fg).with_font(ui.Font.aligned(12.5, 16u8, ui.TextAlign.Right)))
+    let clock_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.78)).with_font(ui.Font.aligned(12.0, 16u8, ui.TextAlign.Right)))
     let clock_on = v.style(ui.Style.plain().with_color(bg).with_font(ui.Font.aligned(12.0, 16u8, ui.TextAlign.Right)))
-    let year_col = v.measure_text("0000", ui_font(11.0)) + 18.0
-    let time_col = v.measure_text("000:00", ui_font(12.0))
-    let heart_col = 24.0
-    let edit_col = 24.0
-    let genre_col = if show_genre { 140.0 } else { 0.0 }
-    let row_gaps = if show_genre { 72.0 } else { 60.0 }
-    let text_w = fmax(48.0, vw - 28.0 - 14.0 - 12.0 - 46.0 - genre_col - year_col - time_col - heart_col - edit_col - row_gaps)
+    let year_col = v.measure_text("0000", ui_font(11.0)) + 16.0
+    let time_col = v.measure_text("000:00", ui_font(12.0)) + 2.0
+    let heart_col = 22.0
+    let edit_col = 18.0
+    let genre_col = if show_genre { 136.0 } else { 0.0 }
+    let right_gaps = if show_genre { 28.0 } else { 21.0 }
+    let text_w = fmax(48.0, vw - 28.0 - 14.0 - 12.0 - 46.0 - 24.0 - genre_col - year_col - time_col - heart_col - edit_col - right_gaps)
     let year_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.78)).with_font(ui_font(11.0)))
     let year_on = v.style(ui.Style.plain().with_color(bg).with_font(ui_font(11.0)))
     let tile_name = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(12.5)))
     let tile_count = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
     let row_title = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(15.0)))
     let row_title_on = v.style(ui.Style.plain().with_color(bg).with_font(ui_font_bold(15.0)))
-    let row_meta = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(13.0)))
-    let row_meta_on = v.style(ui.Style.plain().with_color(ui.Color.srgb(30, 30, 46, 0.72)).with_font(ui_font(13.0)))
+    let row_meta = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
+    let row_meta_on = v.style(ui.Style.plain().with_color(ui.Color.srgb(30, 30, 46, 0.72)).with_font(ui_font(11.0)))
     let tab_off = v.style(ui.Style {
         animate: true,
         pressed_opacity: Option.Some(0.76),
@@ -3445,7 +3504,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
         ..ui.Style.plain().with_bg(theme_mantle()).with_radius(8.0).with_pad(ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true })
     })
     let banner_inner = v.style(ui.Style.plain().with_pad(ui.Insets { left: 18.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }))
-    let banner_text_pad = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, top: 18.0, right: 8.0, bottom: 14.0, specified: true }))
+    let banner_text_pad = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, top: 16.0, right: 4.0, bottom: 12.0, specified: true }))
     let cover_style = v.style(ui.Style.plain().with_radius(0.0))
     let badge = v.style(ui.Style.plain().with_color(fg).with_bg(theme_wash()).with_radius(3.0).with_font(ui_font_bold(11.0)).with_pad_xy(7.0, 2.0))
     let badge_text = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(11.0)))
@@ -3477,7 +3536,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let err_style = v.style(ui.Style.plain().with_color(liked).with_font(ui_font(12.0)))
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Back)
     v.key(ui.KeyIn.Char { ch: 113 }, ui.Mods { ctrl: true }, Msg.Quit)
-    if !s.text_editing && s.view != "tags" {
+    if !s.text_editing && !s.tag_open && s.view != "tags" {
         v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Toggle)
         v.key(ui.KeyIn.Char { ch: 44 }, ui.Mods {}, Msg.Prev)
         v.key(ui.KeyIn.Char { ch: 46 }, ui.Mods {}, Msg.Next)
@@ -3519,6 +3578,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let on_mixes = s.open_name == "mixes" && s.query.trim().len() == 0
     let topbar_rev = mix_rev(s.ui_rev, vw.to_i64().to_u64())
     let list_rev = mix_rev(mix_rev(s.ui_rev, s.thumb_rev), (s.scroll_y * 16.0).to_i64().to_u64())
+    v.stack("windowroot", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
     v.col("root", ui.Box { gap: 10.0, h: ui.Sizing.Fill, style: root_style }) { mut v =>
         v.row("topbar", ui.Box { gap: 10.0, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 36.0 }, align: ui.Align.Center }) { mut v =>
             v.row_rev("top-left", topbar_rev, ui.Box { gap: 10.0, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 36.0 }, align: ui.Align.Center }) { mut v =>
@@ -3611,7 +3671,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                 if !s.blur.is_none() {
                     v.image_styled("bannerblur", ui.Size { w: banner_w, h: banner_h }, s.blur, cover_style)
                 }
-                v.row("bannerbody", ui.Box { gap: 16.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center, style: banner_inner }) { mut v =>
+                v.row("bannerbody", ui.Box { gap: 12.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center, style: banner_inner }) { mut v =>
                     v.col("bannertext", ui.Box { gap: 6.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: banner_text_pad }) { mut v =>
                         v.row("caption", ui.Box { gap: 10.0, w: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
                             v.row("badgew", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: badge }) { mut v =>
@@ -3707,8 +3767,8 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             }
                         }
                         if on_now && s.path.len() > 0 {
-                            v.row("seekrow", ui.Box { gap: 10.0, w: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
-                                v.text_box("pos", if s.position.len() > 0 { s.position.clone() } else { "0:00" }, ui.Sizing.Fixed { pt: clock_w }, ui.Sizing.Hug, time_style)
+                            v.row("seekrow", ui.Box { gap: 8.0, w: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
+                                v.text_box("pos", pos_text, ui.Sizing.Fixed { pt: clock_w }, ui.Sizing.Hug, time_style)
                                 let samples = s.wave.clone()
                                 let progress = if s.duration_sec > 0.0 { s.position_sec / s.duration_sec } else { 0.0 }
                                 let viz_lvls = s.viz_levels.clone()
@@ -3777,7 +3837,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                         }
                                     }
                                 }
-                                v.text_box("dur", if s.duration.len() > 0 { s.duration.clone() } else { "0:00" }, ui.Sizing.Fixed { pt: clock_w }, ui.Sizing.Hug, time_style)
+                                v.text_box("dur", dur_text, ui.Sizing.Fixed { pt: clock_w }, ui.Sizing.Hug, time_style_r)
                             }
                         }
                     }
@@ -3829,78 +3889,6 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
         }
         if s.view == "discover" && s.discover_seed.len() > 0 {
             v.text("discseed", s.discover_seed, muted_style)
-        }
-        if s.view == "tags" {
-            v.scroll("tagform", ui.Box { gap: 6.0, h: ui.Sizing.Fill }) { mut v =>
-                if s.tag_scope.len() > 0 {
-                    v.text("tagscope", s.tag_scope, style)
-                }
-                if s.tag_mode == "single" {
-                    v.field("tag-title", "Title", s.tag_title, ui.FieldSpec { style: field_style }, { move q => Msg.TagTitle { q: q } })
-                    v.field("tag-artist", "Artist", s.tag_artist, ui.FieldSpec { style: field_style }, { move q => Msg.TagArtist { q: q } })
-                }
-                if s.tag_mode != "field" {
-                    v.field("tag-album", "Album", s.tag_album, ui.FieldSpec { style: field_style }, { move q => Msg.TagAlbum { q: q } })
-                }
-                if s.tag_mode == "single" || s.tag_mode == "album" {
-                    v.field("tag-label", "Label", s.tag_label, ui.FieldSpec { style: field_style }, { move q => Msg.TagLabel { q: q } })
-                }
-                if s.tag_mode != "field" {
-                    v.field("tag-year", "Year", s.tag_year, ui.FieldSpec { style: field_style }, { move q => Msg.TagYear { q: q } })
-                }
-                if s.tag_mode == "single" || s.tag_mode == "album" {
-                    v.field("tag-genre", "Genre", s.tag_genre, ui.FieldSpec { style: field_style }, { move q => Msg.TagGenre { q: q } })
-                    if s.genre_choices.len() > 0 {
-                        v.row("genrechips", ui.Box { gap: 6.0 }) { mut v =>
-                            loop (i: u64 = 0) {
-                                if i >= s.genre_choices.len() || i >= 8 {
-                                    break
-                                }
-                                v.button_styled("gchip-$i", s.genre_choices[i].clone(), quiet, Msg.PickGenre { name: s.genre_choices[i].clone() })
-                                continue(i + 1)
-                            }
-                        }
-                    }
-                }
-                if s.tag_mode == "field" {
-                    let tag_field = s.tag_field.clone()
-                    let field_value = if tag_field == "artist" { s.tag_artist.clone() } else if tag_field == "album" { s.tag_album.clone() } else if tag_field == "year" { s.tag_year.clone() } else if tag_field == "genre" { s.tag_genre.clone() } else { s.tag_label.clone() }
-                    v.field("tag-field", tag_field.clone(), field_value, ui.FieldSpec { style: field_style }, { move q =>
-                        if tag_field == "artist" { Msg.TagArtist { q: q } } else if tag_field == "album" { Msg.TagAlbum { q: q } } else if tag_field == "year" { Msg.TagYear { q: q } } else if tag_field == "genre" { Msg.TagGenre { q: q } } else { Msg.TagLabel { q: q } }
-                    })
-                }
-                if s.tag_mode != "many" {
-                    v.field("tag-list", "Tags", s.tag_list, ui.FieldSpec { style: field_style }, { move q => Msg.TagList { q: q } })
-                    if s.tag_choices.len() > 0 {
-                        v.row("tagchips", ui.Box { gap: 6.0 }) { mut v =>
-                            loop (i: u64 = 0) {
-                                if i >= s.tag_choices.len() || i >= 8 {
-                                    break
-                                }
-                                v.button_styled("tchip-$i", s.tag_choices[i].clone(), quiet, Msg.AddTag { name: s.tag_choices[i].clone() })
-                                continue(i + 1)
-                            }
-                        }
-                    }
-                }
-                if s.tag_mode == "single" {
-                    let base = file_name(s.tag_path.clone())
-                    if base.len() > 0 {
-                        v.text("tagfile", base, style)
-                    }
-                    v.field("tag-art", "Art path or URL", s.art_src, ui.FieldSpec { style: field_style }, { move q => Msg.TagArt { q: q } })
-                    v.row("artbtns", ui.Box { gap: 6.0 }) { mut v =>
-                        v.button_styled("artpaste", "Paste art", quiet, Msg.PasteArt)
-                        v.button_styled("artset", "Set art", quiet, Msg.SetArt)
-                        v.button_styled("artclear", "Clear art", quiet, Msg.ClearArt)
-                    }
-                }
-                v.button_styled("tagsave", "Save tags", quiet, Msg.SaveTags)
-                if s.tag_mode == "single" {
-                    v.button_styled("tagopen", "Open", quiet, Msg.OpenTrackFolder)
-                    v.button_styled("tagdelete", if s.delete_armed { "Confirm delete" } else { "Delete" }, quiet, Msg.DeleteTrack)
-                }
-            }
         }
         if s.view == "eq" {
             v.button_styled("eqon", if s.eq_enabled { "EQ on" } else { "EQ off" }, quiet, Msg.EqToggle)
@@ -4121,40 +4109,42 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                                 if row.album.len() > 0 {
                                                     upper.push(row.album.clone())
                                                 }
-                                                let meta_font = ui_font(13.0)
-                                                v.text_box("qart-$i", elide_line(mut v, upper, meta_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 18.0 }, if filled { row_meta_on } else { row_meta })
+                                                let meta_font = ui_font(11.0)
+                                                v.text_box("qart-$i", elide_line(mut v, upper, meta_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 15.0 }, if filled { row_meta_on } else { row_meta })
                                             }
                                             let title_font = if filled { ui_font_bold(15.0) } else { ui_font(15.0) }
                                             v.text_box("qtit-$i", elide_line(mut v, row.title.clone(), title_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 20.0 }, if filled { row_title_on } else { row_title })
                                         }
-                                        if show_genre {
-                                            v.row("qgencol-$i", ui.Box { w: ui.Sizing.Fixed { pt: genre_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
-                                                if row.genre.len() > 0 {
-                                                    let g = "# "
-                                                    g.push(row.genre.clone())
-                                                    v.row("qgen-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
-                                                        v.text("qgent-$i", g, if filled { year_on } else { year_style })
+                                        v.row("qright-$i", ui.Box { gap: 7.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
+                                            if show_genre {
+                                                v.row("qgencol-$i", ui.Box { w: ui.Sizing.Fixed { pt: genre_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
+                                                    if row.genre.len() > 0 {
+                                                        let g = "# "
+                                                        g.push(row.genre.clone())
+                                                        v.row("qgen-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
+                                                            v.text("qgent-$i", g, if filled { year_on } else { year_style })
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        v.row("qyrcol-$i", ui.Box { w: ui.Sizing.Fixed { pt: year_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
-                                            if row.year.len() > 0 {
-                                                v.row("qyr-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
-                                                    v.text("qyrt-$i", row.year.clone(), if filled { year_on } else { year_style })
+                                            v.row("qyrcol-$i", ui.Box { w: ui.Sizing.Fixed { pt: year_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center, justify: ui.Justify.End }) { mut v =>
+                                                if row.year.len() > 0 {
+                                                    v.row("qyr-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
+                                                        v.text("qyrt-$i", row.year.clone(), if filled { year_on } else { year_style })
+                                                    }
                                                 }
                                             }
-                                        }
-                                        v.text_box("qdur-$i", row.duration.clone(), ui.Sizing.Fixed { pt: time_col }, ui.Sizing.Hug, if filled { clock_on } else { clock_style })
-                                        let row_liked = row.liked
-                                        v.row("qlikehit-$i", ui.Box { w: ui.Sizing.Fixed { pt: heart_col }, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if filled { row_ico_hit_on } else { row_ico_hit } }) { mut v =>
-                                            v.on_click(Msg.LikeRow { path: row.path.clone(), id: row.id, id_text: row.id_text.clone(), source: row.source.clone(), url: row.url.clone(), artist: row.artist.clone(), title: row.title.clone(), liked: row.liked })
-                                            v.text(if row_liked { "qlike-on-$i" } else { "qlike-off-$i" }, "󰋑", if row_liked { row_heart_liked } else if filled { row_heart_on } else { row_heart_off })
-                                        }
-                                        if row.path.len() > 0 && s.view != "discover" {
-                                            v.row("qedithit-$i", ui.Box { w: ui.Sizing.Fixed { pt: edit_col }, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if filled { row_ico_hit_on } else { row_ico_hit } }) { mut v =>
-                                                v.on_click(Msg.TagPath { path: row.path.clone() })
-                                                v.text(if filled { "qedit-on-$i" } else { "qedit-off-$i" }, "󰇙", if filled { row_dots_on } else { row_dots_off })
+                                            v.text_box("qdur-$i", row.duration.clone(), ui.Sizing.Fixed { pt: time_col }, ui.Sizing.Hug, if filled { clock_on } else { clock_style })
+                                            let row_liked = row.liked
+                                            v.row("qlikehit-$i", ui.Box { w: ui.Sizing.Fixed { pt: heart_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if filled { row_ico_hit_on } else { row_ico_hit } }) { mut v =>
+                                                v.on_click(Msg.LikeRow { path: row.path.clone(), id: row.id, id_text: row.id_text.clone(), source: row.source.clone(), url: row.url.clone(), artist: row.artist.clone(), title: row.title.clone(), liked: row.liked })
+                                                v.text(if row_liked { "qlike-on-$i" } else { "qlike-off-$i" }, "󰋑", if row_liked { row_heart_liked } else if filled { row_heart_on } else { row_heart_off })
+                                            }
+                                            if row.path.len() > 0 && s.view != "discover" {
+                                                v.row("qedithit-$i", ui.Box { w: ui.Sizing.Fixed { pt: edit_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if filled { row_ico_hit_on } else { row_ico_hit } }) { mut v =>
+                                                    v.on_click(Msg.TagPath { path: row.path.clone() })
+                                                    v.text(if filled { "qedit-on-$i" } else { "qedit-off-$i" }, "󰇙", if filled { row_dots_on } else { row_dots_off })
+                                                }
                                             }
                                         }
                                         if s.view == "discover" && row.id != 0 {
@@ -4255,6 +4245,10 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
             v.text("error", s.error, err_style)
         }
     }
+    if s.tag_open {
+        draw_tag_modal(s, mut v, vw, vh)
+    }
+    }
 }
 
 priv fn send_eq(s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
@@ -4311,6 +4305,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                 let bump_ui = match msg {
                     Msg.StreamTick => false,
                     Msg.Refresh => false,
+                    Msg.TagNoop => false,
                     _ => true,
                 }
                 if bump_ui {
@@ -4319,6 +4314,12 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                 let need_transport = match msg {
                     Msg.Refresh => false,
                     Msg.StreamTick => false,
+                    Msg.TagNoop => false,
+                    Msg.CloseTags => false,
+                    Msg.ToggleTagArt => false,
+                    Msg.ToggleTagGenre => false,
+                    Msg.ToggleTagTags => false,
+                    Msg.RemoveTag { name: _ } => false,
                     Msg.Like => false,
                     Msg.LikePlaying => false,
                     Msg.LikeRow { .. } => false,
@@ -4497,9 +4498,39 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.tag_paths = [path]
                         st.tag_field = ""
                         st.tag_scope = ""
-                        st.view = "tags"
+                        st.tag_open = true
+                        st.tag_art_open = false
+                        st.tag_genre_open = false
+                        st.tag_tags_open = false
                         st.delete_armed = false
                         load_tags(mut st)
+                    },
+                    Msg.CloseTags => {
+                        st.tag_open = false
+                        st.tag_art_open = false
+                        st.tag_genre_open = false
+                        st.tag_tags_open = false
+                        st.delete_armed = false
+                        cmds.focus(ui.Id.none())
+                    },
+                    Msg.TagNoop => {},
+                    Msg.ToggleTagArt => {
+                        st.tag_art_open = !st.tag_art_open
+                    },
+                    Msg.ToggleTagGenre => {
+                        st.tag_genre_open = !st.tag_genre_open
+                        if st.tag_genre_open {
+                            st.tag_tags_open = false
+                        }
+                    },
+                    Msg.ToggleTagTags => {
+                        st.tag_tags_open = !st.tag_tags_open
+                        if st.tag_tags_open {
+                            st.tag_genre_open = false
+                        }
+                    },
+                    Msg.RemoveTag { name } => {
+                        st.tag_list = remove_tag_from(st.tag_list, name)
                     },
                     Msg.SeekBack => {
                         let resp = call("state.get", std.json.Value.Null)
@@ -4585,9 +4616,10 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         load_library(mut st)
                     },
                     Msg.ShowTags => {
-                        push_page(mut st)
-                        st.view = "tags"
-                        st.query = ""
+                        st.tag_open = true
+                        st.tag_art_open = false
+                        st.tag_genre_open = false
+                        st.tag_tags_open = false
                         st.text_editing = false
                         st.delete_armed = false
                         if st.picked.len() > 1 {
@@ -4702,7 +4734,14 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.help = !st.help
                     },
                     Msg.Back => {
-                        if st.text_editing {
+                        if st.tag_open {
+                            st.tag_open = false
+                            st.tag_art_open = false
+                            st.tag_genre_open = false
+                            st.tag_tags_open = false
+                            st.delete_armed = false
+                            cmds.focus(ui.Id.none())
+                        } else if st.text_editing {
                             st.text_editing = false
                             cmds.focus(ui.Id.none())
                             if st.query.trim().len() > 0 {
@@ -4926,8 +4965,16 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             params.push("genre", std.json.Value.Str(st.tag_genre.clone()))
                             params.push("tags", std.json.Value.Str(st.tag_list.clone()))
                             let _ = call("library.track.tags.set", params.finish())
-                            load_tags(mut st)
                         }
+                        let keep_scroll = st.scroll_y
+                        st.tag_open = false
+                        st.tag_art_open = false
+                        st.tag_genre_open = false
+                        st.tag_tags_open = false
+                        st.delete_armed = false
+                        cmds.focus(ui.Id.none())
+                        load_library(mut st)
+                        st.scroll_y = keep_scroll
                     },
                     Msg.StarEntity => {
                         let method = if st.view == "albums" { "library.album.star" } else if st.view == "labels" { "library.label.star" } else { "library.artist.star" }
@@ -5074,7 +5121,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         load_library(mut st)
                     },
                     Msg.DeleteTrack => {
-                        let del = if st.view == "tags" && st.tag_path.len() > 0 { st.tag_path.clone() } else { st.path.clone() }
+                        let del = if st.tag_open && st.tag_path.len() > 0 { st.tag_path.clone() } else { st.path.clone() }
                         if del.len() > 0 {
                             if st.delete_armed {
                                 let params = std.json.object()
@@ -5083,11 +5130,8 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                                 st.delete_armed = false
                                 if resp.ok {
                                     st.tag_path = ""
-                                    if st.view == "tags" {
-                                        if !pop_page(mut st) {
-                                            st.view = "queue"
-                                        }
-                                    }
+                                    st.tag_open = false
+                                    cmds.focus(ui.Id.none())
                                     load_library(mut st)
                                 } else {
                                     st.error = resp.error
@@ -5153,7 +5197,11 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             st.tag_label_initial = st.tag_label.clone()
                             st.tag_list = ""
                             st.tag_list_initial = ""
-                            st.view = "tags"
+                            st.tag_open = true
+                            st.tag_art_open = false
+                            st.tag_genre_open = false
+                            st.tag_tags_open = false
+                            st.delete_armed = false
                             load_tags(mut st)
                         }
                     },
@@ -5195,10 +5243,17 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             st.tag_genre = if kind_field == "genre" { st.open_name.clone() } else { "" }
                             st.tag_list = field(data, "tags", "")
                             st.tag_list_initial = st.tag_list.clone()
-                            st.view = "tags"
+                            st.tag_open = true
+                            st.tag_art_open = false
+                            st.tag_genre_open = false
+                            st.tag_tags_open = false
+                            st.delete_armed = false
                         }
                     },
-                    Msg.PickGenre { name } => { st.tag_genre = name },
+                    Msg.PickGenre { name } => {
+                        st.tag_genre = name
+                        st.tag_genre_open = false
+                    },
                     Msg.AddTag { name } => {
                         let want = std.text.lower(name.trim())
                         let unified = st.tag_list.replace(";", ",")
@@ -5292,9 +5347,11 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
             }
             let prev_thumb_rev = s.thumb_rev
             let prev_cover_path = s.cover_path.clone()
+            let prev_tag_art = s.tag_art_loaded.clone()
             let _ = r.with_window(ui.app.MAIN, { mut win =>
                 sync_cover(mut s, mut win)
                 sync_thumbs(mut s, mut win)
+                sync_tag_art(mut s, mut win)
                 if s.paste_art {
                     match win.clipboard_read() {
                         .Some(text) => {
@@ -5308,7 +5365,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     s.paste_art = false
                 }
             })
-            if s.thumb_rev != prev_thumb_rev || s.cover_path != prev_cover_path {
+            if s.thumb_rev != prev_thumb_rev || s.cover_path != prev_cover_path || s.tag_art_loaded != prev_tag_art {
                 r.invalidate_all()
             }
         }

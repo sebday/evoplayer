@@ -108,6 +108,12 @@ pub enum Msg {
     ToggleLibrary
     ScrollList { dy: f64, view_h: f64 }
     ScrollToRatio { ratio: f64, view_h: f64 }
+    CloseTags
+    TagNoop
+    ToggleTagArt
+    ToggleTagGenre
+    ToggleTagTags
+    RemoveTag { name: str }
 }
 
 pub struct TrackRow {
@@ -271,4 +277,11 @@ pub struct Model {
     thumb_start: u64,
     ui_rev: u64,
     thumb_rev: u64,
+    tag_open: bool,
+    tag_art_open: bool,
+    tag_genre_open: bool,
+    tag_tags_open: bool,
+    tag_art_file: str,
+    tag_art_img: ui.ImageId,
+    tag_art_loaded: str,
 }
