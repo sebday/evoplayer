@@ -678,11 +678,134 @@ priv fn index_matches(kind: str, query: str) -> Vec<IndexRow> needs { std.sys.Un
     }
 }
 
+priv fn mix_rev(a: u64, b: u64) -> u64 {
+    let x = a ^ b.wrapping_add(2654435769u64)
+    (x ^ (x >> 16)).wrapping_add(a << 6).wrapping_add(a >> 2)
+}
+
+priv fn viz_visible(s: Model) -> bool {
+    s.state == "playing" && s.view == "queue" && s.query.trim().len() == 0 && s.open_name.len() == 0
+}
+
+priv fn row_pitch() -> f64 {
+    65.0
+}
+
+priv fn related_extra_rows(s: Model) -> u64 {
+    if s.view != "queue" || s.query.trim().len() > 0 || s.path.len() == 0 {
+        return 0
+    }
+    if s.related.len() == 0 {
+        1
+    } else {
+        let shown = related_visible(s)
+        let more: u64 = if shown < related_cap(s) { 1 } else { 0 }
+        1 + shown + more
+    }
+}
+
+priv fn list_total_rows(s: Model) -> u64 {
+    s.tracks.len() + related_extra_rows(s)
+}
+
+priv fn list_chrome_h(s: Model, vw: f32) -> f64 {
+    let banner_h: f64 = if vw > 900.0 { 212.0 } else { 218.0 }
+    let h: f64 = 18.0 + 46.0
+    if s.query.trim().len() > 0 && s.incoming_folders.len() > 0 {
+        h += 42.0
+    }
+    if show_banner(s) {
+        h += banner_h + 10.0
+    }
+    if s.help {
+        h += 30.0
+    }
+    if s.open_name.len() > 0 && s.entity_release_names.len() > 0 {
+        h += 42.0
+    }
+    if s.open_name.len() > 0 && (s.view == "artists" || s.view == "albums" || s.view == "labels" || s.view == "genres" || s.view == "years") {
+        h += 42.0
+    }
+    if s.view == "discover" && s.discover_seed.len() > 0 {
+        h += 30.0
+    }
+    if s.query.trim().len() > 0 && (s.search_artists.len() > 0 || s.search_albums.len() > 0 || s.search_labels.len() > 0) {
+        h += 42.0
+    }
+    if s.error.len() > 0 {
+        h += 30.0
+    }
+    h
+}
+
+priv fn computed_view_h(s: Model, vw: f32, vh: f32) -> f64 {
+    let est = vh.to_f64() - list_chrome_h(s, vw)
+    if est > 160.0 { est } else { 160.0 }
+}
+
+priv fn effective_view_h(s: Model, vh: f32) -> f64 {
+    if s.list_view_h > 80.0 {
+        s.list_view_h
+    } else {
+        computed_view_h(s, 1180.0, vh)
+    }
+}
+
+priv fn max_list_scroll(s: Model, view_h: f64) -> f64 {
+    let total_h = list_total_rows(s).to_f64() * row_pitch()
+    if total_h > view_h { total_h - view_h } else { 0.0 }
+}
+
+priv fn clamp_list_scroll(mut s: Model, view_h: f64) {
+    let max_s = max_list_scroll(s, view_h)
+    if s.scroll_y < 0.0 {
+        s.scroll_y = 0.0
+    } else if s.scroll_y > max_s {
+        s.scroll_y = max_s
+    }
+}
+
+priv fn list_window(s: Model, view_h: f64) -> ui.ListAt {
+    let total = list_total_rows(s)
+    if total == 0 {
+        return ui.ListAt.none()
+    }
+    let pitch = row_pitch()
+    let max_s = max_list_scroll(s, view_h)
+    let sy = if s.scroll_y < 0.0 { 0.0 } else if s.scroll_y > max_s { max_s } else { s.scroll_y }
+    let anchor_i = (sy / pitch).to_i64()
+    let max_idx = total.to_i64() - 1
+    let anchor = (if anchor_i < 0 { 0 } else if anchor_i > max_idx { max_idx } else { anchor_i }).to_u64()
+    let within = sy - anchor.to_f64() * pitch
+    let top = (0.0 - within).to_f32()
+    let first = if anchor > 2 { anchor - 2 } else { 0 }
+    let vis_rows = ((view_h / pitch).to_i64() + 5).to_u64()
+    let end_raw = anchor + vis_rows
+    let end = if end_raw > total { total } else { end_raw }
+    ui.ListAt { first: first, end: end, anchor: anchor, top: top, sticky: .None, count: total }
+}
+
+priv fn ensure_row_visible(mut s: Model, idx: i64) {
+    if idx < 0 || s.tracks.len() == 0 {
+        return
+    }
+    let pitch = row_pitch()
+    let view_h = effective_view_h(s, 720.0)
+    let row_top = idx.to_f64() * pitch
+    let row_bot = row_top + pitch
+    if row_top < s.scroll_y {
+        s.scroll_y = row_top
+    } else if row_bot > s.scroll_y + view_h {
+        s.scroll_y = row_bot - view_h
+    }
+    clamp_list_scroll(mut s, view_h)
+}
+
 priv fn page_size(s: Model) -> i64 {
     if s.query.trim().len() > 0 || s.open_name.len() > 0 || s.view == "queue" || s.view == "discover" {
         40
     } else {
-        24
+        96
     }
 }
 
@@ -695,12 +818,11 @@ priv fn track_list_followable(s: Model) -> bool {
 }
 
 priv fn list_start(s: Model) -> i64 {
-    if track_list_followable(s) && s.queue_top >= 0 {
-        s.queue_top
-    } else if s.page < 0 {
+    if show_grid(s) {
         0
     } else {
-        s.page * page_size(s)
+        let a = (s.scroll_y / row_pitch()).to_i64()
+        if a < 0 { 0 } else { a }
     }
 }
 
@@ -750,7 +872,7 @@ priv fn path_in(paths: Vec<str>, path: str) -> bool {
 }
 
 priv fn push_page(mut s: Model) {
-    s.page_stack.push(PageFrame { view: s.view.clone(), open_name: s.open_name.clone(), query: s.query.clone(), page: s.page, sel: s.sel, dir: s.open_dir.clone() })
+    s.page_stack.push(PageFrame { view: s.view.clone(), open_name: s.open_name.clone(), query: s.query.clone(), page: s.page, sel: s.sel, dir: s.open_dir.clone(), scroll_y: s.scroll_y })
 }
 
 priv fn pop_page(mut s: Model) -> bool {
@@ -774,6 +896,7 @@ priv fn pop_page(mut s: Model) -> bool {
     s.page = frame.page
     s.sel = frame.sel
     s.open_dir = frame.dir
+    s.scroll_y = frame.scroll_y
     true
 }
 
@@ -812,7 +935,7 @@ priv fn load_discover(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.E
 priv fn current_queue_paths() -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
     let params = std.json.object()
     params.push("name", std.json.Value.Str("current"))
-    params.push("limit", std.json.Value.from_i64(2000))
+    params.push("limit", std.json.Value.from_i64(20000))
     track_paths(rows_from(call("library.playlist.tracks", params.finish()).data))
 }
 
@@ -1262,10 +1385,10 @@ priv fn warm_visible(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.En
     if s.tracks.len() == 0 {
         return
     }
-    let size = page_size(s)
-    let start = list_start(s).to_u64()
+    let anchor = list_start(s)
+    let start = if anchor > 2 { (anchor - 2).to_u64() } else { 0 }
     loop (i: u64 = start) {
-        if i >= s.tracks.len() || i >= start + size.to_u64() {
+        if i >= s.tracks.len() || i >= start + 24 {
             break
         }
         let path = s.tracks[i].path.clone()
@@ -1319,7 +1442,7 @@ priv fn grid_tracks(s: Model, name: str) -> Vec<TrackRow> needs { std.sys.Unix, 
     if s.view == "playlists" {
         let params = std.json.object()
         params.push("name", std.json.Value.Str(name.clone()))
-        params.push("limit", std.json.Value.from_i64(2000))
+        params.push("limit", std.json.Value.from_i64(20000))
         return rows_from(call("library.playlist.tracks", params.finish()).data)
     }
     let params = std.json.object()
@@ -1594,6 +1717,7 @@ priv fn open_entity_page(mut s: Model, kind: str, name: str, dir: str) needs { s
     s.open_dir = dir.clone()
     s.query = ""
     s.page = 0
+    s.scroll_y = 0.0
     s.sel = 0
     load_library(mut s)
 }
@@ -1607,10 +1731,6 @@ priv fn follow_queue(mut s: Model) {
     if path.len() == 0 {
         return
     }
-    let size = page_size(s)
-    if size <= 0 {
-        return
-    }
     let at = track_index(s.tracks, path)
     if at < 0 {
         // Queue chunk containing the playing track hasn't loaded yet, or track isn't in this list.
@@ -1620,36 +1740,28 @@ priv fn follow_queue(mut s: Model) {
     let watching = s.followed_here
     s.followed_path = path.clone()
     s.followed_here = true
-    let visible = queue_view_rows()
+    let pitch = row_pitch()
+    let view_h = effective_view_h(s, 720.0)
+    let row_top = at.to_f64() * pitch
+    let row_bot = row_top + pitch
     // On first attach to a track list containing the playing track, bring it cleanly into view.
     if !watching || prev.len() == 0 {
-        let next_top = if at > 2 { at - 2 } else { 0 }
-        s.queue_top = next_top
-        let next_page = s.queue_top / size
-        if next_page != s.page {
-            s.sel = -1
-        }
-        s.page = next_page
+        s.scroll_y = if at > 1 { (at - 1).to_f64() * pitch } else { 0.0 }
+        clamp_list_scroll(mut s, view_h)
         return
     }
     if prev == path {
         return
     }
-    let top = list_start(s)
-    if at >= top && at < top + visible {
+    if row_top >= s.scroll_y && row_bot <= s.scroll_y + view_h {
         return
     }
-    let next_top = if at < top {
-        if at > 1 { at - 1 } else { 0 }
+    if row_top < s.scroll_y {
+        s.scroll_y = if at > 1 { (at - 1).to_f64() * pitch } else { 0.0 }
     } else {
-        at - visible + 2
+        s.scroll_y = row_bot - view_h + pitch
     }
-    s.queue_top = if next_top < 0 { 0 } else { next_top }
-    let next_page = s.queue_top / size
-    if next_page != s.page {
-        s.sel = -1
-    }
-    s.page = next_page
+    clamp_list_scroll(mut s, view_h)
 }
 
 priv fn load_tag_choices(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
@@ -1781,7 +1893,7 @@ priv fn fill_queue_chunk(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sy
     let params = std.json.object()
     params.push("name", std.json.Value.Str("current"))
     params.push("offset", std.json.Value.from_i64(s.tracks.len().to_i64()))
-    params.push("limit", std.json.Value.from_i64(400))
+    params.push("limit", std.json.Value.from_i64(1000))
     let data = call("library.playlist.tracks", params.finish()).data
     let rows = rows_from(data.clone())
     loop (i: u64 = 0) {
@@ -1870,7 +1982,7 @@ priv fn load_library(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.En
     if s.view == "queue" {
         let params = std.json.object()
         params.push("name", std.json.Value.Str("current"))
-        params.push("limit", std.json.Value.from_i64(if s.tracks.len() == 0 { 40 } else { 2000 }))
+        params.push("limit", std.json.Value.from_i64(if s.tracks.len() == 0 { 500 } else { 20000 }))
         let data = call("library.playlist.tracks", params.finish()).data
         s.tracks = rows_from(data.clone())
         let total = match data.get_view("total") {
@@ -1914,7 +2026,7 @@ priv fn load_library(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.En
     if s.open_name.len() > 0 {
         let params = std.json.object()
         params.push("name", std.json.Value.Str(s.open_name.clone()))
-        params.push("limit", std.json.Value.from_i64(2000))
+        params.push("limit", std.json.Value.from_i64(20000))
         s.tracks = rows_from(call("library.playlist.tracks", params.finish()).data)
         s.index_rows = []
         s.playlist = s.open_name.clone()
@@ -2082,6 +2194,11 @@ priv fn blank_model(move error: str) -> Model {
         text_editing: false,
         last_click_idx: -1,
         last_click_ns: 0,
+        scroll_y: 0.0,
+        list_view_h: 0.0,
+        thumb_start: 0,
+        ui_rev: 1,
+        thumb_rev: 1,
     }
 }
 
@@ -2225,6 +2342,11 @@ priv fn load_state() -> Model needs { std.sys.Unix, std.sys.Net, std.sys.Env, st
             text_editing: false,
             last_click_idx: -1,
             last_click_ns: 0,
+            scroll_y: 0.0,
+            list_view_h: 0.0,
+            thumb_start: 0,
+            ui_rev: 1,
+            thumb_rev: 1,
         }
     }
     load_library(mut mut_model)
@@ -2632,11 +2754,24 @@ priv fn apply_state_json(mut s: Model, data: std.json.Value) needs { std.sys.Uni
     s.error = ""
 }
 
-priv fn apply_stream_batch(mut s: Model, batch: ipc.StreamBatch) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
+priv fn apply_stream_batch(mut s: Model, batch: ipc.StreamBatch) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let immediate = false
     match batch.state {
         .Some(data) => {
+            immediate = true
             let prev_path = s.path.clone()
+            let prev_state = s.state.clone()
+            let prev_title = s.title.clone()
+            let prev_liked = s.liked
+            let prev_shuffle = s.shuffle
+            let prev_repeat = s.repeat
+            let prev_qrev = s.queue_revision
+            let prev_art = s.art.clone()
+            let prev_wpath = s.wave_path.clone()
             apply_state_json(mut s, data)
+            if s.path != prev_path || s.state != prev_state || s.title != prev_title || s.liked != prev_liked || s.shuffle != prev_shuffle || s.repeat != prev_repeat || s.queue_revision != prev_qrev || s.art != prev_art || s.wave_path != prev_wpath {
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
             if s.path != prev_path {
                 warm_now_playing(mut s)
                 follow_queue(mut s)
@@ -2647,6 +2782,7 @@ priv fn apply_stream_batch(mut s: Model, batch: ipc.StreamBatch) needs { std.sys
                 s.queue_filled = false
                 load_library(mut s)
                 follow_queue(mut s)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
             }
         },
         .None => {},
@@ -2659,12 +2795,15 @@ priv fn apply_stream_batch(mut s: Model, batch: ipc.StreamBatch) needs { std.sys
     }
     match batch.job {
         .Some(data) => {
+            immediate = true
             s.job = field(data, "status", "idle")
             s.job_name = field(data, "name", "")
             s.job_error = field(data, "error", "")
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
         .None => {},
     }
+    immediate
 }
 
 priv fn apply_transport(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
@@ -2975,23 +3114,22 @@ priv fn sync_cover(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.Wind
     }
 }
 
-priv fn visible_thumbs(s: Model) -> Vec<str> {
+priv fn visible_thumbs(s: Model) -> (u64, Vec<str>) {
     let out: Vec<str> = []
-    let size = page_size(s)
-    let start = list_start(s).to_u64()
-    if s.query.trim().len() == 0 && s.open_name.len() == 0 && s.view != "queue" && s.view != "discover" && s.view != "library" && s.view != "eq" && s.view != "tags" {
-        loop (i: u64 = start) {
-            if i >= s.index_rows.len() || out.len() >= size.to_u64() {
-                break out
+    if show_grid(s) {
+        return loop (i: u64 = 0) {
+            if i >= s.index_rows.len() || out.len() >= 96 {
+                break (0u64, out)
             }
             out.push(s.index_rows[i].thumb.clone())
             continue(i + 1)
         }
-        return out
     }
+    let anchor = list_start(s)
+    let start = if anchor > 4 { (anchor - 4).to_u64() } else { 0 }
     loop (i: u64 = start) {
-        if i >= s.tracks.len() || out.len() >= size.to_u64() {
-            break out
+        if i >= s.tracks.len() || out.len() >= 24 {
+            break (start, out)
         }
         out.push(s.tracks[i].thumb.clone())
         continue(i + 1)
@@ -3014,8 +3152,8 @@ priv fn same_paths(a: Vec<str>, b: Vec<str>) -> bool {
 }
 
 priv fn sync_thumbs(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
-    let paths_now = visible_thumbs(s)
-    if same_paths(paths_now.clone(), s.thumb_paths.clone()) && s.thumbs.len() == paths_now.len() {
+    let (start_now, paths_now) = visible_thumbs(s)
+    if s.thumb_start == start_now && same_paths(paths_now.clone(), s.thumb_paths.clone()) && s.thumbs.len() == paths_now.len() {
         return
     }
     // Reuse already-uploaded GPU textures for paths still visible on screen.
@@ -3062,8 +3200,10 @@ priv fn sync_thumbs(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.Win
         }
         continue(i + 1)
     }
+    s.thumb_start = start_now
     s.thumbs = ids
     s.thumb_paths = paths_now
+    s.thumb_rev = s.thumb_rev.wrapping_add(1u64)
 }
 
 priv fn row_label(row: TrackRow) -> str {
@@ -3208,6 +3348,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let accent = theme_accent()
     let liked = theme_liked()
     let vw = v.vp().w
+    let vh = v.vp().h
     let show_art = vw > 520.0
     let show_genre = vw > 820.0
     let show_extra_tabs = vw > 980.0
@@ -3236,7 +3377,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let edit_col = 24.0
     let genre_col = if show_genre { 140.0 } else { 0.0 }
     let row_gaps = if show_genre { 72.0 } else { 60.0 }
-    let text_w = fmax(48.0, vw - 28.0 - 12.0 - 46.0 - genre_col - year_col - time_col - heart_col - edit_col - row_gaps)
+    let text_w = fmax(48.0, vw - 28.0 - 14.0 - 12.0 - 46.0 - genre_col - year_col - time_col - heart_col - edit_col - row_gaps)
     let year_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.78)).with_font(ui_font(11.0)))
     let year_on = v.style(ui.Style.plain().with_color(bg).with_font(ui_font(11.0)))
     let tile_name = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(12.5)))
@@ -3289,11 +3430,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
         ..ui.Style.plain().with_radius(6.0)
     })
     let row_ph_style = v.style(ui.Style.plain().with_bg(theme_mantle()).with_radius(6.0))
-    let row_sel_style = v.style(ui.Style {
-        border_w: 1.0,
-        border: Option.Some(ui.Color.srgb(137, 180, 250, 0.50)),
-        ..ui.Style.plain().with_bg(ui.Color.srgb(64, 74, 106, 0.92)).with_radius(6.0).with_pad_xy(6.0, 4.0)
-    })
+    let row_sel_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(166, 227, 161, 0.24)).with_radius(6.0).with_pad_xy(6.0, 4.0))
     let row_cur_style = v.style(ui.Style.plain().with_bg(good).with_radius(6.0).with_pad_xy(6.0, 4.0))
     let row_pick_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.20)).with_radius(6.0).with_pad_xy(6.0, 4.0))
     let row_off_style = v.style(ui.Style.plain().with_bg(ui.Color.clear()).with_radius(6.0).with_pad_xy(6.0, 4.0))
@@ -3340,62 +3477,66 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let on_lists = s.view == "playlists" && s.query.trim().len() == 0 && s.open_name.len() == 0
     let on_genres = s.view == "genres" && s.query.trim().len() == 0
     let on_mixes = s.open_name == "mixes" && s.query.trim().len() == 0
+    let topbar_rev = mix_rev(s.ui_rev, vw.to_i64().to_u64())
+    let list_rev = mix_rev(mix_rev(s.ui_rev, s.thumb_rev), (s.scroll_y * 16.0).to_i64().to_u64())
     v.col("root", ui.Box { gap: 10.0, h: ui.Sizing.Fill, style: root_style }) { mut v =>
         v.row("topbar", ui.Box { gap: 10.0, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 36.0 }, align: ui.Align.Center }) { mut v =>
-            v.row("transport", ui.Box { gap: 0.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
-                let idle = ui.Color.srgb(205, 214, 244, 0.78)
-                let active = theme_good()
-                v.col("prevhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                    v.canvas_static("previco", ui.Size { w: 30.0, h: 34.0 }, { mut ctx => paint_prev(mut ctx, idle) })
-                    v.on_click(Msg.Prev)
+            v.row_rev("top-left", topbar_rev, ui.Box { gap: 10.0, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 36.0 }, align: ui.Align.Center }) { mut v =>
+                v.row("transport", ui.Box { gap: 0.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
+                    let idle = ui.Color.srgb(205, 214, 244, 0.78)
+                    let active = theme_good()
+                    v.col("prevhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                        v.canvas_static("previco", ui.Size { w: 30.0, h: 34.0 }, { mut ctx => paint_prev(mut ctx, idle) })
+                        v.on_click(Msg.Prev)
+                    }
+                    let playing = s.state == "playing"
+                    v.col("playhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                        v.canvas_static(if playing { "playico-on" } else { "playico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx => paint_play(mut ctx, theme_accent(), theme_bg(), playing) })
+                        v.on_click(Msg.Toggle)
+                    }
+                    v.col("nexthit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                        v.canvas_static("nextico", ui.Size { w: 30.0, h: 34.0 }, { mut ctx => paint_next(mut ctx, idle) })
+                        v.on_click(Msg.Next)
+                    }
+                    let shuffle_on = s.shuffle
+                    let repeat_on = s.repeat
+                    let mode_key = if shuffle_on && repeat_on { "modeico-both" } else if repeat_on { "modeico-rep" } else if shuffle_on { "modeico-shuf" } else { "modeico-off" }
+                    v.col("modehit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                        v.on_click(Msg.CycleMode)
+                        v.canvas_static(mode_key, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
+                            if shuffle_on && repeat_on {
+                                paint_repeat(mut ctx, accent)
+                            } else if repeat_on {
+                                paint_repeat(mut ctx, active)
+                            } else if shuffle_on {
+                                paint_shuffle(mut ctx, active)
+                            } else {
+                                paint_shuffle(mut ctx, idle)
+                            }
+                        })
+                    }
+                    let liked_now = now_liked(s)
+                    v.col("likehit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                        v.canvas_static(if liked_now { "heartico-on" } else { "heartico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
+                            paint_heart(mut ctx, if liked_now { theme_liked() } else { idle })
+                        })
+                        v.on_click(Msg.LikePlaying)
+                    }
+                    let lib_on = s.view == "library"
+                    v.col("gearhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                        v.canvas_static(if lib_on { "gearico-on" } else { "gearico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
+                            paint_gear(mut ctx, if lib_on { active } else { idle })
+                        })
+                        v.on_click(Msg.ToggleLibrary)
+                    }
                 }
-                let playing = s.state == "playing"
-                v.col("playhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                    v.canvas_static(if playing { "playico-on" } else { "playico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx => paint_play(mut ctx, theme_accent(), theme_bg(), playing) })
-                    v.on_click(Msg.Toggle)
-                }
-                v.col("nexthit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                    v.canvas_static("nextico", ui.Size { w: 30.0, h: 34.0 }, { mut ctx => paint_next(mut ctx, idle) })
-                    v.on_click(Msg.Next)
-                }
-                let shuffle_on = s.shuffle
-                let repeat_on = s.repeat
-                let mode_key = if shuffle_on && repeat_on { "modeico-both" } else if repeat_on { "modeico-rep" } else if shuffle_on { "modeico-shuf" } else { "modeico-off" }
-                v.col("modehit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                    v.on_click(Msg.CycleMode)
-                    v.canvas_static(mode_key, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
-                        if shuffle_on && repeat_on {
-                            paint_repeat(mut ctx, accent)
-                        } else if repeat_on {
-                            paint_repeat(mut ctx, active)
-                        } else if shuffle_on {
-                            paint_shuffle(mut ctx, active)
-                        } else {
-                            paint_shuffle(mut ctx, idle)
-                        }
-                    })
-                }
-                let liked_now = now_liked(s)
-                v.col("likehit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                    v.canvas_static(if liked_now { "heartico-on" } else { "heartico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
-                        paint_heart(mut ctx, if liked_now { theme_liked() } else { idle })
-                    })
-                    v.on_click(Msg.LikePlaying)
-                }
-                let lib_on = s.view == "library"
-                v.col("gearhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                    v.canvas_static(if lib_on { "gearico-on" } else { "gearico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
-                        paint_gear(mut ctx, if lib_on { active } else { idle })
-                    })
-                    v.on_click(Msg.ToggleLibrary)
-                }
-            }
-            v.row("tabs", ui.Box { gap: 2.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
-                draw_tab(mut v, "tab-now", "Now Playing", if s.queue_count > 0 { s.queue_count } else { s.tracks.len().to_i64() }, on_now, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowQueue)
-                draw_tab(mut v, "tab-lists", "Playlists", s.playlist_count, on_lists, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowPlaylists)
-                if show_extra_tabs {
-                    draw_tab(mut v, "tab-genres", "Genres", s.genre_count, on_genres, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowGenres)
-                    draw_tab(mut v, "tab-mixes", "Mixes", s.mix_count, on_mixes, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowMixes)
+                v.row("tabs", ui.Box { gap: 2.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
+                    draw_tab(mut v, "tab-now", "Now Playing", if s.queue_count > 0 { s.queue_count } else { s.tracks.len().to_i64() }, on_now, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowQueue)
+                    draw_tab(mut v, "tab-lists", "Playlists", s.playlist_count, on_lists, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowPlaylists)
+                    if show_extra_tabs {
+                        draw_tab(mut v, "tab-genres", "Genres", s.genre_count, on_genres, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowGenres)
+                        draw_tab(mut v, "tab-mixes", "Mixes", s.mix_count, on_mixes, show_tab_counts, tab_chrome_on, tab_chrome_off, tab_lab_on, tab_lab_off, tab_count, Msg.ShowMixes)
+                    }
                 }
             }
             v.spacer("topbar-gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
@@ -3516,7 +3657,9 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                             .None
                                         }
                                     })
-                                    v.row("wavecol", ui.Box { w: ui.Sizing.Fixed { pt: wave_w }, h: ui.Sizing.Fixed { pt: wave_h }, gap: 0.0 }) { mut v =>
+                                    let wave_step = ((progress * wave_w.to_f64()) / 2.0).to_i64().to_u64()
+                                    let wave_rev = mix_rev(mix_rev(s.ui_rev, s.wave.len()), mix_rev(wave_step, wave_w.to_i64().to_u64()))
+                                    v.row_rev("wavecol", wave_rev, ui.Box { w: ui.Sizing.Fixed { pt: wave_w }, h: ui.Sizing.Fixed { pt: wave_h }, gap: 0.0 }) { mut v =>
                                         let s0 = samples.clone()
                                         let s1 = samples.clone()
                                         let s2 = samples.clone()
@@ -3718,17 +3861,9 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
             draw_settings_page(s, mut v, vw)
         }
         if s.view != "tags" && s.view != "eq" && s.view != "library" {
-            let list_key = if track_list_followable(s) && s.queue_top >= 0 {
-                let key = "lists-q"
-                std.text.push_i64(mut key, s.queue_top)
-                key
-            } else {
-                "lists"
-            }
-            v.scroll(list_key, ui.Box { gap: 2.0, h: ui.Sizing.Fill }) { mut v =>
-                let size = page_size(s)
-                let start = list_start(s).to_u64()
-                if show_grid(s) {
+            if show_grid(s) {
+                v.col_rev("gridmemo", list_rev, ui.Box { gap: 0.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.scroll("gridscroll", ui.Box { gap: 2.0, h: ui.Sizing.Fill }) { mut v =>
                     let tracks: Vec<ui.GridTrack> = []
                     loop (c: u64 = 0) {
                         if c >= col_n {
@@ -3739,17 +3874,17 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                     }
                     let tile = fmin(136.0, fmax(88.0, (vw - 28.0 - (grid_cols.to_f32() - 1.0) * 14.0) / grid_cols.to_f32() - 16.0))
                     v.grid("covers", ui.Box { gap: 14.0 }, tracks.view_of()) { mut v =>
-                        loop (i: u64 = start) {
-                            if i >= s.index_rows.len() || i >= start + size.to_u64() {
+                        loop (i: u64 = 0) {
+                            if i >= s.index_rows.len() {
                                 break
                             }
                             let row = s.index_rows[i].clone()
-                            let slot = i - start
+                            let has_thumb = i >= s.thumb_start && (i - s.thumb_start) < s.thumbs.len() && !s.thumbs[i - s.thumb_start].is_none() && (i - s.thumb_start) < s.thumb_paths.len() && s.thumb_paths[i - s.thumb_start] == row.thumb
                             v.col_ix(i, ui.Box { gap: 6.0, align: ui.Align.Center, style: if s.sel == i.to_i64() { tile_sel_style } else { tile_off_style } }) { mut v =>
                                 v.on_click(Msg.OpenPlaylist { name: row.name.clone() })
-                                if slot < s.thumbs.len() && !s.thumbs[slot].is_none() {
+                                if has_thumb {
                                     v.col("covw-$i", ui.Box { w: ui.Sizing.Fixed { pt: tile }, h: ui.Sizing.Fixed { pt: tile }, style: tile_art_style }) { mut v =>
-                                        v.image("cov-$i", ui.Size { w: tile, h: tile }, s.thumbs[slot])
+                                        v.image("cov-$i", ui.Size { w: tile, h: tile }, s.thumbs[i - s.thumb_start])
                                     }
                                 } else {
                                     v.rect("cph-$i", ui.Box { w: ui.Sizing.Fixed { pt: tile }, h: ui.Sizing.Fixed { pt: tile }, style: tile_ph_style })
@@ -3760,10 +3895,14 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             continue(i + 1)
                         }
                     }
-                } else {
-                    if s.query.trim().len() > 0 {
+                }
+                }
+            } else {
+                v.col_rev("listmemo", list_rev, ui.Box { gap: 6.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                if s.query.trim().len() > 0 && (s.search_artists.len() > 0 || s.search_albums.len() > 0 || s.search_labels.len() > 0) {
+                    v.row("searchentities", ui.Box { gap: 6.0, w: ui.Sizing.Fill }) { mut v =>
                         loop (i: u64 = 0) {
-                            if i >= s.search_artists.len() {
+                            if i >= s.search_artists.len() || i >= 4 {
                                 break
                             }
                             let row = s.search_artists[i].clone()
@@ -3771,7 +3910,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             continue(i + 1)
                         }
                         loop (i: u64 = 0) {
-                            if i >= s.search_albums.len() {
+                            if i >= s.search_albums.len() || i >= 4 {
                                 break
                             }
                             let row = s.search_albums[i].clone()
@@ -3779,7 +3918,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             continue(i + 1)
                         }
                         loop (i: u64 = 0) {
-                            if i >= s.search_labels.len() {
+                            if i >= s.search_labels.len() || i >= 4 {
                                 break
                             }
                             let row = s.search_labels[i].clone()
@@ -3787,191 +3926,241 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             continue(i + 1)
                         }
                     }
-                    loop (i: u64 = start) {
-                        if i >= s.tracks.len() || i >= start + size.to_u64() {
-                            break
-                        }
-                        let row = s.tracks[i].clone()
-                        let slot = i - start
-                        let selected = s.sel >= 0 && s.sel == i.to_i64()
-                        let current = row.path.len() > 0 && row.path == s.path
-                        let picked = row.path.len() > 0 && picked_has(s, row.path.clone())
-                        let filled = current
-                        let row_style = if current {
-                            row_cur_style
-                        } else if selected {
-                            row_sel_style
-                        } else if picked {
-                            row_pick_style
-                        } else {
-                            row_off_style
-                        }
-                        v.row("q-$i", ui.Box { gap: 12.0, h: ui.Sizing.Fixed { pt: 64.0 }, align: ui.Align.Center, style: row_style }) { mut v =>
-                            let click_msg: Option<Msg> = .Some(Msg.ClickTrack {
-                                index: i.to_i64(),
-                                path: row.path.clone(),
-                                id: row.id,
-                                id_text: row.id_text.clone(),
-                                source: row.source.clone(),
-                                url: row.url.clone(),
-                            })
-                            match click_msg.clone() {
-                                .Some(m) => v.on_click(m),
-                                .None => {},
+                }
+                let list_vh = computed_view_h(s, vw, vh)
+                let list_at = list_window(s, list_vh)
+                let total_h = list_total_rows(s).to_f64() * row_pitch()
+                let max_s = max_list_scroll(s, list_vh)
+                let sy = if s.scroll_y < 0.0 { 0.0 } else if s.scroll_y > max_s { max_s } else { s.scroll_y }
+                let sb_track_style = v.style(ui.Style {
+                    clip_children: true,
+                    ..ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.05)).with_radius(4.0)
+                })
+                let sb_thumb_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.28)).with_radius(4.0))
+                v.row("listwrap", ui.Box { gap: 4.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.list("lists", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, list_at) { mut v =>
+                        let n_tracks = s.tracks.len()
+                        loop (i: u64 = list_at.first) {
+                            if i >= list_at.end {
+                                break
                             }
-                            if row.path.len() > 0 {
-                                let edit_path = row.path.clone()
+                            if i < n_tracks {
+                                let row = s.tracks[i].clone()
+                                let has_thumb = i >= s.thumb_start && (i - s.thumb_start) < s.thumbs.len() && !s.thumbs[i - s.thumb_start].is_none() && (i - s.thumb_start) < s.thumb_paths.len() && s.thumb_paths[i - s.thumb_start] == row.thumb
+                                let selected = s.sel >= 0 && s.sel == i.to_i64()
+                                let current = row.path.len() > 0 && row.path == s.path
+                                let picked = row.path.len() > 0 && picked_has(s, row.path.clone())
+                                let filled = current
+                                let row_style = if current {
+                                    row_cur_style
+                                } else if selected {
+                                    row_sel_style
+                                } else if picked {
+                                    row_pick_style
+                                } else {
+                                    row_off_style
+                                }
+                                v.col("qi-$i", ui.Box { gap: 0.0, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 65.0 } }) { mut v =>
+                                    let edit_path = row.path.clone()
+                                    v.row("q-$i", ui.Box { gap: 12.0, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 64.0 }, align: ui.Align.Center, style: row_style }) { mut v =>
+                                        let click_msg: Option<Msg> = .Some(Msg.ClickTrack {
+                                            index: i.to_i64(),
+                                            path: row.path.clone(),
+                                            id: row.id,
+                                            id_text: row.id_text.clone(),
+                                            source: row.source.clone(),
+                                            url: row.url.clone(),
+                                        })
+                                        match click_msg.clone() {
+                                            .Some(m) => v.on_click(m),
+                                            .None => {},
+                                        }
+                                        if row.path.len() > 0 && can_reorder_queue(s) {
+                                            let total = s.tracks.len()
+                                            let fallback = click_msg.clone()
+                                            v.on_drag({ ev =>
+                                                if ev.kind is ui.DragKind.End {
+                                                    if drag_abs(ev.dy) >= 8.0 {
+                                                        let dest = drag_dest_index(i.to_i64(), ev, total)
+                                                        if dest != i.to_i64() {
+                                                            return .Some(Msg.QueueMove { index: i.to_i64(), dest: dest })
+                                                        }
+                                                        return .None
+                                                    }
+                                                    fallback.clone()
+                                                } else {
+                                                    .None
+                                                }
+                                            })
+                                        } else if row.path.len() > 0 && can_reorder_playlist(s) {
+                                            let total = s.tracks.len()
+                                            let fallback = click_msg.clone()
+                                            v.on_drag({ ev =>
+                                                if ev.kind is ui.DragKind.End {
+                                                    if drag_abs(ev.dy) >= 8.0 {
+                                                        let dest = drag_dest_index(i.to_i64(), ev, total)
+                                                        if dest != i.to_i64() {
+                                                            return .Some(Msg.PlaylistMove { index: i.to_i64(), dest: dest })
+                                                        }
+                                                        return .None
+                                                    }
+                                                    fallback.clone()
+                                                } else {
+                                                    .None
+                                                }
+                                            })
+                                        }
+                                        if has_thumb {
+                                            v.col("qcovw-$i", ui.Box { w: ui.Sizing.Fixed { pt: 46.0 }, h: ui.Sizing.Fixed { pt: 46.0 }, style: row_art_style }) { mut v =>
+                                                v.image("qcov-$i", ui.Size { w: 46.0, h: 46.0 }, s.thumbs[i - s.thumb_start])
+                                            }
+                                        } else {
+                                            v.rect("qph-$i", ui.Box { w: ui.Sizing.Fixed { pt: 46.0 }, h: ui.Sizing.Fixed { pt: 46.0 }, style: row_ph_style })
+                                        }
+                                        v.col("qtxt-$i", ui.Box { gap: 2.0, w: ui.Sizing.Fill }) { mut v =>
+                                            if row.artist.len() > 0 || row.album.len() > 0 {
+                                                let upper = row.artist.clone()
+                                                if row.artist.len() > 0 && row.album.len() > 0 {
+                                                    upper.push("  ·  ")
+                                                }
+                                                if row.album.len() > 0 {
+                                                    upper.push(row.album.clone())
+                                                }
+                                                let meta_font = ui_font(13.0)
+                                                v.text_box("qart-$i", elide_line(mut v, upper, meta_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 18.0 }, if filled { row_meta_on } else { row_meta })
+                                            }
+                                            let title_font = if filled { ui_font_bold(15.0) } else { ui_font(15.0) }
+                                            v.text_box("qtit-$i", elide_line(mut v, row.title.clone(), title_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 20.0 }, if filled { row_title_on } else { row_title })
+                                        }
+                                        if show_genre {
+                                            v.row("qgencol-$i", ui.Box { w: ui.Sizing.Fixed { pt: genre_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
+                                                if row.genre.len() > 0 {
+                                                    let g = "# "
+                                                    g.push(row.genre.clone())
+                                                    v.row("qgen-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
+                                                        v.text("qgent-$i", g, if filled { year_on } else { year_style })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        v.row("qyrcol-$i", ui.Box { w: ui.Sizing.Fixed { pt: year_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
+                                            if row.year.len() > 0 {
+                                                v.row("qyr-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
+                                                    v.text("qyrt-$i", row.year.clone(), if filled { year_on } else { year_style })
+                                                }
+                                            }
+                                        }
+                                        v.text_box("qdur-$i", row.duration.clone(), ui.Sizing.Fixed { pt: time_col }, ui.Sizing.Hug, if filled { clock_on } else { clock_style })
+                                        let row_liked = row.liked
+                                        v.col("qlikehit-$i", ui.Box { w: ui.Sizing.Fixed { pt: heart_col }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                            v.on_click(Msg.LikeRow { path: row.path.clone(), id: row.id, id_text: row.id_text.clone(), source: row.source.clone(), url: row.url.clone(), artist: row.artist.clone(), title: row.title.clone(), liked: row.liked })
+                                            v.canvas_static(if row_liked { "qlike-on-$i" } else { "qlike-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
+                                                let h_col = if row_liked { theme_liked() } else if filled { ui.Color.srgb(30, 30, 46, 0.35) } else { ui.Color.srgb(205, 214, 244, 0.22) }
+                                                paint_heart_sized(mut ctx, h_col, 24.0)
+                                            })
+                                        }
+                                        if row.path.len() > 0 && s.view != "discover" {
+                                            v.col("qedithit-$i", ui.Box { w: ui.Sizing.Fixed { pt: edit_col }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                                v.on_click(Msg.TagPath { path: row.path.clone() })
+                                                v.canvas_static(if filled { "qedit-on-$i" } else { "qedit-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
+                                                    let e_col = if filled { ui.Color.srgb(30, 30, 46, 0.55) } else { ui.Color.srgb(205, 214, 244, 0.32) }
+                                                    paint_edit_dots(mut ctx, e_col)
+                                                })
+                                            }
+                                        }
+                                        if s.view == "discover" && row.id != 0 {
+                                            v.button_styled("keep-$i", "keep", quiet, Msg.KeepDiscover { id: row.id })
+                                            v.button_styled("dsim-$i", "similar", quiet, Msg.Similar { id: row.id, path: row.path.clone() })
+                                            v.button_styled("dismiss-$i", "✕", quiet, Msg.DismissDiscover { id: row.id })
+                                        }
+                                    }
+                                    v.on_input({ move ev =>
+                                        match ev.kind {
+                                            ui.InputKind.Wheel { dx: _, dy, precise: _ } => ui.Reply.Send(Msg.ScrollList { dy: dy.to_f64(), view_h: list_vh }),
+                                            ui.InputKind.Down { button: ui.Button.Right, clicks: _ } if edit_path.len() > 0 => ui.Reply.Send(Msg.TagPath { path: edit_path.clone() }),
+                                            ui.InputKind.Down { button: ui.Button.Left, clicks: _ } if edit_path.len() > 0 && (ev.mods.cmd || ev.mods.ctrl || ev.mods.opt) => ui.Reply.Send(Msg.TagPath { path: edit_path.clone() }),
+                                            _ => ui.Reply.Pass,
+                                        }
+                                    })
+                                    if !filled {
+                                        v.rect("qdiv-$i", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider })
+                                    } else {
+                                        v.spacer("qdivsp-$i", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+                                    }
+                                }
+                            } else {
+                                let extra = i - n_tracks
+                                v.row("qfoot-$i", ui.Box { gap: 10.0, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 65.0 }, align: ui.Align.Center }) { mut v =>
+                                    if s.related.len() == 0 {
+                                        v.button_styled("relload", "Load related", quiet, Msg.MoreRelated)
+                                    } else if extra == 0 {
+                                        v.text("related", "Related", muted_style)
+                                    } else if extra <= related_visible(s) {
+                                        let ri = extra - 1
+                                        let rrow = s.related[ri].clone()
+                                        if rrow.id != 0 {
+                                            v.on_click(Msg.PreviewDiscover { id: rrow.id })
+                                        } else {
+                                            v.on_click(Msg.PlayRemote { source: rrow.source.clone(), id: row_remote_id(rrow.id, rrow.id_text.clone()), url: rrow.url.clone() })
+                                        }
+                                        v.col("reltxt-$ri", ui.Box { gap: 2.0, w: ui.Sizing.Fill }) { mut v =>
+                                            if rrow.artist.len() > 0 {
+                                                v.text("relart-$ri", rrow.artist.clone(), row_meta)
+                                            }
+                                            v.text("reltit-$ri", rrow.title.clone(), row_title)
+                                        }
+                                        let rel_liked = rrow.liked
+                                        v.col("rellhit-$ri", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                            v.on_click(Msg.LikeRow { path: rrow.path.clone(), id: rrow.id, id_text: rrow.id_text.clone(), source: rrow.source.clone(), url: rrow.url.clone(), artist: rrow.artist.clone(), title: rrow.title.clone(), liked: rrow.liked })
+                                            v.canvas_static(if rel_liked { "rell-on-$ri" } else { "rell-off-$ri" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
+                                                paint_heart_sized(mut ctx, if rel_liked { theme_liked() } else { ui.Color.srgb(205, 214, 244, 0.45) }, 24.0)
+                                            })
+                                        }
+                                        v.button_styled("relk-$ri", "keep", quiet, Msg.KeepDiscover { id: rrow.id })
+                                        v.button_styled("rsim-$ri", "similar", quiet, Msg.Similar { id: rrow.id, path: rrow.path.clone() })
+                                        v.button_styled("reld-$ri", "✕", quiet, Msg.DismissDiscover { id: rrow.id })
+                                    } else {
+                                        v.button_styled("relmore", "More", quiet, Msg.MoreRelated)
+                                    }
+                                }
                                 v.on_input({ move ev =>
                                     match ev.kind {
-                                        ui.InputKind.Down { button: ui.Button.Right, clicks: _ } => ui.Reply.Send(Msg.TagPath { path: edit_path.clone() }),
-                                        ui.InputKind.Down { button: ui.Button.Left, clicks: _ } if ev.mods.ctrl || ev.mods.opt => ui.Reply.Send(Msg.TagPath { path: edit_path.clone() }),
+                                        ui.InputKind.Wheel { dx: _, dy, precise: _ } => ui.Reply.Send(Msg.ScrollList { dy: dy.to_f64(), view_h: list_vh }),
                                         _ => ui.Reply.Pass,
                                     }
                                 })
                             }
-                            if row.path.len() > 0 && can_reorder_queue(s) {
-                                let total = s.tracks.len()
-                                let fallback = click_msg.clone()
-                                v.on_drag({ ev =>
-                                    if ev.kind is ui.DragKind.End {
-                                        if drag_abs(ev.dy) >= 8.0 {
-                                            let dest = drag_dest_index(i.to_i64(), ev, total)
-                                            if dest != i.to_i64() {
-                                                return .Some(Msg.QueueMove { index: i.to_i64(), dest: dest })
-                                            }
-                                            return .None
-                                        }
-                                        fallback.clone()
-                                    } else {
-                                        .None
-                                    }
-                                })
-                            } else if row.path.len() > 0 && can_reorder_playlist(s) {
-                                let total = s.tracks.len()
-                                let fallback = click_msg.clone()
-                                v.on_drag({ ev =>
-                                    if ev.kind is ui.DragKind.End {
-                                        if drag_abs(ev.dy) >= 8.0 {
-                                            let dest = drag_dest_index(i.to_i64(), ev, total)
-                                            if dest != i.to_i64() {
-                                                return .Some(Msg.PlaylistMove { index: i.to_i64(), dest: dest })
-                                            }
-                                            return .None
-                                        }
-                                        fallback.clone()
-                                    } else {
-                                        .None
-                                    }
-                                })
-                            }
-                            if slot < s.thumbs.len() && !s.thumbs[slot].is_none() {
-                                v.col("qcovw-$i", ui.Box { w: ui.Sizing.Fixed { pt: 46.0 }, h: ui.Sizing.Fixed { pt: 46.0 }, style: row_art_style }) { mut v =>
-                                    v.image("qcov-$i", ui.Size { w: 46.0, h: 46.0 }, s.thumbs[slot])
-                                }
-                            } else {
-                                v.rect("qph-$i", ui.Box { w: ui.Sizing.Fixed { pt: 46.0 }, h: ui.Sizing.Fixed { pt: 46.0 }, style: row_ph_style })
-                            }
-                            v.col("qtxt-$i", ui.Box { gap: 2.0, w: ui.Sizing.Fill }) { mut v =>
-                                if row.artist.len() > 0 || row.album.len() > 0 {
-                                    let upper = row.artist.clone()
-                                    if row.artist.len() > 0 && row.album.len() > 0 {
-                                        upper.push("  ·  ")
-                                    }
-                                    if row.album.len() > 0 {
-                                        upper.push(row.album.clone())
-                                    }
-                                    let meta_font = ui_font(13.0)
-                                    v.text_box("qart-$i", elide_line(mut v, upper, meta_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 18.0 }, if filled { row_meta_on } else { row_meta })
-                                }
-                                let title_font = if filled { ui_font_bold(15.0) } else { ui_font(15.0) }
-                                v.text_box("qtit-$i", elide_line(mut v, row.title.clone(), title_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 20.0 }, if filled { row_title_on } else { row_title })
-                            }
-                            if show_genre {
-                                v.row("qgencol-$i", ui.Box { w: ui.Sizing.Fixed { pt: genre_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
-                                    if row.genre.len() > 0 {
-                                        let g = "# "
-                                        g.push(row.genre.clone())
-                                        v.row("qgen-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
-                                            v.text("qgent-$i", g, if filled { year_on } else { year_style })
-                                        }
-                                    }
-                                }
-                            }
-                            v.row("qyrcol-$i", ui.Box { w: ui.Sizing.Fixed { pt: year_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
-                                if row.year.len() > 0 {
-                                    v.row("qyr-$i", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: if filled { chip_on } else { chip } }) { mut v =>
-                                        v.text("qyrt-$i", row.year.clone(), if filled { year_on } else { year_style })
-                                    }
-                                }
-                            }
-                            v.text_box("qdur-$i", row.duration.clone(), ui.Sizing.Fixed { pt: time_col }, ui.Sizing.Hug, if filled { clock_on } else { clock_style })
-                            let row_liked = row.liked
-                            v.col("qlikehit-$i", ui.Box { w: ui.Sizing.Fixed { pt: heart_col }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
-                                v.on_click(Msg.LikeRow { path: row.path.clone(), id: row.id, id_text: row.id_text.clone(), source: row.source.clone(), url: row.url.clone(), artist: row.artist.clone(), title: row.title.clone(), liked: row.liked })
-                                v.canvas_static(if row_liked { "qlike-on-$i" } else { "qlike-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
-                                    let h_col = if row_liked { theme_liked() } else if filled { ui.Color.srgb(30, 30, 46, 0.35) } else { ui.Color.srgb(205, 214, 244, 0.22) }
-                                    paint_heart_sized(mut ctx, h_col, 24.0)
-                                })
-                            }
-                            if row.path.len() > 0 && s.view != "discover" {
-                                v.col("qedithit-$i", ui.Box { w: ui.Sizing.Fixed { pt: edit_col }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
-                                    v.on_click(Msg.TagPath { path: row.path.clone() })
-                                    v.canvas_static(if filled { "qedit-on-$i" } else { "qedit-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
-                                        let e_col = if filled { ui.Color.srgb(30, 30, 46, 0.55) } else { ui.Color.srgb(205, 214, 244, 0.32) }
-                                        paint_edit_dots(mut ctx, e_col)
-                                    })
-                                }
-                            }
-                            if s.view == "discover" && row.id != 0 {
-                                v.button_styled("keep-$i", "keep", quiet, Msg.KeepDiscover { id: row.id })
-                                v.button_styled("dsim-$i", "similar", quiet, Msg.Similar { id: row.id, path: row.path.clone() })
-                                v.button_styled("dismiss-$i", "✕", quiet, Msg.DismissDiscover { id: row.id })
-                            }
+                            continue(i + 1)
                         }
-                        if !filled {
-                            v.rect("qdiv-$i", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider })
+                    }
+                    v.on_input({ move ev =>
+                        match ev.kind {
+                            ui.InputKind.Wheel { dx: _, dy, precise: _ } => ui.Reply.Send(Msg.ScrollList { dy: dy.to_f64(), view_h: ev.rect.h.to_f64() }),
+                            _ => ui.Reply.Pass,
                         }
-                        continue(i + 1)
+                    })
+                    if max_s > 0.0 {
+                        let thumb_h = fmax(28.0, fmin(list_vh.to_f32(), (list_vh * (list_vh / total_h)).to_f32()))
+                        let travel = fmax(0.0, list_vh.to_f32() - thumb_h)
+                        let frac = if max_s > 0.0 { (sy / max_s).to_f32() } else { 0.0 }
+                        let top_h = travel * frac
+                        v.stack("listsb", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fill, style: sb_track_style }) { mut v =>
+                            v.col("listsbcol", ui.Box { gap: 0.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                                if top_h > 0.5 {
+                                    v.spacer("sbtop", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: top_h })
+                                }
+                                v.rect("sbthumb", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: thumb_h }, style: sb_thumb_style })
+                            }
+                            v.rect("sbhit", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+                            v.on_drag({ ev =>
+                                match ev.kind {
+                                    ui.DragKind.Cancel => .None,
+                                    _ => .Some(Msg.ScrollToRatio { ratio: ev.ratio_y().to_f64(), view_h: ev.rect.h.to_f64() }),
+                                }
+                            })
+                        }
                     }
                 }
-                if s.view == "queue" && s.related.len() > 0 {
-                    v.text("related", "Related", muted_style)
-                    let shown = related_visible(s)
-                    loop (i: u64 = 0) {
-                        if i >= shown {
-                            break
-                        }
-                        let row = s.related[i].clone()
-                        v.row("rel-$i", ui.Box { gap: 10.0, h: ui.Sizing.Fixed { pt: 52.0 }, align: ui.Align.Center }) { mut v =>
-                            if row.id != 0 {
-                                v.on_click(Msg.PreviewDiscover { id: row.id })
-                            } else {
-                                v.on_click(Msg.PlayRemote { source: row.source.clone(), id: row_remote_id(row.id, row.id_text.clone()), url: row.url.clone() })
-                            }
-                            v.col("reltxt-$i", ui.Box { gap: 2.0, w: ui.Sizing.Fill }) { mut v =>
-                                if row.artist.len() > 0 {
-                                    v.text("relart-$i", row.artist.clone(), row_meta)
-                                }
-                                v.text("reltit-$i", row.title.clone(), row_title)
-                            }
-                            let rel_liked = row.liked
-                            v.col("rellhit-$i", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
-                                v.on_click(Msg.LikeRow { path: row.path.clone(), id: row.id, id_text: row.id_text.clone(), source: row.source.clone(), url: row.url.clone(), artist: row.artist.clone(), title: row.title.clone(), liked: row.liked })
-                                v.canvas_static(if rel_liked { "rell-on-$i" } else { "rell-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
-                                    paint_heart_sized(mut ctx, if rel_liked { theme_liked() } else { ui.Color.srgb(205, 214, 244, 0.45) }, 24.0)
-                                })
-                            }
-                            v.button_styled("relk-$i", "keep", quiet, Msg.KeepDiscover { id: row.id })
-                            v.button_styled("rsim-$i", "similar", quiet, Msg.Similar { id: row.id, path: row.path.clone() })
-                            v.button_styled("reld-$i", "✕", quiet, Msg.DismissDiscover { id: row.id })
-                        }
-                        continue(i + 1)
-                    }
-                    if shown < related_cap(s) {
-                        v.button_styled("relmore", "More", quiet, Msg.MoreRelated)
-                    }
-                } else if s.view == "queue" && s.query.trim().len() == 0 && s.path.len() > 0 {
-                    v.button_styled("relload", "Load related", quiet, Msg.MoreRelated)
                 }
             }
         }
@@ -4012,23 +4201,32 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
         r.font(17u8, "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Bold.ttf", 3u8)
         defer r.close()
         while !r.should_exit() {
-            let want_viz = s.state == "playing"
+            let want_viz = viz_visible(s)
             stream = ipc.Stream.ensure_connected(move stream, sock_path.clone(), want_viz)
             stream = ipc.Stream.set_viz(move stream, want_viz)
             let (next_stream, batch) = ipc.Stream.drain(move stream)
             stream = next_stream
             if batch.count > 0 {
-                apply_stream_batch(mut s, batch)
-                r.invalidate_all()
+                if apply_stream_batch(mut s, batch) {
+                    r.invalidate_all()
+                }
             }
             let keep = r.next(mut s, { st, mut shell =>
                 shell.window(ui.app.MAIN, "Evoplayer", 1180.0, 720.0)
-                shell.every("stream", std.time.millis(if st.state == "playing" { 33 } else { 250 }), Msg.StreamTick)
+                shell.every("stream", std.time.millis(if viz_visible(st) { 55 } else { 250 }), Msg.StreamTick)
                 shell.every("refresh", std.time.millis(2000), Msg.Refresh)
             }, { id, st, mut v =>
                 let _ = id
                 draw(st, mut v)
             }, { mut st, move msg, mut cmds =>
+                let bump_ui = match msg {
+                    Msg.StreamTick => false,
+                    Msg.Refresh => false,
+                    _ => true,
+                }
+                if bump_ui {
+                    st.ui_rev = st.ui_rev.wrapping_add(1u64)
+                }
                 let need_transport = match msg {
                     Msg.Refresh => false,
                     Msg.StreamTick => false,
@@ -4051,6 +4249,8 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     Msg.SelectExtendNext => false,
                     Msg.PagePrev => false,
                     Msg.PageNext => false,
+                    Msg.ScrollList { .. } => false,
+                    Msg.ScrollToRatio { .. } => false,
                     Msg.OpenSearch => false,
                     Msg.Quit => false,
                     Msg.PasteArt => false,
@@ -4117,6 +4317,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.query = q
                         st.text_editing = st.query.len() > 0
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.sel = 0
                         load_library(mut st)
                     },
@@ -4126,6 +4327,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.open_name = name
                         st.open_dir = ""
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.sel = -1
                         st.queue_top = -1
                         st.followed_here = false
@@ -4191,6 +4393,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.open_dir = dir
                         st.query = ""
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.sel = 0
                         load_library(mut st)
                     },
@@ -4322,6 +4525,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.open_name = ""
                         st.open_dir = ""
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.page_stack = []
                         st.followed_here = false
                         st.queue_top = -1
@@ -4342,6 +4546,9 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.open_name = "mixes"
                         st.open_dir = ""
                         st.page = 0
+                        st.scroll_y = 0.0
+                        st.sel = -1
+                        st.followed_here = false
                         st.page_stack = []
                         load_library(mut st)
                     },
@@ -4382,6 +4589,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.open_name = ""
                         st.open_dir = ""
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.page_stack = []
                         st.followed_here = false
                         st.discover_path = st.path.clone()
@@ -4449,21 +4657,40 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.query = ""
                         st.text_editing = false
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.sel = 0
                         load_library(mut st)
                     },
-                    Msg.PagePrev => {
-                        if st.page > 0 {
-                            st.page = st.page - 1
+                    Msg.ScrollList { dy, view_h } => {
+                        if view_h > 80.0 {
+                            st.list_view_h = view_h
                         }
-                        st.queue_top = -1
+                        let vh = effective_view_h(st, 720.0)
+                        st.scroll_y = st.scroll_y + dy
+                        clamp_list_scroll(mut st, vh)
+                    },
+                    Msg.ScrollToRatio { ratio, view_h } => {
+                        if view_h > 80.0 {
+                            st.list_view_h = view_h
+                        }
+                        let vh = effective_view_h(st, 720.0)
+                        let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+                        st.scroll_y = clamped * max_list_scroll(st, vh)
+                        clamp_list_scroll(mut st, vh)
+                    },
+                    Msg.PagePrev => {
+                        let vh = effective_view_h(st, 720.0)
+                        let step = if vh > row_pitch() * 2.0 { vh - row_pitch() } else { row_pitch() * 4.0 }
+                        st.scroll_y = st.scroll_y - step
+                        clamp_list_scroll(mut st, vh)
                         st.sel = list_start(st)
                         warm_visible(mut st)
                     },
                     Msg.PageNext => {
-                        st.page = st.page + 1
-                        clamp_page(mut st)
-                        st.queue_top = -1
+                        let vh = effective_view_h(st, 720.0)
+                        let step = if vh > row_pitch() * 2.0 { vh - row_pitch() } else { row_pitch() * 4.0 }
+                        st.scroll_y = st.scroll_y + step
+                        clamp_list_scroll(mut st, vh)
                         st.sel = list_start(st)
                         warm_visible(mut st)
                     },
@@ -4504,6 +4731,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         st.view = "discover"
                         st.query = ""
                         st.page = 0
+                        st.scroll_y = 0.0
                         st.open_name = ""
                         st.open_dir = ""
                         st.page_stack = []
@@ -4657,11 +4885,11 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     Msg.SelectPrev => {
                         if st.sel > 0 {
                             st.sel = st.sel - 1
+                        } else if st.sel < 0 {
+                            st.sel = 0
                         }
-                        let sz = page_size(st)
-                        if sz > 0 {
-                            st.page = st.sel / sz
-                            st.queue_top = -1
+                        if !show_grid(st) {
+                            ensure_row_visible(mut st, st.sel)
                         }
                     },
                     Msg.SelectNext => {
@@ -4672,10 +4900,8 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                         } else if st.sel >= total.to_i64() {
                             st.sel = total.to_i64() - 1
                         }
-                        let sz = page_size(st)
-                        if sz > 0 {
-                            st.page = st.sel / sz
-                            st.queue_top = -1
+                        if !show_grid(st) {
+                            ensure_row_visible(mut st, st.sel)
                         }
                     },
                     Msg.Activate => {
@@ -4685,6 +4911,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                                 st.open_name = st.index_rows[st.sel.to_u64()].name.clone()
                                 st.open_dir = ""
                                 st.page = 0
+                                st.scroll_y = 0.0
                                 st.sel = 0
                                 st.query = ""
                                 load_library(mut st)
@@ -4800,6 +5027,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             if path.len() > 0 && !picked_has(st, path.clone()) {
                                 st.picked.push(path)
                             }
+                            ensure_row_visible(mut st, st.sel)
                         }
                     },
                     Msg.SelectExtendNext => {
@@ -4815,6 +5043,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             if path.len() > 0 && !picked_has(st, path.clone()) {
                                 st.picked.push(path)
                             }
+                            ensure_row_visible(mut st, st.sel)
                         }
                     },
                     Msg.OpenAlbumEdit => {
@@ -4925,8 +5154,17 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     Msg.PasteArt => {
                         st.paste_art = true
                     },
-                    Msg.StreamTick => {},
+                    Msg.StreamTick => {
+                        if st.view == "queue" && st.query.trim().len() == 0 && !st.queue_filled && st.tracks.len() > 0 {
+                            fill_queue_chunk(mut st)
+                            follow_queue(mut st)
+                            st.ui_rev = st.ui_rev.wrapping_add(1u64)
+                        }
+                    },
                     Msg.Refresh => {
+                        let prev_job = st.job.clone()
+                        let prev_len = st.tracks.len()
+                        let prev_err = st.error.clone()
                         if st.view == "library" {
                             load_job(mut st)
                         }
@@ -4950,6 +5188,9 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             }
                         }
                         follow_queue(mut st)
+                        if st.job != prev_job || st.tracks.len() != prev_len || st.error != prev_err {
+                            st.ui_rev = st.ui_rev.wrapping_add(1u64)
+                        }
                     },
                 }
                 if need_transport {
@@ -4960,6 +5201,8 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
             if !keep {
                 break
             }
+            let prev_thumb_rev = s.thumb_rev
+            let prev_cover_path = s.cover_path.clone()
             let _ = r.with_window(ui.app.MAIN, { mut win =>
                 sync_cover(mut s, mut win)
                 sync_thumbs(mut s, mut win)
@@ -4976,6 +5219,9 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     s.paste_art = false
                 }
             })
+            if s.thumb_rev != prev_thumb_rev || s.cover_path != prev_cover_path {
+                r.invalidate_all()
+            }
         }
         0
     }

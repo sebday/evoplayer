@@ -106,6 +106,8 @@ pub enum Msg {
     CycleMode
     ShowMixes
     ToggleLibrary
+    ScrollList { dy: f64, view_h: f64 }
+    ScrollToRatio { ratio: f64, view_h: f64 }
 }
 
 pub struct TrackRow {
@@ -135,6 +137,7 @@ pub struct PageFrame {
     page: i64,
     sel: i64,
     dir: str,
+    scroll_y: f64,
 }
 
 pub struct IndexRow {
@@ -263,4 +266,9 @@ pub struct Model {
     text_editing: bool,
     last_click_idx: i64,
     last_click_ns: u64,
+    scroll_y: f64,
+    list_view_h: f64,
+    thumb_start: u64,
+    ui_rev: u64,
+    thumb_rev: u64,
 }
