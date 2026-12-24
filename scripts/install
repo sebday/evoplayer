@@ -9,7 +9,7 @@ LOCAL_BIN="${HOME}/.local/bin"
 EVOPLAYER_LIB="${HOME}/.local/lib/evoplayer"
 DESKTOP_DST="${XDG_DATA_HOME:-$HOME/.local/share}/applications/evoplayer.desktop"
 
-export PATH="${HOME}/.blood/toolchains/v0.0.19:${PATH}"
+export PATH="${HOME}/.blood/bin:${PATH}"
 
 link_path() {
   local target="$1"
