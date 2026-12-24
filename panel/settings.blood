@@ -84,28 +84,55 @@ fn draw_settings_page(s: Model, mut v: ui.View<Msg>, vw: f32) {
     let desc_style = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(12.0)))
     let log_style = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(12.0)))
     let log_err = v.style(ui.Style.plain().with_color(liked).with_font(ui_font(12.0)))
-    let quiet = v.style(ui.Style.plain().with_color(fg).with_bg(faint).with_hover_bg(wash).with_radius(12.0).with_font(ui_font(12.0)).with_pad_xy(12.0, 5.0))
-    let chip_pill = v.style(ui.Style.plain().with_color(fg).with_bg(ui.Color.srgb(44, 45, 62, 1.0)).with_hover_bg(wash).with_radius(13.0).with_font(ui_font(12.0)).with_pad_xy(12.0, 5.0))
+    let bg = theme_bg()
+    let quiet = v.style(ui.Style {
+        animate: true,
+        border_w: 1.0,
+        border: Option.Some(ui.Color.clear()),
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.76),
+        ..ui.Style.plain().with_color(fg).with_bg(faint).with_hover_bg(wash).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.24)).with_radius(12.0).with_font(ui_font(12.0)).with_pad_xy(12.0, 5.0)
+    })
+    let chip_pill = v.style(ui.Style {
+        animate: true,
+        border_w: 1.0,
+        border: Option.Some(ui.Color.clear()),
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.76),
+        ..ui.Style.plain().with_color(fg).with_bg(ui.Color.srgb(44, 45, 62, 1.0)).with_hover_bg(ui.Color.srgb(58, 60, 82, 1.0)).with_pressed_bg(ui.Color.srgb(36, 37, 52, 1.0)).with_radius(13.0).with_font(ui_font(12.0)).with_pad_xy(12.0, 5.0)
+    })
     let chip_pill_on = v.style(ui.Style {
+        animate: true,
         border_w: 1.0,
         border: Option.Some(good),
-        ..ui.Style.plain().with_color(fg).with_bg(ui.Color.srgb(44, 45, 62, 1.0)).with_hover_bg(wash).with_radius(13.0).with_font(ui_font(12.0)).with_pad_xy(12.0, 5.0)
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.76),
+        ..ui.Style.plain().with_color(fg).with_bg(ui.Color.srgb(44, 45, 62, 1.0)).with_hover_bg(ui.Color.srgb(58, 60, 82, 1.0)).with_pressed_bg(ui.Color.srgb(36, 37, 52, 1.0)).with_radius(13.0).with_font(ui_font(12.0)).with_pad_xy(12.0, 5.0)
     })
 
     let eq_btn_off = v.style(ui.Style {
+        animate: true,
         border_w: 1.0,
         border: Option.Some(ui.Color.srgb(205, 214, 244, 0.25)),
-        ..ui.Style.plain().with_color(fg).with_bg(ui.Color.clear()).with_hover_bg(faint).with_radius(4.0).with_font(ui_font(11.5)).with_pad_xy(9.0, 3.0)
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.74),
+        ..ui.Style.plain().with_color(fg).with_bg(ui.Color.clear()).with_hover_bg(faint).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.22)).with_radius(4.0).with_font(ui_font(11.5)).with_pad_xy(9.0, 3.0)
     })
     let eq_btn_lit = v.style(ui.Style {
+        animate: true,
         border_w: 1.0,
         border: Option.Some(good),
-        ..ui.Style.plain().with_color(good).with_bg(ui.Color.srgb(166, 227, 161, 0.12)).with_hover_bg(ui.Color.srgb(166, 227, 161, 0.20)).with_radius(4.0).with_font(ui_font(11.5)).with_pad_xy(9.0, 3.0)
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.74),
+        ..ui.Style.plain().with_color(good).with_bg(ui.Color.srgb(166, 227, 161, 0.12)).with_hover_bg(ui.Color.srgb(166, 227, 161, 0.22)).with_pressed_bg(ui.Color.srgb(166, 227, 161, 0.34)).with_radius(4.0).with_font(ui_font(11.5)).with_pad_xy(9.0, 3.0)
     })
     let eq_btn_armed = v.style(ui.Style {
+        animate: true,
         border_w: 1.0,
         border: Option.Some(liked),
-        ..ui.Style.plain().with_color(liked).with_bg(ui.Color.srgb(243, 139, 168, 0.14)).with_hover_bg(ui.Color.srgb(243, 139, 168, 0.22)).with_radius(4.0).with_font(ui_font(11.5)).with_pad_xy(9.0, 3.0)
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.74),
+        ..ui.Style.plain().with_color(liked).with_bg(ui.Color.srgb(243, 139, 168, 0.14)).with_hover_bg(ui.Color.srgb(243, 139, 168, 0.24)).with_pressed_bg(ui.Color.srgb(243, 139, 168, 0.36)).with_radius(4.0).with_font(ui_font(11.5)).with_pad_xy(9.0, 3.0)
     })
 
     let val_style = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(11.5)))

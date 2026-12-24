@@ -44,6 +44,10 @@ fn ui_font_bold(size_pt: f32) -> ui.Font {
     ui.Font { size_pt: size_pt, scale: size_pt / 13.0, face: 17u8, explicit_face: true }
 }
 
+fn icon_font(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt: size_pt, scale: size_pt / 13.0, face: 18u8, explicit_face: true, align: ui.TextAlign.Center }
+}
+
 fn fmin(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
 }

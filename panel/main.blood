@@ -3386,17 +3386,49 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let row_title_on = v.style(ui.Style.plain().with_color(bg).with_font(ui_font_bold(15.0)))
     let row_meta = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(13.0)))
     let row_meta_on = v.style(ui.Style.plain().with_color(ui.Color.srgb(30, 30, 46, 0.72)).with_font(ui_font(13.0)))
-    let tab_off = v.style(ui.Style.plain().with_color(fg).with_bg(ui.Color.clear()).with_hover_bg(theme_faint()).with_radius(16.0).with_font(ui_font(12.0)).with_pad_xy(tab_pad_x, 6.0))
-    let link_style = v.style(ui.Style.plain().with_color(fg).with_bg(ui.Color.clear()).with_hover_bg(ui.Color.clear()).with_font(ui_font_bold(12.0)).with_pad_xy(0.0, 0.0))
-    let tab_on = v.style(ui.Style.plain().with_color(accent).with_bg(ui.Color.srgb(137, 180, 250, 0.18)).with_hover_bg(ui.Color.srgb(137, 180, 250, 0.24)).with_radius(16.0).with_font(ui_font(12.0)).with_pad_xy(tab_pad_x, 6.0))
-    let tab_chrome_off = v.style(ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(theme_faint()).with_radius(16.0).with_pad_xy(tab_pad_x, 0.0))
-    let tab_chrome_on = v.style(ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.18)).with_hover_bg(ui.Color.srgb(137, 180, 250, 0.24)).with_radius(16.0).with_pad_xy(tab_pad_x, 0.0))
-    let tab_lab_off = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(12.0)))
-    let tab_lab_on = v.style(ui.Style.plain().with_color(accent).with_font(ui_font_bold(12.0)))
-    let tab_count = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
+    let tab_off = v.style(ui.Style {
+        animate: true,
+        pressed_opacity: Option.Some(0.76),
+        ..ui.Style.plain().with_color(fg).with_bg(ui.Color.clear()).with_hover_bg(theme_faint()).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.22)).with_radius(16.0).with_font(ui_font(12.0)).with_pad_xy(tab_pad_x, 6.0)
+    })
+    let link_style = v.style(ui.Style {
+        pressed_opacity: Option.Some(0.72),
+        ..ui.Style.plain().with_color(fg).with_hover_color(accent).with_bg(ui.Color.clear()).with_hover_bg(ui.Color.clear()).with_font(ui_font_bold(12.0)).with_pad_xy(0.0, 0.0)
+    })
+    let tab_on = v.style(ui.Style {
+        animate: true,
+        pressed_opacity: Option.Some(0.78),
+        ..ui.Style.plain().with_color(accent).with_bg(ui.Color.srgb(137, 180, 250, 0.18)).with_hover_bg(ui.Color.srgb(137, 180, 250, 0.26)).with_pressed_bg(ui.Color.srgb(137, 180, 250, 0.38)).with_radius(16.0).with_font(ui_font(12.0)).with_pad_xy(tab_pad_x, 6.0)
+    })
+    let tab_chrome_off = v.style(ui.Style {
+        animate: true,
+        border_w: 1.0,
+        border: Option.Some(ui.Color.clear()),
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.78),
+        ..ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(theme_faint()).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.20)).with_radius(16.0).with_pad_xy(tab_pad_x, 0.0)
+    })
+    let tab_chrome_on = v.style(ui.Style {
+        animate: true,
+        border_w: 1.0,
+        border: Option.Some(ui.Color.clear()),
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.80),
+        ..ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.18)).with_hover_bg(ui.Color.srgb(137, 180, 250, 0.26)).with_pressed_bg(ui.Color.srgb(137, 180, 250, 0.36)).with_radius(16.0).with_pad_xy(tab_pad_x, 0.0)
+    })
+    let tab_lab_off = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), ..ui.Style.plain().with_color(fg).with_font(ui_font(12.0)) })
+    let tab_lab_on = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), ..ui.Style.plain().with_color(accent).with_font(ui_font_bold(12.0)) })
+    let tab_count = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), ..ui.Style.plain().with_color(muted).with_font(ui_font(11.0)) })
     let chip = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.78)).with_bg(theme_faint()).with_radius(11.0).with_font(ui_font(11.0)).with_pad_xy(8.0, 3.0))
     let chip_on = v.style(ui.Style.plain().with_color(bg).with_bg(ui.Color.srgb(30, 30, 46, 0.18)).with_radius(11.0).with_font(ui_font(11.0)).with_pad_xy(8.0, 3.0))
-    let quiet = v.style(ui.Style.plain().with_color(fg).with_bg(theme_faint()).with_hover_bg(theme_wash()).with_radius(8.0).with_font(ui_font(13.0)).with_pad_xy(10.0, 6.0))
+    let quiet = v.style(ui.Style {
+        animate: true,
+        border_w: 1.0,
+        border: Option.Some(ui.Color.clear()),
+        pressed_border: Option.Some(bg),
+        pressed_opacity: Option.Some(0.78),
+        ..ui.Style.plain().with_color(fg).with_bg(theme_faint()).with_hover_bg(theme_wash()).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.24)).with_radius(8.0).with_font(ui_font(13.0)).with_pad_xy(10.0, 6.0)
+    })
     let search_bg = ui.Color.srgb(44, 45, 62, 1.0)
     let search_ink = if s.query.len() == 0 { muted } else { fg }
     let search_base = ui.Style.plain().with_color(search_ink).with_bg(search_bg).with_hover_bg(search_bg).with_pressed_bg(search_bg).with_radius(16.0).with_font(ui_font(14.0)).with_pad_xy(12.0, 6.0)
@@ -3418,8 +3450,16 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let badge = v.style(ui.Style.plain().with_color(fg).with_bg(theme_wash()).with_radius(3.0).with_font(ui_font_bold(11.0)).with_pad_xy(7.0, 2.0))
     let badge_text = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(11.0)))
     let divider = v.style(ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.08)))
-    let tile_sel_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.16)).with_radius(10.0).with_pad_all(8.0))
-    let tile_off_style = v.style(ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.06)).with_radius(10.0).with_pad_all(8.0))
+    let tile_sel_style = v.style(ui.Style {
+        animate: true,
+        pressed_opacity: Option.Some(0.82),
+        ..ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.16)).with_pressed_bg(ui.Color.srgb(137, 180, 250, 0.28)).with_radius(10.0).with_pad_all(8.0)
+    })
+    let tile_off_style = v.style(ui.Style {
+        animate: true,
+        pressed_opacity: Option.Some(0.82),
+        ..ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.06)).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.15)).with_radius(10.0).with_pad_all(8.0)
+    })
     let tile_art_style = v.style(ui.Style {
         clip_children: true,
         ..ui.Style.plain().with_radius(10.0)
@@ -3482,52 +3522,62 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { gap: 10.0, h: ui.Sizing.Fill, style: root_style }) { mut v =>
         v.row("topbar", ui.Box { gap: 10.0, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 36.0 }, align: ui.Align.Center }) { mut v =>
             v.row_rev("top-left", topbar_rev, ui.Box { gap: 10.0, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 36.0 }, align: ui.Align.Center }) { mut v =>
-                v.row("transport", ui.Box { gap: 0.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
-                    let idle = ui.Color.srgb(205, 214, 244, 0.78)
+                v.row("transport", ui.Box { gap: 2.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
+                    let idle = ui.Color.srgb(205, 214, 244, 0.80)
                     let active = theme_good()
-                    v.col("prevhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                        v.canvas_static("previco", ui.Size { w: 30.0, h: 34.0 }, { mut ctx => paint_prev(mut ctx, idle) })
+                    let ico_hit = v.style(ui.Style {
+                        animate: true,
+                        border_w: 1.5,
+                        border: Option.Some(ui.Color.clear()),
+                        pressed_border: Option.Some(bg),
+                        pressed_opacity: Option.Some(0.76),
+                        ..ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.12)).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.24)).with_radius(15.0)
+                    })
+                    let play_circle = v.style(ui.Style {
+                        animate: true,
+                        border_w: 2.0,
+                        border: Option.Some(ui.Color.clear()),
+                        pressed_border: Option.Some(bg),
+                        pressed_opacity: Option.Some(0.86),
+                        ..ui.Style.plain().with_bg(accent).with_hover_bg(ui.Color.srgb(164, 198, 255, 1.0)).with_pressed_bg(ui.Color.srgb(104, 146, 224, 1.0)).with_radius(15.0)
+                    })
+                    let ico_idle = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(idle).with_hover_color(fg).with_font(icon_font(17.0)) })
+                    let ico_active = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(active).with_font(icon_font(17.0)) })
+                    let ico_accent = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(accent).with_font(icon_font(17.0)) })
+                    let ico_liked = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(liked).with_font(icon_font(16.0)) })
+                    let ico_heart_idle = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(idle).with_hover_color(liked).with_font(icon_font(16.0)) })
+                    let ico_play_glyph = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), ..ui.Style.plain().with_color(bg).with_font(icon_font(16.0)) })
+                    v.row("prevhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.Prev)
+                        v.text("previco", "󰒮", ico_idle)
                     }
                     let playing = s.state == "playing"
-                    v.col("playhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                        v.canvas_static(if playing { "playico-on" } else { "playico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx => paint_play(mut ctx, theme_accent(), theme_bg(), playing) })
+                    v.row("playhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: play_circle }) { mut v =>
                         v.on_click(Msg.Toggle)
+                        v.text(if playing { "playico-on" } else { "playico-off" }, if playing { "󰏤" } else { "󰐊" }, ico_play_glyph)
                     }
-                    v.col("nexthit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                        v.canvas_static("nextico", ui.Size { w: 30.0, h: 34.0 }, { mut ctx => paint_next(mut ctx, idle) })
+                    v.row("nexthit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.Next)
+                        v.text("nextico", "󰒭", ico_idle)
                     }
                     let shuffle_on = s.shuffle
                     let repeat_on = s.repeat
                     let mode_key = if shuffle_on && repeat_on { "modeico-both" } else if repeat_on { "modeico-rep" } else if shuffle_on { "modeico-shuf" } else { "modeico-off" }
-                    v.col("modehit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                    let mode_glyph = if repeat_on { "󰑖" } else { "󰒝" }
+                    let mode_style = if shuffle_on && repeat_on { ico_accent } else if repeat_on || shuffle_on { ico_active } else { ico_idle }
+                    v.row("modehit", ui.Box { w: ui.Sizing.Fixed { pt: 32.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.CycleMode)
-                        v.canvas_static(mode_key, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
-                            if shuffle_on && repeat_on {
-                                paint_repeat(mut ctx, accent)
-                            } else if repeat_on {
-                                paint_repeat(mut ctx, active)
-                            } else if shuffle_on {
-                                paint_shuffle(mut ctx, active)
-                            } else {
-                                paint_shuffle(mut ctx, idle)
-                            }
-                        })
+                        v.text(mode_key, mode_glyph, mode_style)
                     }
                     let liked_now = now_liked(s)
-                    v.col("likehit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                        v.canvas_static(if liked_now { "heartico-on" } else { "heartico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
-                            paint_heart(mut ctx, if liked_now { theme_liked() } else { idle })
-                        })
+                    v.row("likehit", ui.Box { w: ui.Sizing.Fixed { pt: 32.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.LikePlaying)
+                        v.text(if liked_now { "heartico-on" } else { "heartico-off" }, "󰋑", if liked_now { ico_liked } else { ico_heart_idle })
                     }
                     let lib_on = s.view == "library"
-                    v.col("gearhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
-                        v.canvas_static(if lib_on { "gearico-on" } else { "gearico-off" }, ui.Size { w: 34.0, h: 34.0 }, { mut ctx =>
-                            paint_gear(mut ctx, if lib_on { active } else { idle })
-                        })
+                    v.row("gearhit", ui.Box { w: ui.Sizing.Fixed { pt: 32.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.ToggleLibrary)
+                        v.text(if lib_on { "gearico-on" } else { "gearico-off" }, "󰒓", if lib_on { ico_active } else { ico_idle })
                     }
                 }
                 v.row("tabs", ui.Box { gap: 2.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
@@ -3582,27 +3632,40 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                 v.text_box("title", banner_title(s), ui.Sizing.Fill, ui.Sizing.Hug, title_style)
                                 if s.path.len() > 0 {
                                     let banner_liked = now_liked(s)
-                                    v.col("bannerlike", ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 } }) { mut v =>
+                                    let bheart_hit = v.style(ui.Style {
+                                        animate: true,
+                                        border_w: 1.5,
+                                        border: Option.Some(ui.Color.clear()),
+                                        pressed_border: Option.Some(ui.Color.srgb(30, 30, 46, 0.65)),
+                                        pressed_opacity: Option.Some(0.72),
+                                        ..ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.12)).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.22)).with_radius(14.0)
+                                    })
+                                    let bheart_on = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(liked).with_font(icon_font(16.0)) })
+                                    let bheart_off = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.45)).with_hover_color(liked).with_font(icon_font(16.0)) })
+                                    v.row("bannerlike", ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: bheart_hit }) { mut v =>
                                         v.on_click(Msg.LikePlaying)
-                                        v.canvas_static(if banner_liked { "bannerheart-on" } else { "bannerheart-off" }, ui.Size { w: 28.0, h: 28.0 }, { mut ctx =>
-                                            paint_heart_sized(mut ctx, if banner_liked { theme_liked() } else { ui.Color.srgb(205, 214, 244, 0.45) }, 28.0)
-                                        })
+                                        v.text(if banner_liked { "bannerheart-on" } else { "bannerheart-off" }, "󰋑", if banner_liked { bheart_on } else { bheart_off })
                                     }
                                 }
                             } else {
                                 v.text("title", banner_title(s), title_style)
                                 if s.open_name.len() > 0 && page_local_paths(s).len() > 0 {
-                                    v.col("bplayhit", ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 } }) { mut v =>
+                                    let bcircle = v.style(ui.Style {
+                                        animate: true,
+                                        border_w: 1.5,
+                                        border: Option.Some(ui.Color.clear()),
+                                        pressed_border: Option.Some(ui.Color.srgb(30, 30, 46, 0.70)),
+                                        pressed_opacity: Option.Some(0.78),
+                                        ..ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.14)).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.24)).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.34)).with_radius(14.0)
+                                    })
+                                    let bglyph = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.75), ..ui.Style.plain().with_color(fg).with_font(icon_font(15.0)) })
+                                    v.row("bplayhit", ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: bcircle }) { mut v =>
                                         v.on_click(Msg.PlayPage)
-                                        v.canvas_static("bplayico", ui.Size { w: 28.0, h: 28.0 }, { mut ctx =>
-                                            paint_circle_play(mut ctx, ui.Color.srgb(205, 214, 244, 0.14), theme_fg())
-                                        })
+                                        v.text("bplayico", "󰐊", bglyph)
                                     }
-                                    v.col("baddhit", ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 } }) { mut v =>
+                                    v.row("baddhit", ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: bcircle }) { mut v =>
                                         v.on_click(Msg.AddPage)
-                                        v.canvas_static("baddico", ui.Size { w: 28.0, h: 28.0 }, { mut ctx =>
-                                            paint_circle_plus(mut ctx, ui.Color.srgb(205, 214, 244, 0.14), theme_fg())
-                                        })
+                                        v.text("baddico", "󰐕", bglyph)
                                     }
                                 }
                                 if s.open_name.len() > 0 && (s.view == "artists" || s.view == "albums" || s.view == "labels") {
@@ -3937,6 +4000,21 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                     ..ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.05)).with_radius(4.0)
                 })
                 let sb_thumb_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.28)).with_radius(4.0))
+                let row_ico_hit = v.style(ui.Style {
+                    animate: true,
+                    pressed_opacity: Option.Some(0.68),
+                    ..ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.12)).with_pressed_bg(ui.Color.srgb(205, 214, 244, 0.24)).with_radius(12.0)
+                })
+                let row_ico_hit_on = v.style(ui.Style {
+                    animate: true,
+                    pressed_opacity: Option.Some(0.68),
+                    ..ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(30, 30, 46, 0.12)).with_pressed_bg(ui.Color.srgb(30, 30, 46, 0.24)).with_radius(12.0)
+                })
+                let row_heart_liked = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.70), ..ui.Style.plain().with_color(liked).with_font(icon_font(14.0)) })
+                let row_heart_on = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.70), ..ui.Style.plain().with_color(ui.Color.srgb(30, 30, 46, 0.35)).with_hover_color(liked).with_font(icon_font(14.0)) })
+                let row_heart_off = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.70), ..ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.24)).with_hover_color(liked).with_font(icon_font(14.0)) })
+                let row_dots_on = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.70), ..ui.Style.plain().with_color(ui.Color.srgb(30, 30, 46, 0.55)).with_hover_color(bg).with_font(icon_font(15.0)) })
+                let row_dots_off = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.70), ..ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.34)).with_hover_color(fg).with_font(icon_font(15.0)) })
                 v.row("listwrap", ui.Box { gap: 4.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
                     v.list("lists", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, list_at) { mut v =>
                         let n_tracks = s.tracks.len()
@@ -4052,20 +4130,14 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                         }
                                         v.text_box("qdur-$i", row.duration.clone(), ui.Sizing.Fixed { pt: time_col }, ui.Sizing.Hug, if filled { clock_on } else { clock_style })
                                         let row_liked = row.liked
-                                        v.col("qlikehit-$i", ui.Box { w: ui.Sizing.Fixed { pt: heart_col }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                        v.row("qlikehit-$i", ui.Box { w: ui.Sizing.Fixed { pt: heart_col }, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if filled { row_ico_hit_on } else { row_ico_hit } }) { mut v =>
                                             v.on_click(Msg.LikeRow { path: row.path.clone(), id: row.id, id_text: row.id_text.clone(), source: row.source.clone(), url: row.url.clone(), artist: row.artist.clone(), title: row.title.clone(), liked: row.liked })
-                                            v.canvas_static(if row_liked { "qlike-on-$i" } else { "qlike-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
-                                                let h_col = if row_liked { theme_liked() } else if filled { ui.Color.srgb(30, 30, 46, 0.35) } else { ui.Color.srgb(205, 214, 244, 0.22) }
-                                                paint_heart_sized(mut ctx, h_col, 24.0)
-                                            })
+                                            v.text(if row_liked { "qlike-on-$i" } else { "qlike-off-$i" }, "󰋑", if row_liked { row_heart_liked } else if filled { row_heart_on } else { row_heart_off })
                                         }
                                         if row.path.len() > 0 && s.view != "discover" {
-                                            v.col("qedithit-$i", ui.Box { w: ui.Sizing.Fixed { pt: edit_col }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                            v.row("qedithit-$i", ui.Box { w: ui.Sizing.Fixed { pt: edit_col }, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if filled { row_ico_hit_on } else { row_ico_hit } }) { mut v =>
                                                 v.on_click(Msg.TagPath { path: row.path.clone() })
-                                                v.canvas_static(if filled { "qedit-on-$i" } else { "qedit-off-$i" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
-                                                    let e_col = if filled { ui.Color.srgb(30, 30, 46, 0.55) } else { ui.Color.srgb(205, 214, 244, 0.32) }
-                                                    paint_edit_dots(mut ctx, e_col)
-                                                })
+                                                v.text(if filled { "qedit-on-$i" } else { "qedit-off-$i" }, "󰇙", if filled { row_dots_on } else { row_dots_off })
                                             }
                                         }
                                         if s.view == "discover" && row.id != 0 {
@@ -4110,11 +4182,9 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                             v.text("reltit-$ri", rrow.title.clone(), row_title)
                                         }
                                         let rel_liked = rrow.liked
-                                        v.col("rellhit-$ri", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                        v.row("rellhit-$ri", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
                                             v.on_click(Msg.LikeRow { path: rrow.path.clone(), id: rrow.id, id_text: rrow.id_text.clone(), source: rrow.source.clone(), url: rrow.url.clone(), artist: rrow.artist.clone(), title: rrow.title.clone(), liked: rrow.liked })
-                                            v.canvas_static(if rel_liked { "rell-on-$ri" } else { "rell-off-$ri" }, ui.Size { w: 24.0, h: 24.0 }, { mut ctx =>
-                                                paint_heart_sized(mut ctx, if rel_liked { theme_liked() } else { ui.Color.srgb(205, 214, 244, 0.45) }, 24.0)
-                                            })
+                                            v.text(if rel_liked { "rell-on-$ri" } else { "rell-off-$ri" }, "󰋑", if rel_liked { row_heart_liked } else { row_heart_off })
                                         }
                                         v.button_styled("relk-$ri", "keep", quiet, Msg.KeepDiscover { id: rrow.id })
                                         v.button_styled("rsim-$ri", "similar", quiet, Msg.Similar { id: rrow.id, path: rrow.path.clone() })
@@ -4200,6 +4270,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         r.font(16u8, "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf", 0u8)
         r.font(17u8, "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Bold.ttf", 3u8)
+        r.font(18u8, "/usr/share/fonts/TTF/CaskaydiaMonoNerdFontPropo-Regular.ttf", 0u8)
         defer r.close()
         while !r.should_exit() {
             let want_viz = viz_visible(s)
