@@ -1847,12 +1847,22 @@ priv fn load_tags(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, 
     } else {
         let mp = std.json.object()
         mp.push("path", std.json.Value.Str(path.clone()))
-        let md = call("library.track.meta", mp.finish()).data
+        let md = call("library.track.get", mp.finish()).data
         let full_art = field(md, "art", "")
         if full_art.len() > 0 {
             full_art
         } else {
-            field(md, "thumb", "")
+            let th = field(md, "thumb", "")
+            if th.len() > 0 {
+                th
+            } else {
+                let row_idx = track_index(s.tracks, path.clone())
+                if row_idx >= 0 && row_idx.to_u64() < s.tracks.len() {
+                    s.tracks[row_idx.to_u64()].thumb.clone()
+                } else {
+                    ""
+                }
+            }
         }
     }
     s.tag_art_file = art_file

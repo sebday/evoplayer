@@ -317,7 +317,7 @@ fn draw_tag_modal(s: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
                                 }
                                 let fname = file_name(s.tag_path.clone())
                                 if fname.len() > 0 {
-                                    v.text("tm-file", elide_middle(mut v, fname, ui_font(11.5), meta_w + 22.0), file_st)
+                                    v.text("tm-file", elide_middle(mut v, fname, ui_font(11.5), fmax(60.0, meta_w - 4.0)), file_st)
                                 }
                             }
                             v.row("tag-close", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: close_hit }) { mut v =>
