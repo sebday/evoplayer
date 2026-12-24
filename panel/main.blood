@@ -3610,22 +3610,32 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                         border: Option.Some(ui.Color.clear()),
                         pressed_border: Option.Some(bg),
                         pressed_opacity: Option.Some(0.86),
-                        ..ui.Style.plain().with_bg(accent).with_hover_bg(ui.Color.srgb(164, 198, 255, 1.0)).with_pressed_bg(ui.Color.srgb(104, 146, 224, 1.0)).with_radius(15.0)
+                        ..ui.Style.plain().with_bg(accent).with_hover_bg(ui.Color.srgb(164, 198, 255, 1.0)).with_pressed_bg(ui.Color.srgb(104, 146, 224, 1.0)).with_radius(17.0)
+                    })
+                    let play_circle_tri = v.style(ui.Style {
+                        animate: true,
+                        border_w: 2.0,
+                        border: Option.Some(ui.Color.clear()),
+                        pressed_border: Option.Some(bg),
+                        pressed_opacity: Option.Some(0.86),
+                        pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true },
+                        ..ui.Style.plain().with_bg(accent).with_hover_bg(ui.Color.srgb(164, 198, 255, 1.0)).with_pressed_bg(ui.Color.srgb(104, 146, 224, 1.0)).with_radius(17.0)
                     })
                     let ico_idle = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(idle).with_hover_color(fg).with_font(icon_font(17.0)) })
                     let ico_active = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(active).with_font(icon_font(17.0)) })
                     let ico_accent = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(accent).with_font(icon_font(17.0)) })
                     let ico_liked = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(liked).with_font(icon_font(16.0)) })
                     let ico_heart_idle = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.72), ..ui.Style.plain().with_color(idle).with_hover_color(liked).with_font(icon_font(16.0)) })
-                    let ico_play_glyph = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), ..ui.Style.plain().with_color(bg).with_font(icon_font(16.0)) })
+                    let ico_play_glyph = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), text_trim: ui.TextTrim.Cap, ..ui.Style.plain().with_color(bg).with_font(icon_font(22.0)) })
+                    let ico_pause_glyph = v.style(ui.Style { inherit_hover: true, pressed_opacity: Option.Some(0.78), text_trim: ui.TextTrim.Cap, ..ui.Style.plain().with_color(bg).with_font(icon_font(20.0)) })
                     v.row("prevhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.Prev)
                         v.text("previco", "󰒮", ico_idle)
                     }
                     let playing = s.state == "playing"
-                    v.row("playhit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: play_circle }) { mut v =>
+                    v.row("playhit", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: if playing { play_circle } else { play_circle_tri } }) { mut v =>
                         v.on_click(Msg.Toggle)
-                        v.text(if playing { "playico-on" } else { "playico-off" }, if playing { "󰏤" } else { "󰐊" }, ico_play_glyph)
+                        v.text(if playing { "playico-on" } else { "playico-off" }, if playing { "󰏤" } else { "󰐊" }, if playing { ico_pause_glyph } else { ico_play_glyph })
                     }
                     v.row("nexthit", ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: ui.Align.Center, justify: ui.Justify.Center, style: ico_hit }) { mut v =>
                         v.on_click(Msg.Next)
