@@ -1,82 +1,142 @@
 # Evoplayer
 
-Inspired by Bjarne's terminal music player, I made a local player with just the features I want and use. I used Soundcloud for years and ignored my mp3 collection. This is so I enjoy my local library again.
+Inspired by Bjarne's terminal music player, I made a local player with just the features I want and use. I used SoundCloud for years and ignored my local collection — this is so I enjoy my local library again.
 
-The panel is Quickshell with a Go backend.
+Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`): a native daemon, CLI, MPRIS bridge, and GPU-rendered desktop panel (`pkg/ui` + `wgpu-native`). The previous Go + Quickshell implementation is preserved on the [`quickshell`](https://github.com/sebday/evoplayer/tree/quickshell) branch.
 
-Related tracks are pulled from Soundcloud and can be added to the local library.
-
-Genres, Artists, Albums, Labels and Years are all linked into their own pages.
-
-Playlists are generated automatically from tags and likes. You can tag artists and albums as well as individual tracks.
-
-
+- Related tracks are pulled from SoundCloud and can be added to the local library.
+- Genres, Artists, Albums, Labels, and Years are all linked into their own pages.
+- Playlists are generated automatically from tags and likes. You can tag artists and albums as well as individual tracks.
+- Built-in 10-band EQ, waveform seekbar with overlaid live FFT visualizer, floating tag editor modal, YouTube/SoundCloud downloads, and Last.fm scrobbling.
 
 ![Now Playing](preview.png)
 
 ## Layout
 
 ```
-cmd/evoplayer/     thin main (serve, CLI)
-server/            daemon, playback, library, ipc, cli
-plugin/            quickshell panel
-scripts/           install (binary, desktop entry, plugin link)
+workspace.blood    Blood workspace manifest (11 packages)
+player/            CLI & daemon entry point (evoplayer)
+daemon/            Unix socket server, event push, watcher, FFT viz, job dispatch
+panel/             Native GPU desktop panel (evoplayer-panel)
+playback/          Queue state, ffmpeg -> PCM -> pacat engine, 10-band biquad EQ
+library/           Pure-Blood SQLite (bsqlite) + FTS5 index, parallel scan, tags, playlists
+ipc/               Newline-delimited JSON RPC & streaming event client
+jobs/              Background job runner (scan, import, downloads, likes sync, art)
+remote/            SoundCloud, YouTube, Discogs, and Last.fm integrations
+config/            music.toml, EQ presets, and visualizer settings
+paths/             XDG / runtime / state / socket path resolution
+proc/              Bounded subprocess execution
+mpris/             D-Bus MPRIS2 bridge (org.mpris.MediaPlayer2.evoplayer)
+scripts/           install (builds --release --lto thin binaries & symlinks)
+share/             evoplayer.desktop entry
 ```
 
 ## Architecture
 
-The panel and the CLI share one daemon. Requests are newline-delimited JSON on `$XDG_RUNTIME_DIR/evoplayer.sock`. The daemon pushes `state`, `viz`, `job`, and `warm` events back on the same connection.
+The panel, CLI, and MPRIS bridge all talk to one single-threaded daemon over `$XDG_RUNTIME_DIR/evoplayer.sock` (override with `EVOPLAYER_SOCKET`) using newline-delimited JSON. The daemon pushes `state`, `viz`, `job`, and `warm` events back on the same connection.
+
+- **Playback & DSP (`playback/`)**: Decodes with `ffmpeg` to 48 kHz PCM, runs an in-process 10-band stereo biquad EQ (verified zero-heap-alloc via `@budget(max_heap_allocs: 0)`), keeps a live sample ring for the 4096-point FFT visualizer, and outputs through `pacat`.
+- **Library (`library/`)**: Pure-Blood `bsqlite` SQLite store under `~/.cache/evoplayer/library.sqlite3` with FTS5 full-text search, automatic WAL checkpointing, and parallel multi-core metadata scanning via `std.tasks.par_map`.
+- **Live auto-indexing & logging (`daemon/`)**: Native `inotify` watching on the music library and incoming folder via `pkg/watch` (debounced auto-scan on audio changes), plus structured rotating JSON logs at `<state_dir>/daemon-blood.log` via `pkg/log`.
+- **Native GPU panel (`panel/`)**: Built with Blood `pkg/ui` (`wgpu-native` v29), virtualized full-playlist scrolling (`v.list`), subtree memoization (`v.row_rev` / `v.col_rev`), and a 2-worker `std.tasks.PoolTasks` + `std.sync.Channel` background pool for cover art, thumbnail, and 4-pass banner blur decoding.
+- **Jobs & remote (`jobs/`, `remote/`)**: Downloads (`yt-dlp`), SoundCloud likes sync & discovery, Discogs artwork, Last.fm scrobbling (`pass` secrets), and cache rebuilds run via `evoplayer _job`.
 
 ```mermaid
 flowchart TB
-  cli["CLI"]
-  panel["Quickshell panel"]
+  cli["CLI (evoplayer)"]
+  panel["GPU Panel (evoplayer-panel)"]
+  mpris["MPRIS2 Bridge"]
 
-  subgraph daemon ["Daemon"]
+  subgraph daemon ["Daemon (evoplayer serve)"]
     ipc["Unix socket"]
-    play["Playback"]
-    lib["Library"]
-    jobs["Workers"]
-    side["Scrobble and art"]
+    play["Playback & 10-band EQ"]
+    lib["Library (bsqlite + FTS5)"]
+    watch["Watcher (pkg/watch)"]
+    jobs["Background jobs"]
+    side["Scrobble & art"]
   end
 
   cli --> ipc
   panel --> ipc
+  mpris --> ipc
   ipc --> play
   ipc --> lib
   ipc --> jobs
   ipc --> side
+  watch --> lib
 
-  play --> audio["ffmpeg decode, oto output"]
-  play --> mpris["MPRIS"]
+  play --> audio["ffmpeg -> PCM -> pacat"]
   lib --> folders["Music folders"]
   lib --> db[("library.sqlite3")]
-  jobs --> fetch["yt-dlp"]
+  jobs --> fetch["yt-dlp / curl"]
   fetch --> sc["SoundCloud"]
   fetch --> yt["YouTube"]
-  side --> lfm["Last.fm"]
+  side --> lfm["Last.fm / Discogs"]
 ```
 
-Playback keeps the queue, EQ, and spectrum in-process and publishes MPRIS on the session bus. Library browse, tags, and playlists read the music tree and the SQLite cache under `~/.cache/evoplayer`. Downloads, likes import, and cache rebuilds run as worker processes. Secrets come from `pass` at daemon startup.
+## Performance
+
+Measured on Linux (4-monitor RX 7600) comparing the previous Go + Quickshell stack (`quickshell` branch) against Blood `0.0.21` (`--release --lto thin`):
+
+| Metric | Go + Quickshell | Blood `v0.3` |
+| --- | --- | --- |
+| **CLI latency** (`evoplayer status`) | 181 ms | **5.9 ms** (31× faster) |
+| **Daemon memory / threads** | 85 MB / 39 threads | **29 MB / 1 thread** |
+| **Daemon CPU (playing / idle)** | 9.4% / 2.2% | **5.7% / 0.0%** |
+| **Panel CPU (playing w/ live viz / idle)** | 10.2% / 1.4% *(538 MB RSS, 537 MiB VRAM)* | **4.8% / 0.0%** |
+| **10-band stereo EQ** (`blood bench -O3`) | — | **17.1 ns/sample** (0 heap allocs) |
+| **4096-pt FFT viz frame** (`blood bench -O3`) | — | **175.5 µs** |
+| **Library `inotify` attach** (`pkg/watch`) | — | **0.4 ms** |
 
 ## Install
+
+### Requirements
+
+- [Blood](https://github.com/anomalyco/blood) `v0.0.21+` on `PATH`
+- Clang 19+, `libdbus-1` (`pkg-config`), `ffmpeg`, `pacat`, `yt-dlp`
+- `wgpu-native` v29 installed in `/usr/local` (`include/webgpu/webgpu.h`, `include/webgpu/wgpu.h`, `lib/libwgpu_native.so`) and a Vulkan driver for the native panel
+- `BLOOD_CC` wrapper (`~/.local/libexec/blood-cc`) if your Clang rejects `-fno-gnu-inline-asm`
+
+### Build & link
 
 ```bash
 bash scripts/install
 ```
 
-Puts `evoplayer` on `PATH` (`~/.local/bin/evoplayer` → `.build/evoplayer`).
+Builds all three binaries with `--release --lto thin` into `.build/` and links them to `~/.local/bin/evoplayer`, `~/.local/bin/evoplayer-panel`, `~/.local/lib/evoplayer/`, and `~/.local/share/applications/evoplayer.desktop`.
 
-## Usage
+## Testing & Benchmarks
 
-With no arguments, `evoplayer` opens the Quickshell panel and starts `serve` if the socket is missing. The panel is the `vendor/evoplayer` plugin in hyprdots. Toggle it with `evo ipc shell toggle evo.panels.player`.
+```bash
+blood check                                               # typecheck, ownership & capabilities
+blood test                                                # 124 tests (unit, pkg/verify model checks, PBT, @budget)
+blood test --engine vm -k "deterministic concurrency"     # deterministic fiber + SimClock test
+blood bench -k bench_                                     # -O3 DSP & FFT benchmarks
+```
+
+Run `blood test` without `BLOOD_CC`.
+
+## Panel Shortcuts
+
+- `/` — focus search (tracks, artists, albums, labels, or YouTube/SoundCloud URLs)
+- `Space` — play / pause
+- `Up` / `Down` — move selection (`Shift` extends multi-select)
+- `Enter` / double-click — play track or open entity
+- `l` — like / unlike
+- `e` — open floating tag editor modal
+- `Esc` — close modal / clear search / navigate back
+- `q` — close panel
+
+## CLI
+
+With no arguments, `evoplayer` starts the daemon if needed and opens `evoplayer-panel`.
 
 ### Player and daemon
 
 ```bash
-evoplayer                    # open the panel (default)
-evoplayer serve              # daemon only (playback, IPC, MPRIS, jobs)
-evoplayer start              # start daemon if needed
+evoplayer                    # start daemon if needed and open panel
+evoplayer serve              # daemon only (playback, IPC, MPRIS, watcher, jobs)
+evoplayer start              # start daemon in background
 evoplayer restart
 evoplayer daemon stop        # stop the daemon
 evoplayer playback stop      # stop playback
@@ -95,7 +155,7 @@ evoplayer repeat [on|off|toggle]
 evoplayer volume <delta|set> [value]
 evoplayer load <path> [--folder] [--json]
 evoplayer status [--json]
-evoplayer current path [--json]
+evoplayer current [load|save|clear|path] [--json]
 evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle|repeat> …
 ```
 
@@ -118,7 +178,8 @@ evoplayer library tracks <genre> [--json]
 evoplayer library search <query> [--artist|--genre|--year|--album|--label <value>] [--json]
 evoplayer library cache [--force] [<genre>] [--prune-art] [--json]
 evoplayer library stats [--json]
-evoplayer library browse|meta|search|import|incoming|cache|download …
+evoplayer library incoming review|apply
+evoplayer library import
 ```
 
 ### Downloads and jobs
@@ -126,8 +187,8 @@ evoplayer library browse|meta|search|import|incoming|cache|download …
 ```bash
 evoplayer likes sync [--import]                  # SoundCloud likes sync
 evoplayer download <url> [--no-import]           # YouTube or SoundCloud URL
-evoplayer discover [--json]                      # similar SoundCloud tracks for the current song
-evoplayer discover keep|dismiss <id>
+evoplayer discover [--json]                      # similar SoundCloud tracks for current song
+evoplayer discover preview|keep|dismiss <id>
 evoplayer job status|cancel [--json]
 ```
 
@@ -136,8 +197,7 @@ evoplayer job status|cancel [--json]
 ```bash
 evoplayer playlist [name] [--json] [--offset N] [--limit N]
 evoplayer playlist create|rename|delete|star <name> …
-evoplayer like <path>
-evoplayer current [load|save|clear|path] [--json]
+evoplayer like <path> [--json]
 ```
 
 ### Tags, art, and library tools
@@ -150,47 +210,34 @@ evoplayer sort <folder> [--json]
 evoplayer vinyl by-label [root] [--execute]
 evoplayer warm <path> [--json]
 evoplayer warm --all [<folder>] [--json]
-evoplayer warm --batch <paths...>
+evoplayer warm --batch <paths...> [--json]
 evoplayer placement log|undo-plan [--json] [--undoable] [--limit N]
 ```
 
-### Scrobbling and history
+### Scrobbling, history, config, EQ, and viz
 
 ```bash
-evoplayer scrobble auth|token|now-playing|submit|recent|touch …
-evoplayer lastfm recording-mbid …
+evoplayer scrobble auth|token|now-playing|submit [--started N]|recent|touch
+evoplayer lastfm recording-mbid <artist> <title> [album]
 evoplayer history report [--json] [--week N] [--limit N]
-evoplayer jsonlog scrobble-recent|queue-up-next …
-```
-
-### Config and viz
-
-```bash
+evoplayer jsonlog scrobble-recent|queue-up-next
 evoplayer config get|set|toml-get|toml-set|toml-json|toml-prune-derived|read-root|skip-dirs|pick …
+evoplayer eq [reset|preset load|preset save]
 evoplayer viz apply|stream [--fps N]|get
+evoplayer soundcloud search [--json] <query>
+evoplayer soundcloud refresh-art [--limit N]
 ```
 
-### Examples
+Legacy CLI aliases still accepted: `stop`, `close`, `open`, `find`, `meta`, `browse`, `genres`, `tracks`, `cache`, `stats`, `favorite`, `scrobble nowplaying`, and `job stop`.
 
-```bash
-evoplayer likes sync
-evoplayer download https://soundcloud.com/artist/track
-evoplayer library cache --force drum&bass
-evoplayer viz stream --fps 30
-```
+## IPC
 
-## Library folders
+Requests are newline-delimited JSON on `$XDG_RUNTIME_DIR/evoplayer.sock`: `{id, method, params}`. Responses are `{id, ok, code, error, data}`. Subscribed clients receive pushed `state`, `viz`, `job`, and `warm` events on the same socket.
 
-The music library is a tree of folders. Set the root with `evoplayer config set paths.root /path/to/music` (stored as `[paths] root` in `~/.config/evoplayer/music.toml`). Genre tag aliases for import live in the same file under `[genre_aliases]` (canonical keys like `drumandbass`) and `[genres]` (folder names like `drum&bass`). If unset or that folder is missing, evoplayer uses `~/music` or `~/Music`.
-
-A genre tag is only a hint for which of those folders to use. Untagged downloads stay in `.incoming` until you pick a folder; import then moves the file into that folder (`youtube/` or `mixes/` plus year for long mixes).
-
-## Credentials
-
-The daemon loads secrets from `pass` once at startup, under `evoshell/` (override with `EVOPLAYER_PASS_PREFIX`), unless the environment variable is already set:
-
-| Variable                                                    | pass entry                                                  | Used for                                                                                         |
-| ----------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_SESSION_KEY` | `lastfm/api-key`, `lastfm/api-secret`, `lastfm/session-key` | Scrobbling (the daemon is the only scrobbler; failed submits retry from `scrobble-pending.json`) |
-
-The SoundCloud token comes from Brave/Chromium cookies or pass. Daemon startup output goes to `daemon.log` in the state directory.
+- **state**: `state.get`, `state.subscribe`
+- **playback**: `playback.toggle`, `playback.next`, `playback.prev`, `playback.stop`, `playback.seek`, `playback.volume.set`, `playback.volume.delta`, `playback.shuffle.set`, `playback.repeat.set`, `playback.follow.set`
+- **queue**: `queue.replace`, `queue.play`, `queue.append`, `queue.move`, `queue.up_next`
+- **eq / config / viz**: `eq.get`, `eq.set`, `eq.reset`, `eq.preset.load`, `eq.preset.save`, `config.set`, `viz.get`, `viz.subscribe`, `viz.unsubscribe`, `viz.config.apply`
+- **library**: `library.track.get`, `library.track.search`, `library.track.delete`, `library.track.tags.get`, `library.track.tags.set`, `library.track.tags.set_many`, `library.track.tags.shared`, `library.track.tags.set_album`, `library.track.tags.paths`, `library.track.tags.set_field`, `library.track.art.set`, `library.track.art.clear`, `library.incoming.list`, `library.incoming.set_folder`, `library.entity`, `library.index`, `library.artist.star`, `library.album.star`, `library.label.star`, `library.playlist.list`, `library.playlist.tracks`, `library.playlist.tracks.order`, `library.playlist.filter`, `library.like.toggle`, `library.warm`, `library.warm.waveform`, `library.link.resolve`, `library.link.like`, `library.link.play`
+- **job**: `job.status`, `job.cancel`, `job.import`, `job.cache`, `job.likes_sync`, `job.download`, `job.art_maintain`
+- **discover / scrobble**: `discover.list`, `discover.preview`, `discover.keep`, `discover.dismiss`, `scrobble.now_playing`, `scrobble.submit`

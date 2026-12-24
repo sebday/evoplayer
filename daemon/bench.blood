@@ -1,0 +1,16 @@
+namespace daemon
+
+pub fn bench_viz_fft_4096(mut b: std.perf.Bencher) -> u64 {
+    let samples: Vec<f64> = Vec.with_capacity(4096)
+    loop (i: u64 = 0) {
+        if i >= 4096u64 { break }
+        samples.push(std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0))
+        continue(i + 1)
+    }
+    let acc: f64 = 0.0
+    while b.step() {
+        let (re, im) = viz_fft(samples, 4096)
+        acc += re[16] + im[16]
+    }
+    acc.to_bits()
+}

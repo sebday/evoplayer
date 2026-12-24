@@ -1,0 +1,167 @@
+namespace jobs
+
+/// Finite-state model of the `jobs.Worker` lifecycle:
+/// `phase`: 0=idle, 1=running, 2=done, 3=error.
+/// `has_child`: whether an active OS child handle is held (must equal `phase == 1`).
+/// `has_error`: whether an error message is populated (must equal `phase == 3`).
+@derive(Eq, Ord, Hash, Copy)
+priv struct WorkerState {
+    phase: u8,
+    has_child: bool,
+    has_error: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WorkerAct {
+    StartOk,
+    StartFail,
+    TickStillRunning,
+    TickExitOk,
+    TickExitFail,
+    Cancel,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WorkerPred {
+    Running,
+    Settled,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WorkerLaw {
+    Reap,
+}
+
+@derive(Copy)
+priv struct WorkerModel {
+    stuck_bug: bool,
+}
+
+impl verify.Named<WorkerAct> for WorkerModel {
+    fn action_name(_m: Self, a: WorkerAct) -> str {
+        match a {
+            WorkerAct.StartOk => "start_ok",
+            WorkerAct.StartFail => "start_fail",
+            WorkerAct.TickStillRunning => "tick_running",
+            WorkerAct.TickExitOk => "tick_exit_ok",
+            WorkerAct.TickExitFail => "tick_exit_fail",
+            WorkerAct.Cancel => "cancel",
+        }
+    }
+}
+
+impl verify.Model<WorkerState, WorkerAct> for WorkerModel {
+    fn init(_m: Self, mut out: Vec<WorkerState>) {
+        out.push(WorkerState { phase: 0u8, has_child: false, has_error: false })
+    }
+
+    fn actions(m: Self, s: WorkerState, mut out: Vec<WorkerAct>) {
+        out.push(WorkerAct.StartOk)
+        out.push(WorkerAct.StartFail)
+        out.push(WorkerAct.Cancel)
+        if s.has_child {
+            out.push(WorkerAct.TickStillRunning)
+            if !m.stuck_bug {
+                out.push(WorkerAct.TickExitOk)
+                out.push(WorkerAct.TickExitFail)
+            }
+        } else {
+            out.push(WorkerAct.TickStillRunning)
+        }
+    }
+
+    fn step(m: Self, s: WorkerState, a: WorkerAct) -> Option<WorkerState> {
+        match a {
+            WorkerAct.StartOk => {
+                // Worker.start ignores new starts while already running.
+                if s.phase == 1u8 {
+                    .Some(s)
+                } else {
+                    .Some(WorkerState { phase: 1u8, has_child: true, has_error: false })
+                }
+            },
+            WorkerAct.StartFail => {
+                if s.phase == 1u8 {
+                    .Some(s)
+                } else {
+                    .Some(WorkerState { phase: 3u8, has_child: false, has_error: true })
+                }
+            },
+            WorkerAct.TickStillRunning => .Some(s),
+            WorkerAct.TickExitOk => {
+                if !s.has_child || m.stuck_bug {
+                    .None
+                } else {
+                    .Some(WorkerState { phase: 2u8, has_child: false, has_error: false })
+                }
+            },
+            WorkerAct.TickExitFail => {
+                if !s.has_child || m.stuck_bug {
+                    .None
+                } else {
+                    .Some(WorkerState { phase: 3u8, has_child: false, has_error: true })
+                }
+            },
+            WorkerAct.Cancel => {
+                if s.has_child {
+                    .Some(WorkerState { phase: 0u8, has_child: false, has_error: false })
+                } else {
+                    // Cancelling when idle/done/error clears error and preserves phase.
+                    .Some(WorkerState { has_error: false, ..s })
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: WorkerState, mut broken: Vec<verify.FailureId>) {
+        if s.has_child != (s.phase == 1u8) {
+            broken.push(verify.FailureId.invariant("child", verify.FailureKind.Custom("child-phase-mismatch")))
+        }
+        if s.has_error && s.phase != 3u8 {
+            broken.push(verify.FailureId.invariant("error", verify.FailureKind.Custom("error-outside-error-phase")))
+        }
+    }
+}
+
+impl verify.Temporal<WorkerState, WorkerAct, WorkerPred, WorkerLaw> for WorkerModel {
+    fn law(_m: Self, a: WorkerAct) -> Option<WorkerLaw> {
+        match a {
+            WorkerAct.TickExitOk => .Some(WorkerLaw.Reap),
+            WorkerAct.TickExitFail => .Some(WorkerLaw.Reap),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, _law: WorkerLaw) -> u8 {
+        0u8
+    }
+
+    fn holds(_m: Self, p: WorkerPred, s: WorkerState) -> bool {
+        match p {
+            WorkerPred.Running => s.phase == 1u8,
+            WorkerPred.Settled => !s.has_child,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<WorkerPred>>, mut fair: Vec<verify.Fairness<WorkerLaw>>) {
+        // Every running job eventually settles (releases its child handle) under weak reap fairness.
+        props.push(verify.Property.LeadsTo { trigger: WorkerPred.Running, response: WorkerPred.Settled })
+        fair.push(verify.Fairness.Weak { law: WorkerLaw.Reap })
+    }
+}
+
+test "model check proves jobs Worker safety and LeadsTo liveness under weak fairness" {
+    let sp = verify.spec<WorkerModel, WorkerState, WorkerAct>(WorkerModel { stuck_bug: false })
+    let space = sp.explore(.{ name: "jobs_worker", deadlock: true })
+    assert space.is_exhausted()
+    sp.liveness(space, .{ name: "jobs_worker" })
+}
+
+test "mutation gate catches stuck worker that never reaps child" {
+    let bad = verify.spec<WorkerModel, WorkerState, WorkerAct>(WorkerModel { stuck_bug: true })
+    let space = bad.explore(.{ name: "jobs_worker_stuck", deadlock: true })
+    let proof = bad.try_liveness(space, .{ name: "jobs_worker_stuck" })
+    verify.assert_all_break([
+        verify.breaks("never_reap_child", proof, .{ kind: .Some(.Liveness) }),
+    ])
+}

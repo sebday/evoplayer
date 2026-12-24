@@ -1,0 +1,47 @@
+namespace remote
+
+test "property: curl_config_escape never traps on multi-byte UTF-8 and strips newlines" {
+    verify.property(.{ name: "curl_config_escape_utf8", seed: 601u64, trials: 250u64 }) { mut t =>
+        let chunks: Vec<str> = [
+            "a", "Z", "0", "9", "-", "_", ".", " ",
+            "\"", "\\", "\n", "\r",
+            "Ê", "é", "ü", "—", "…", "日本語", "🎵", "DÊTRE",
+        ]
+        let n = t.uint_span(0u64, 24u64)
+        let raw = ""
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            raw.push(chunks[t.uint_span(0u64, chunks.len() - 1u64)])
+            continue(i + 1)
+        }
+        let esc = curl_config_escape(raw)
+        if esc.contains("\n") || esc.contains("\r") {
+            false
+        } else if raw.contains("Ê") && !esc.contains("Ê") {
+            false
+        } else if raw.contains("🎵") && !esc.contains("🎵") {
+            false
+        } else {
+            true
+        }
+    }
+}
+
+test "property: match_oauth never traps on arbitrary multi-byte UTF-8 text" {
+    verify.property(.{ name: "match_oauth_utf8", seed: 602u64, trials: 250u64 }) { mut t =>
+        let chunks: Vec<str> = [
+            "a", "Z", "0", "9", "-", "_", ".", " ",
+            "\"", "\\", "\n", "\r",
+            "Ê", "é", "ü", "—", "…", "日本語", "🎵", "DÊTRE",
+        ]
+        let n = t.uint_span(0u64, 24u64)
+        let raw = ""
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            raw.push(chunks[t.uint_span(0u64, chunks.len() - 1u64)])
+            continue(i + 1)
+        }
+        let tok = match_oauth(raw)
+        tok.len() <= raw.len()
+    }
+}

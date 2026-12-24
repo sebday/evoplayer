@@ -1,0 +1,177 @@
+namespace proc
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Runs a program with a custom timeout and returns stdout. Non-zero exits fail.
+pub fn capture_timeout(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.run_bytes(cmd, limit)?
+    if out.timed_out || !exit_ok(out.status) {
+        fail std.sys.io(std.sys.IoKind.Other(1), program)
+    }
+    std.bytes.to_str(out.stdout)?
+}
+
+/// Runs a program and returns stdout. Non-zero exits fail.
+pub fn capture(program: str, args: Vec<str>, limit: u64) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    capture_timeout(program, args, limit, 45000000000)?
+}
+
+/// Runs a program and returns `(ok, stdout, stderr)`.
+pub fn capture_output(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.run_bytes(cmd, limit)?
+    let ok = !out.timed_out && exit_ok(out.status)
+    let stdout = try {
+        std.bytes.to_str(out.stdout)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+    let stderr = try {
+        std.bytes.to_str(out.stderr)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+    (ok, stdout, stderr)
+}
+
+/// Runs a program with bytes piped to stdin and returns `(ok, stdout, stderr)`.
+/// Useful for passing secrets via stdin (e.g. `curl -K -`) instead of argv.
+pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> (bool, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    if stdin_data.len() > 0 {
+        let _ = try {
+            std.sys.IoChild.write_all(mut child, stdin_data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(8192)
+        let n = try {
+            std.sys.IoChild.read_stdout_some(mut child, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        if out_buf.len() < limit {
+            let take = if out_buf.len() + chunk.len() > limit { limit - out_buf.len() } else { chunk.len() }
+            let span = std.bytes.Span { off: 0, len: take.to_u32() }
+            out_buf.push_bytes(chunk.view_span(span))
+        }
+    }
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            std.sys.IoChild.read_stderr_some(mut child, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        if err_buf.len() < 65536 {
+            err_buf.push_bytes(chunk.view_of())
+        }
+    }
+    let status = std.sys.IoChild.wait(move child)?
+    let ok = exit_ok(status)
+    let stdout = try {
+        std.bytes.to_str(out_buf.view_of())?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+    let stderr = try {
+        std.bytes.to_str(err_buf.view_of())?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+    (ok, stdout, stderr)
+}
+
+/// Runs a program and returns raw stdout bytes. Non-zero exits fail.
+pub fn capture_bytes(program: str, args: Vec<str>, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 45000000000
+    let out = std.sys.run_bytes(cmd, limit)?
+    if out.timed_out || !exit_ok(out.status) {
+        fail std.sys.io(std.sys.IoKind.Other(1), program)
+    }
+    out.stdout
+}
+
+/// Runs a program with a custom timeout (`0` = no timeout) and ignores stdout. Non-zero exits fail.
+pub fn run_timeout(program: str, args: Vec<str>, timeout_ns: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.run_bytes(cmd, 65536)?
+    if out.timed_out || !exit_ok(out.status) {
+        fail std.sys.io(std.sys.IoKind.Other(1), program)
+    }
+}
+
+/// Runs a program and ignores stdout. Non-zero exits fail.
+pub fn run(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    run_timeout(program, args, 120000000000)?
+}
+
+test "capture reads echo" {
+    provide { std.sys.Host } {
+        let got = capture("echo", ["blood-proc"], 1024)?
+        assert got.trim() == "blood-proc"
+    }
+}
+
+test "run_stdin pipes input to cat" {
+    provide { std.sys.Host } {
+        let input = std.bytes.Bytes.new()
+        input.push_str("secret-line\n")
+        let (ok, out, _) = run_stdin("cat", [], input.view_of(), 1024)?
+        assert ok
+        assert out == "secret-line\n"
+    }
+}

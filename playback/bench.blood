@@ -1,0 +1,50 @@
+namespace playback
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_biquad_pass(mut b: Biquad, x: f64) -> f64 {
+    let l = b.step_l(x)
+    let r = b.step_r(l)
+    soft_clip(r)
+}
+
+test "budget: biquad EQ step and soft_clip allocate zero heap bytes" {
+    let b = Biquad.identity()
+    b.set_peaking(1000.0, 6.0)
+    let y = zero_alloc_biquad_pass(mut b, 0.75)
+    assert y >= -1.0 && y <= 1.0
+}
+
+pub fn bench_soft_clip(mut b: std.perf.Bencher) -> u64 {
+    let acc: f64 = 0.0
+    let x: f64 = -2.0
+    while b.step() {
+        acc += soft_clip(x)
+        x += 0.013
+        if x > 2.0 { x = -2.0 }
+    }
+    acc.to_bits()
+}
+
+pub fn bench_eq_biquad_10band(mut b: std.perf.Bencher) -> u64 {
+    let dsp = EqDsp.flat()
+    dsp.update("volume=2dB,equalizer=f=62:g=4,equalizer=f=1000:g=-2,equalizer=f=8000:g=3")
+    let acc: f64 = 0.0
+    let sample: f64 = 0.35
+    while b.step() {
+        let l = sample * dsp.preamp
+        let r = sample * dsp.preamp
+        loop (i: u64 = 0) {
+            if i >= 10 { break }
+            let bq = dsp.bands[i]
+            if bq.live {
+                l = bq.step_l(l)
+                r = bq.step_r(r)
+                dsp.bands[i] = bq
+            }
+            continue(i + 1)
+        }
+        acc += soft_clip(l) + soft_clip(r)
+        sample = 0.0 - sample * 0.999 + 0.001
+    }
+    acc.to_bits()
+}

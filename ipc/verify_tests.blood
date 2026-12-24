@@ -1,0 +1,178 @@
+namespace ipc
+
+priv fn clean_ascii_line(raw: str) -> str {
+    let out: Vec<u8> = []
+    loop (i: u64 = 0) {
+        if i >= raw.len() {
+            break
+        }
+        let b = raw.byte(i)
+        if b >= 32u8 && b <= 126u8 && b != '\n' && b != '\r' {
+            out.push(b)
+        }
+        continue(i + 1)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+test "property: take_line reassembles exact lines across arbitrary chunk splits" {
+    verify.property(.{ name: "ipc_take_line_framing", seed: 201u64, trials: 150u64 }) { mut t =>
+        let count = t.uint_span(1u64, 8u64)
+        let expected: Vec<str> = []
+        let wire = std.bytes.Bytes.new()
+        loop (i: u64 = 0) {
+            if i >= count { break }
+            let body = clean_ascii_line(t.ascii(24u64))
+            expected.push(body.clone())
+            wire.push_str(body)
+            wire.push_str("\n")
+            continue(i + 1)
+        }
+        let buf = std.bytes.Bytes.new()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        let ok = true
+        loop {
+            if !ok || at >= wire.len() { break }
+            let rem = wire.len() - at
+            let step = t.uint_span(1u64, if rem < 12u64 { rem } else { 12u64 })
+            buf.push_bytes(wire.view_of()[at..at + step])
+            at += step
+            loop {
+                let maybe: Option<str> = try {
+                    take_line(mut buf)?
+                } catch {
+                    std.Malformed { .. } => {
+                        ok = false
+                        .None
+                    },
+                }
+                match maybe {
+                    .Some(line) => got.push(line),
+                    .None => break,
+                }
+            }
+        }
+        if !ok || buf.len() != 0u64 || got.len() != expected.len() {
+            false
+        } else {
+            loop (i: u64 = 0) {
+                if i >= expected.len() { break true }
+                if got[i] != expected[i] { break false }
+                continue(i + 1)
+            }
+        }
+    }
+}
+
+test "property: encode_request and parse_request round-trip arbitrary ids and methods" {
+    verify.property(.{ name: "ipc_request_roundtrip", seed: 202u64, trials: 150u64 }) { mut t =>
+        let id = t.int_span(-1000000, 1000000)
+        let raw_method = clean_ascii_line(t.ascii(20u64))
+        let method = if raw_method.len() == 0 { "state.get" } else { raw_method }
+        let msg = clean_ascii_line(t.ascii(24u64))
+        let params = std.json.object()
+        params.push("k", std.json.Value.Str(msg.clone()))
+        let line = encode_request(id, method.clone(), params.finish())
+        let parsed: Option<Request> = try {
+            .Some(parse_request(line)?)
+        } catch {
+            ProtocolError { .. } => .None,
+        }
+        match parsed {
+            .Some(req) => {
+                let got_k = match req.params.get_view("k") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                req.id == id && req.method == method && got_k == msg
+            },
+            .None => false,
+        }
+    }
+}
+
+test "property: encode_response produces valid single-line JSON preserving ok, id, and code" {
+    verify.property(.{ name: "ipc_response_json", seed: 203u64, trials: 120u64 }) { mut t =>
+        let id = t.int_span(-100000, 100000)
+        let ok_flag = t.bool()
+        let code = clean_ascii_line(t.ascii(16u64))
+        let err = clean_ascii_line(t.ascii(24u64))
+        let outcome = if ok_flag {
+            Outcome.ok(std.json.Value.from_i64(id))
+        } else {
+            Outcome.fail(code.clone(), err.clone())
+        }
+        let encoded = encode_response(response_from(id, outcome))
+        if encoded.contains("\n") {
+            false
+        } else {
+            let parsed: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(encoded)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match parsed {
+                .Some(v) => {
+                    let got_id = field_i64(v, "id")
+                    let got_ok = match v.get_view("ok") {
+                        .Some(x) => x.as_bool() ?? !ok_flag,
+                        .None => !ok_flag,
+                    }
+                    let got_code = field_str(v, "code")
+                    got_id == id && got_ok == ok_flag && (ok_flag || got_code == code)
+                },
+                .None => false,
+            }
+        }
+    }
+}
+
+test "property: coalesce_events keeps latest viz, state, and job frames while ignoring garbage lines" {
+    verify.property(.{ name: "ipc_stream_coalesce", seed: 204u64, trials: 150u64 }) { mut t =>
+        let n = t.uint_span(1u64, 16u64)
+        let lines: Vec<str> = []
+        let want_state: i64 = -1
+        let want_viz: i64 = -1
+        let want_job: i64 = -1
+        let want_count: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let kind = t.pick(5u64)
+            let seq = i.to_i64() + 1
+            if kind == 0u64 {
+                lines.push("{\"event\":\"state\",\"data\":{\"seq\":${seq}}}")
+                want_state = seq
+                want_count += 1
+            } else if kind == 1u64 {
+                lines.push("{\"event\":\"viz\",\"data\":{\"seq\":${seq}}}")
+                want_viz = seq
+                want_count += 1
+            } else if kind == 2u64 {
+                lines.push("{\"event\":\"job\",\"data\":{\"seq\":${seq}}}")
+                want_job = seq
+                want_count += 1
+            } else if kind == 3u64 {
+                // Normal RPC response or unknown event must not clobber pushed events.
+                lines.push("{\"id\":${seq},\"ok\":true}")
+            } else {
+                lines.push("not json at all")
+            }
+            continue(i + 1)
+        }
+        let batch = coalesce_events(lines)
+        let st_ok = match batch.state {
+            .Some(v) => want_state >= 0 && field_i64(v, "seq") == want_state,
+            .None => want_state < 0,
+        }
+        let vz_ok = match batch.viz {
+            .Some(v) => want_viz >= 0 && field_i64(v, "seq") == want_viz,
+            .None => want_viz < 0,
+        }
+        let jb_ok = match batch.job {
+            .Some(v) => want_job >= 0 && field_i64(v, "seq") == want_job,
+            .None => want_job < 0,
+        }
+        !batch.disconnected && batch.count == want_count && st_ok && vz_ok && jb_ok
+    }
+}

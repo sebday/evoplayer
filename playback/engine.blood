@@ -1,0 +1,935 @@
+namespace playback
+
+const RING_CAP: u64 = 8192
+const PENDING_LOW_WATER: u64 = 16384
+const OUTPUT_RATE: f64 = 48000.0
+const EQ_Q: f64 = 1.1
+const EQ_FREQS: [f64; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+
+@derive(Copy)
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1_l: f64,
+    x2_l: f64,
+    y1_l: f64,
+    y2_l: f64,
+    x1_r: f64,
+    x2_r: f64,
+    y1_r: f64,
+    y2_r: f64,
+    live: bool,
+}
+
+fn Biquad.identity() -> Biquad {
+    Biquad {
+        b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+        x1_l: 0.0, x2_l: 0.0, y1_l: 0.0, y2_l: 0.0,
+        x1_r: 0.0, x2_r: 0.0, y1_r: 0.0, y2_r: 0.0,
+        live: false,
+    }
+}
+
+fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64)
+    requires f0 > 0.0 && f0 < OUTPUT_RATE * 0.5
+{
+    if gain_db > -0.05 && gain_db < 0.05 {
+        b.live = false
+        return
+    }
+    let a = std.f64.pow(10.0, gain_db / 40.0)
+    let w0 = 2.0 * std.f64.PI * f0 / OUTPUT_RATE
+    let cosw = std.f64.cos(w0)
+    let alpha = std.f64.sin(w0) / (2.0 * EQ_Q)
+    let b0 = 1.0 + alpha * a
+    let b1 = -2.0 * cosw
+    let b2 = 1.0 - alpha * a
+    let a0 = 1.0 + alpha / a
+    let a1 = -2.0 * cosw
+    let a2 = 1.0 - alpha / a
+    let was_live = b.live
+    b.b0 = b0 / a0
+    b.b1 = b1 / a0
+    b.b2 = b2 / a0
+    b.a1 = a1 / a0
+    b.a2 = a2 / a0
+    b.live = true
+    if !was_live {
+        b.x1_l = 0.0
+        b.x2_l = 0.0
+        b.y1_l = 0.0
+        b.y2_l = 0.0
+        b.x1_r = 0.0
+        b.x2_r = 0.0
+        b.y1_r = 0.0
+        b.y2_r = 0.0
+    }
+}
+
+fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
+    let y = b.b0 * x + b.b1 * b.x1_l + b.b2 * b.x2_l - b.a1 * b.y1_l - b.a2 * b.y2_l
+    b.x2_l = b.x1_l
+    b.x1_l = x
+    b.y2_l = b.y1_l
+    b.y1_l = y
+    y
+}
+
+fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
+    let y = b.b0 * x + b.b1 * b.x1_r + b.b2 * b.x2_r - b.a1 * b.y1_r - b.a2 * b.y2_r
+    b.x2_r = b.x1_r
+    b.x1_r = x
+    b.y2_r = b.y1_r
+    b.y1_r = y
+    y
+}
+
+fn soft_clip(x: f64) -> f64 {
+    if x > 0.85 {
+        0.85 + std.f64.tanh((x - 0.85) / 0.15) * 0.15
+    } else if x < -0.85 {
+        -0.85 + std.f64.tanh((x + 0.85) / 0.15) * 0.15
+    } else {
+        x
+    }
+}
+
+struct EqDsp {
+    preamp: f64,
+    bypass: bool,
+    bands: Vec<Biquad>,
+}
+
+fn EqDsp.flat() -> EqDsp {
+    let bands: Vec<Biquad> = []
+    loop (i: u64 = 0) {
+        if i >= 10 {
+            break
+        }
+        bands.push(Biquad.identity())
+        continue(i + 1)
+    }
+    EqDsp { preamp: 1.0, bypass: true, bands: bands }
+}
+
+priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
+    try {
+        std.num.parse_f64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => fallback,
+    }
+}
+
+/// Parses an ffmpeg-style EQ filter fragment (`volume=...dB,equalizer=f=...:g=...`)
+/// into live in-process biquad coefficients so volume/EQ updates stay gapless.
+fn EqDsp.update(mut dsp: EqDsp, eq_filter: str) {
+    let pre_db = 0.0
+    let gains: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if eq_filter.len() > 0 {
+        for part in eq_filter.split(",") {
+            let p = part.trim()
+            if p.starts_with("volume=") && p.ends_with("dB") && p.len() > 9 {
+                pre_db = parse_f64_or(p[7..p.len() - 2], 0.0)
+            } else if p.starts_with("equalizer=f=") {
+                let rest = p[12..].clone()
+                let f_val = 0.0
+                let g_val = 0.0
+                let segs = rest.split(":")
+                if segs.len() > 0 {
+                    f_val = parse_f64_or(segs[0], 0.0)
+                }
+                loop (j: u64 = 1) {
+                    if j >= segs.len() {
+                        break
+                    }
+                    if segs[j].starts_with("g=") {
+                        g_val = parse_f64_or(segs[j][2..], 0.0)
+                    }
+                    continue(j + 1)
+                }
+                loop (b: u64 = 0) {
+                    if b >= 10 {
+                        break
+                    }
+                    let diff = EQ_FREQS[b] - f_val
+                    if diff > -1.0 && diff < 1.0 {
+                        gains[b] = g_val
+                        break
+                    }
+                    continue(b + 1)
+                }
+            }
+        }
+    }
+    dsp.preamp = std.f64.pow(10.0, pre_db / 20.0)
+    let any_live = pre_db <= -0.05 || pre_db >= 0.05
+    loop (b: u64 = 0) {
+        if b >= 10 {
+            break
+        }
+        let bq = dsp.bands[b]
+        bq.set_peaking(EQ_FREQS[b], gains[b])
+        if bq.live {
+            any_live = true
+        }
+        dsp.bands[b] = bq
+        continue(b + 1)
+    }
+    dsp.bypass = !any_live
+}
+
+/// ffmpeg PCM decode with a bounded backpressure buffer, in-process EQ/volume,
+/// O(1) circular sample ring, and playback through pacat.
+linear struct Engine {
+    child: Option<std.sys.IoChild>
+    sink: Option<std.sys.IoChild>
+    path: str
+    paused: bool
+    seek_gen: u64
+    volume: i64
+    eq_filter: str
+    dsp: EqDsp
+    ring: Vec<f64>
+    ring_pos: u64
+    ring_len: u64
+    pending: std.bytes.Bytes
+    carry: std.bytes.Bytes
+    pcm: bool
+    decoder_eof: bool
+    sink_closed_stdin: bool
+}
+
+priv fn make_ring() -> Vec<f64> {
+    let r = Vec.with_capacity(RING_CAP)
+    loop (i: u64 = 0) {
+        if i >= RING_CAP {
+            break r
+        }
+        r.push(0.0)
+        continue(i + 1)
+    }
+}
+
+pub fn Engine.idle() -> Engine {
+    Engine.idle_with(100, "")
+}
+
+priv fn volume_filter(volume: i64) -> str {
+    let v = if volume < 0 { 0 } else if volume > 100 { 100 } else { volume }
+    let whole = v / 100
+    let frac = v % 100
+    let out = "$whole."
+    if frac < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, frac)
+    out
+}
+
+priv fn seek_stamp(seek: f64) -> str {
+    let stamp = ""
+    std.text.push_f64(mut stamp, if seek < 0.0 { 0.0 } else { seek }, 3)
+    stamp
+}
+
+priv fn spawn_ffmpeg(path: str, seek: f64, volume: i64, eq_filter: str, pcm: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    if seek > 0.05 {
+        std.sys.arg(mut cmd, "-ss")
+        std.sys.arg(mut cmd, seek_stamp(seek))
+    }
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    if pcm {
+        // Volume and EQ run in-process on the PCM stream so slider tweaks stay gapless.
+        std.sys.arg(mut cmd, "-ac")
+        std.sys.arg(mut cmd, "2")
+        std.sys.arg(mut cmd, "-ar")
+        std.sys.arg(mut cmd, "48000")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, "s16le")
+        std.sys.arg(mut cmd, "pipe:1")
+    } else {
+        std.sys.arg(mut cmd, "-af")
+        let filter = "volume=${volume_filter(volume)}"
+        if eq_filter.len() > 0 {
+            filter.push(",")
+            filter.push(eq_filter)
+        }
+        std.sys.arg(mut cmd, filter)
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, "pulse")
+        std.sys.arg(mut cmd, "-name")
+        std.sys.arg(mut cmd, "evoplayer-blood")
+        std.sys.arg(mut cmd, "default")
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: if pcm { .Capture } else { .Null },
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn spawn_pacat() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("pacat")
+    std.sys.arg(mut cmd, "--raw")
+    std.sys.arg(mut cmd, "--rate=48000")
+    std.sys.arg(mut cmd, "--channels=2")
+    std.sys.arg(mut cmd, "--format=s16le")
+    std.sys.arg(mut cmd, "--latency-msec=60")
+    std.sys.arg(mut cmd, "--client-name=evoplayer-blood")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn signal_pid(pid: u64, sig: i32) needs { std.sys.Process } {
+    if pid == 0 {
+        return
+    }
+    try {
+        std.sys.Process.kill(pid, sig)?
+    } catch {
+        std.os.Errno { code: _ } => {
+            let _ = pid
+        },
+    }
+}
+
+priv fn abort_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match child {
+        .Some(held) => std.sys.IoChild.abort(move held),
+        .None => {},
+    }
+}
+
+priv fn packed_sample(lo: u8, hi: u8) -> f64 {
+    let packed = lo.to_i64() + hi.to_i64() * 256
+    if packed >= 32768 { (packed - 65536).to_f64() / 32768.0 } else { packed.to_f64() / 32768.0 }
+}
+
+priv fn push_s16le(mut out: std.bytes.Bytes, sample: f64) {
+    let clamped = if sample > 1.0 { 1.0 } else if sample < -1.0 { -1.0 } else { sample }
+    let scaled = (clamped * 32767.0).to_i64()
+    let raw = if scaled < 0 { scaled + 65536 } else { scaled }
+    out.push_byte((raw & 255).to_u8())
+    out.push_byte(((raw >> 8) & 255).to_u8())
+}
+
+/// Processes stereo s16le frames in-place: applies volume & biquad EQ, outputs
+/// processed PCM bytes for pacat, and pushes mono samples into the O(1) ring.
+priv fn process_frames(
+    mut ring: Vec<f64>,
+    mut ring_pos: u64,
+    mut ring_len: u64,
+    mut dsp: EqDsp,
+    volume: i64,
+    carry: std.bytes.Bytes,
+    chunk: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+) -> std.bytes.Bytes {
+    let joined = std.bytes.Bytes.with_capacity(carry.len() + chunk.len())
+    if carry.len() > 0 {
+        joined.push_bytes(carry.view_of())
+    }
+    if chunk.len() > 0 {
+        joined.push_bytes(chunk.view_of())
+    }
+    let frames = joined.len() / 4
+    let vol_clamped = if volume < 0 { 0 } else if volume > 100 { 100 } else { volume }
+    let vol_scale = vol_clamped.to_f64() / 100.0
+    let need_dsp = !dsp.bypass || vol_clamped != 100
+    loop (i: u64 = 0) {
+        if i >= frames {
+            break
+        }
+        let at = i * 4
+        let l = packed_sample(joined.byte(at), joined.byte(at + 1))
+        let r = packed_sample(joined.byte(at + 2), joined.byte(at + 3))
+        if need_dsp {
+            if !dsp.bypass {
+                l = soft_clip(l * dsp.preamp)
+                r = soft_clip(r * dsp.preamp)
+                loop (b: u64 = 0) {
+                    if b >= 10 {
+                        break
+                    }
+                    let bq = dsp.bands[b]
+                    if bq.live {
+                        l = bq.step_l(l)
+                        r = bq.step_r(r)
+                        dsp.bands[b] = bq
+                    }
+                    continue(b + 1)
+                }
+                l = soft_clip(l)
+                r = soft_clip(r)
+            }
+            l = l * vol_scale
+            r = r * vol_scale
+            push_s16le(mut out, l)
+            push_s16le(mut out, r)
+        } else {
+            out.push_byte(joined.byte(at))
+            out.push_byte(joined.byte(at + 1))
+            out.push_byte(joined.byte(at + 2))
+            out.push_byte(joined.byte(at + 3))
+        }
+        ring[ring_pos] = (l + r) * 0.5
+        ring_pos = (ring_pos + 1) % RING_CAP
+        if ring_len < RING_CAP {
+            ring_len += 1
+        }
+        continue(i + 1)
+    }
+    let rest = std.bytes.Bytes.new()
+    if frames * 4 < joined.len() {
+        let tail = std.bytes.Span { off: (frames * 4).to_u32(), len: (joined.len() - frames * 4).to_u32() }
+        rest.push_bytes(joined.view_span(tail))
+    }
+    rest
+}
+
+priv fn ring_chronological(ring: Vec<f64>, ring_pos: u64, ring_len: u64) -> Vec<f64> {
+    let out = Vec.with_capacity(ring_len)
+    if ring_len == 0 {
+        return out
+    }
+    let start = if ring_len < RING_CAP { 0 } else { ring_pos }
+    loop (i: u64 = 0) {
+        if i >= ring_len {
+            break out
+        }
+        out.push(ring[(start + i) % RING_CAP])
+        continue(i + 1)
+    }
+}
+
+priv fn drain_pending(mut out: std.sys.IoChild, mut pending: std.bytes.Bytes) needs { std.sys.Process } {
+    loop (tries: u64 = 0) {
+        if tries >= 4 || pending.len() == 0 {
+            break
+        }
+        let wrote: u64 = try {
+            std.sys.IoChild.write_some(mut out, pending.view_of())?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => 0,
+        }
+        if wrote == 0 {
+            break
+        }
+        if wrote >= pending.len() {
+            pending.clear()
+            break
+        }
+        let rest = std.bytes.Bytes.with_capacity(pending.len() - wrote)
+        let tail = std.bytes.Span { off: wrote.to_u32(), len: (pending.len() - wrote).to_u32() }
+        rest.push_bytes(pending.view_span(tail))
+        pending = rest
+        continue(tries + 1)
+    }
+}
+
+priv fn Engine.pump(move e: Engine) -> Engine needs { std.sys.Process } {
+    let Engine { child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof, sink_closed_stdin } = move e
+    if !pcm || paused {
+        return Engine { child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof, sink_closed_stdin }
+    }
+    let mut_ring = ring
+    let mut_ring_pos = ring_pos
+    let mut_ring_len = ring_len
+    let mut_dsp = dsp
+    let mut_pending = pending
+    let mut_carry = carry
+    let mut_eof = decoder_eof
+    let mut_closed_stdin = sink_closed_stdin
+
+    // First drain anything already buffered to pacat so we keep latency low.
+    let next_sink = match sink {
+        .Some(out) => {
+            drain_pending(mut out, mut mut_pending)
+            Option.Some(out)
+        },
+        .None => Option<std.sys.IoChild>.None,
+    }
+
+    // Backpressure: only read from ffmpeg while pending < PENDING_LOW_WATER (~170ms).
+    let next_child = match child {
+        .None => Option<std.sys.IoChild>.None,
+        .Some(held) => {
+            if !mut_eof {
+                loop (n: u64 = 0) {
+                    if n >= 4 || mut_pending.len() >= PENDING_LOW_WATER {
+                        break
+                    }
+                    let chunk = std.bytes.Bytes.with_capacity(8192)
+                    let got: u64 = try {
+                        std.sys.IoChild.read_stdout_within(mut held, mut chunk, 1000000)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => 0,
+                    }
+                    if got == 0 {
+                        break
+                    }
+                    mut_carry = process_frames(mut mut_ring, mut mut_ring_pos, mut mut_ring_len, mut mut_dsp, volume, mut_carry, chunk, mut mut_pending)
+                    continue(n + 1)
+                }
+            }
+            Option.Some(held)
+        },
+    }
+
+    // Push newly decoded PCM to pacat; if decoder is done and pending is empty, close stdin so pacat drains cleanly.
+    let final_sink = match next_sink {
+        .Some(out) => {
+            drain_pending(mut out, mut mut_pending)
+            if mut_eof && mut_pending.len() == 0 && !mut_closed_stdin {
+                std.sys.IoChild.close_stdin(mut out)
+                mut_closed_stdin = true
+            }
+            Option.Some(out)
+        },
+        .None => Option<std.sys.IoChild>.None,
+    }
+
+    Engine {
+        child: next_child,
+        sink: final_sink,
+        path,
+        paused,
+        seek_gen,
+        volume,
+        eq_filter,
+        dsp: mut_dsp,
+        ring: mut_ring,
+        ring_pos: mut_ring_pos,
+        ring_len: mut_ring_len,
+        pending: mut_pending,
+        carry: mut_carry,
+        pcm,
+        decoder_eof: mut_eof,
+        sink_closed_stdin: mut_closed_stdin,
+    }
+}
+
+priv fn start_pair(path: str, seek: f64, volume: i64, eq_filter: str) -> (Option<std.sys.IoChild>, Option<std.sys.IoChild>, bool) needs { std.sys.Process } {
+    let sink: Option<std.sys.IoChild> = try {
+        .Some(spawn_pacat()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let pcm = sink is .Some(_)
+    let child: Option<std.sys.IoChild> = try {
+        .Some(spawn_ffmpeg(path, seek, volume, eq_filter, pcm)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match child {
+        .None => {
+            abort_child(move sink)
+            (.None, .None, false)
+        },
+        .Some(held) => (.Some(held), sink, pcm),
+    }
+}
+
+priv fn Engine.halt(move e: Engine) -> Engine needs { std.sys.Process } {
+    let Engine { child, sink, path: _, paused: _, seek_gen: _, volume, eq_filter, dsp: _, ring: _, ring_pos: _, ring_len: _, pending: _, carry: _, pcm: _, decoder_eof: _, sink_closed_stdin: _ } = move e
+    abort_child(child)
+    abort_child(sink)
+    Engine.idle_with(volume, eq_filter)
+}
+
+priv fn Engine.idle_with(volume: i64, eq_filter: str) -> Engine {
+    let dsp = EqDsp.flat()
+    dsp.update(eq_filter)
+    Engine {
+        child: .None,
+        sink: .None,
+        path: "",
+        paused: true,
+        seek_gen: 0,
+        volume: volume,
+        eq_filter: eq_filter.clone(),
+        dsp: dsp,
+        ring: make_ring(),
+        ring_pos: 0,
+        ring_len: 0,
+        pending: std.bytes.Bytes.new(),
+        carry: std.bytes.Bytes.new(),
+        pcm: false,
+        decoder_eof: false,
+        sink_closed_stdin: false,
+    }
+}
+
+/// Stops any live decoder and releases the engine.
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    let stopped = Engine.halt(move e)
+    let Engine { child, sink, path: _, paused: _, seek_gen: _, volume: _, eq_filter: _, dsp: _, ring: _, ring_pos: _, ring_len: _, pending: _, carry: _, pcm: _, decoder_eof: _, sink_closed_stdin: _ } = move stopped
+    abort_child(child)
+    abort_child(sink)
+}
+
+priv fn Engine.reap(move e: Engine) -> (Engine, bool) needs { std.sys.Process } {
+    let Engine { child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof, sink_closed_stdin } = move e
+    let mut_eof = decoder_eof
+    let next_child = match child {
+        .None => Option<std.sys.IoChild>.None,
+        .Some(held) => {
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut held)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            }
+            match waited {
+                .Some(_) => {
+                    let _ = try {
+                        std.sys.IoChild.close_exit(move held)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => std.sys.Exit.Unknown,
+                    }
+                    mut_eof = true
+                    Option<std.sys.IoChild>.None
+                },
+                .None => Option.Some(held),
+            }
+        },
+    }
+    // Non-PCM (direct ffmpeg pulse): track ends as soon as ffmpeg exits.
+    if !pcm {
+        if mut_eof {
+            abort_child(move next_child)
+            abort_child(move sink)
+            return (Engine { child: .None, sink: .None, path, paused: true, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending: std.bytes.Bytes.new(), carry: std.bytes.Bytes.new(), pcm: false, decoder_eof: false, sink_closed_stdin: false }, true)
+        }
+        return (Engine { child: next_child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof: mut_eof, sink_closed_stdin }, false)
+    }
+    // PCM mode: do not kill pacat while pending bytes remain or while pacat is still draining after stdin EOF.
+    if mut_eof && pending.len() == 0 {
+        abort_child(move next_child)
+        match sink {
+            .None => {
+                return (Engine { child: .None, sink: .None, path, paused: true, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending: std.bytes.Bytes.new(), carry: std.bytes.Bytes.new(), pcm: false, decoder_eof: false, sink_closed_stdin: false }, true)
+            },
+            .Some(out) => {
+                if !sink_closed_stdin {
+                    std.sys.IoChild.close_stdin(mut out)
+                }
+                let sink_done: Option<std.sys.Exit> = try {
+                    std.sys.IoChild.try_wait(mut out)?
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => .None,
+                }
+                match sink_done {
+                    .Some(_) => {
+                        let _ = try {
+                            std.sys.IoChild.close_exit(move out)?
+                        } catch {
+                            std.sys.IoError { kind: _, path: _ } => std.sys.Exit.Unknown,
+                        }
+                        return (Engine { child: .None, sink: .None, path, paused: true, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending: std.bytes.Bytes.new(), carry: std.bytes.Bytes.new(), pcm: false, decoder_eof: false, sink_closed_stdin: false }, true)
+                    },
+                    .None => {
+                        return (Engine { child: .None, sink: .Some(out), path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof: true, sink_closed_stdin: true }, false)
+                    },
+                }
+            },
+        }
+    }
+    (Engine { child: next_child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof: mut_eof, sink_closed_stdin }, false)
+}
+
+priv fn Engine.with_ring_ended(move e: Engine, ended: bool, want_viz: bool) -> (Engine, bool, Vec<f64>) {
+    let Engine { child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof, sink_closed_stdin } = move e
+    let samples = if want_viz { ring_chronological(ring, ring_pos, ring_len) } else { [] }
+    (Engine { child, sink, path, paused, seek_gen, volume, eq_filter, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof, sink_closed_stdin }, ended, samples)
+}
+
+/// Follows the in-memory player: start, pause, seek, volume, EQ, and track changes.
+pub fn Engine.sync(move e: Engine, status: Status, seek_gen: u64, eq_filter: str) -> (Engine, bool, Vec<f64>) needs { std.sys.Process } {
+    Engine.sync_viz(move e, status, seek_gen, eq_filter, true)
+}
+
+/// Follows the in-memory player and only copies the viz ring when `want_viz` is true.
+pub fn Engine.sync_viz(move e: Engine, status: Status, seek_gen: u64, eq_filter: str, want_viz: bool) -> (Engine, bool, Vec<f64>) needs { std.sys.Process } {
+    let (live, ended) = Engine.reap(move e)
+    if ended {
+        return Engine.with_ring_ended(move live, true, want_viz)
+    }
+    let want_play = status.path.len() > 0 && status.state == "playing"
+    let want_pause = status.path.len() > 0 && status.state == "paused"
+    if status.path.len() == 0 || status.state == "stopped" {
+        return Engine.with_ring_ended(Engine.halt(move live), false, want_viz)
+    }
+    let Engine { child, sink, path, paused, seek_gen: have_gen, volume, eq_filter: have_eq, dsp, ring, ring_pos, ring_len, pending, carry, pcm, decoder_eof, sink_closed_stdin } = move live
+    // In PCM mode, volume and EQ changes apply in-process without restarting ffmpeg/pacat.
+    let same = if pcm {
+        path == status.path && have_gen == seek_gen
+    } else {
+        path == status.path && have_gen == seek_gen && volume == status.volume && have_eq == eq_filter
+    }
+    let next_dsp = dsp
+    if have_eq != eq_filter {
+        next_dsp.update(eq_filter)
+    }
+    if same {
+        if child is .Some(_) || (pcm && decoder_eof && sink is .Some(_)) {
+            let (child_pid, child_back) = match child {
+                .Some(ref_c) => (std.sys.IoChild.pid(ref_c).to_u64(), Option.Some(ref_c)),
+                .None => (0u64, Option<std.sys.IoChild>.None),
+            }
+            let (sink_pid, sink_back) = match sink {
+                .Some(ref_s) => (std.sys.IoChild.pid(ref_s).to_u64(), Option.Some(ref_s)),
+                .None => (0u64, Option<std.sys.IoChild>.None),
+            }
+            if want_pause && !paused {
+                signal_pid(child_pid, 19)
+                signal_pid(sink_pid, 19)
+            }
+            if want_play && paused {
+                signal_pid(child_pid, 18)
+                signal_pid(sink_pid, 18)
+            }
+            let pumped = Engine.pump(Engine {
+                child: child_back,
+                sink: sink_back,
+                path,
+                paused: want_pause,
+                seek_gen: have_gen,
+                volume: status.volume,
+                eq_filter: eq_filter.clone(),
+                dsp: next_dsp,
+                ring,
+                ring_pos,
+                ring_len,
+                pending,
+                carry,
+                pcm,
+                decoder_eof,
+                sink_closed_stdin,
+            })
+            return Engine.with_ring_ended(move pumped, false, want_viz)
+        }
+        abort_child(move child)
+        abort_child(move sink)
+        if want_play {
+            let started = start_pair(status.path.clone(), status.position, status.volume, eq_filter.clone())
+            let pumped = Engine.pump(Engine {
+                child: started.0,
+                sink: started.1,
+                path: status.path.clone(),
+                paused: false,
+                seek_gen: seek_gen,
+                volume: status.volume,
+                eq_filter: eq_filter.clone(),
+                dsp: next_dsp,
+                ring: make_ring(),
+                ring_pos: 0,
+                ring_len: 0,
+                pending: std.bytes.Bytes.new(),
+                carry: std.bytes.Bytes.new(),
+                pcm: started.2,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            })
+            return Engine.with_ring_ended(move pumped, false, want_viz)
+        }
+        return Engine.with_ring_ended(Engine {
+            child: .None,
+            sink: .None,
+            path: status.path.clone(),
+            paused: true,
+            seek_gen: seek_gen,
+            volume: status.volume,
+            eq_filter: eq_filter.clone(),
+            dsp: next_dsp,
+            ring,
+            ring_pos,
+            ring_len,
+            pending,
+            carry,
+            pcm: false,
+            decoder_eof: false,
+            sink_closed_stdin: false,
+        }, false, want_viz)
+    }
+    abort_child(move child)
+    abort_child(move sink)
+    if want_play {
+        let started = start_pair(status.path.clone(), status.position, status.volume, eq_filter.clone())
+        let pumped = Engine.pump(Engine {
+            child: started.0,
+            sink: started.1,
+            path: status.path.clone(),
+            paused: false,
+            seek_gen: seek_gen,
+            volume: status.volume,
+            eq_filter: eq_filter.clone(),
+            dsp: next_dsp,
+            ring: make_ring(),
+            ring_pos: 0,
+            ring_len: 0,
+            pending: std.bytes.Bytes.new(),
+            carry: std.bytes.Bytes.new(),
+            pcm: started.2,
+            decoder_eof: false,
+            sink_closed_stdin: false,
+        })
+        return Engine.with_ring_ended(move pumped, false, want_viz)
+    }
+    Engine.with_ring_ended(Engine {
+        child: .None,
+        sink: .None,
+        path: status.path.clone(),
+        paused: true,
+        seek_gen: seek_gen,
+        volume: status.volume,
+        eq_filter: eq_filter.clone(),
+        dsp: next_dsp,
+        ring: make_ring(),
+        ring_pos: 0,
+        ring_len: 0,
+        pending: std.bytes.Bytes.new(),
+        carry: std.bytes.Bytes.new(),
+        pcm: false,
+        decoder_eof: false,
+        sink_closed_stdin: false,
+    }, false, want_viz)
+}
+
+test "circular ring preserves chronological sample order" {
+    let ring = make_ring()
+    let pos: u64 = 0
+    let len: u64 = 0
+    let dsp = EqDsp.flat()
+    let chunk = std.bytes.Bytes.new()
+    // 2 stereo frames: (0.5, 0.5) and (-0.5, -0.5)
+    push_s16le(mut chunk, 0.5)
+    push_s16le(mut chunk, 0.5)
+    push_s16le(mut chunk, -0.5)
+    push_s16le(mut chunk, -0.5)
+    let out = std.bytes.Bytes.new()
+    let rest = process_frames(mut ring, mut pos, mut len, mut dsp, 100, std.bytes.Bytes.new(), chunk, mut out)
+    assert rest.len() == 0
+    assert out.len() == 8
+    assert len == 2
+    let snap = ring_chronological(ring, pos, len)
+    assert snap.len() == 2
+    assert snap[0] > 0.49 && snap[0] < 0.51
+    assert snap[1] < -0.49 && snap[1] > -0.51
+}
+
+test "property: circular PCM ring matches reference chronological oracle across arbitrary chunks" {
+    verify.property(.{ name: "pcm_ring_oracle", seed: 105u64, trials: 80u64 }) { mut t =>
+        let ring = make_ring()
+        let pos: u64 = 0
+        let len: u64 = 0
+        let dsp = EqDsp.flat()
+        let carry = std.bytes.Bytes.new()
+        let oracle: Vec<f64> = []
+        let chunks = t.uint_span(1u64, 6u64)
+        let out_total: u64 = 0
+        let in_total: u64 = 0
+        loop (c: u64 = 0) {
+            if c >= chunks { break }
+            let frames = t.uint_span(0u64, 64u64)
+            let raw = std.bytes.Bytes.new()
+            loop (f: u64 = 0) {
+                if f >= frames { break }
+                let l_i = t.int_span(-32767, 32767)
+                let r_i = t.int_span(-32767, 32767)
+                let lf = l_i.to_f64() / 32768.0
+                let rf = r_i.to_f64() / 32768.0
+                push_s16le(mut raw, lf)
+                push_s16le(mut raw, rf)
+                let mono = (lf + rf) * 0.5
+                oracle.push(mono)
+                continue(f + 1)
+            }
+            // Split raw arbitrarily to also exercise partial-frame carry handling.
+            let split = if raw.len() == 0u64 { 0u64 } else { t.uint_span(0u64, raw.len()) }
+            let p1 = std.bytes.Bytes.new()
+            let p2 = std.bytes.Bytes.new()
+            p1.push_bytes(raw.view_of()[0..split])
+            p2.push_bytes(raw.view_of()[split..raw.len()])
+            in_total += raw.len()
+            let out1 = std.bytes.Bytes.new()
+            carry = process_frames(mut ring, mut pos, mut len, mut dsp, 100, carry, p1, mut out1)
+            out_total += out1.len()
+            let out2 = std.bytes.Bytes.new()
+            carry = process_frames(mut ring, mut pos, mut len, mut dsp, 100, carry, p2, mut out2)
+            out_total += out2.len()
+            continue(c + 1)
+        }
+        let snap = ring_chronological(ring, pos, len)
+        let want_len = if oracle.len() > RING_CAP { RING_CAP } else { oracle.len() }
+        let start = oracle.len() - want_len
+        if carry.len() != 0u64 || out_total != in_total || snap.len() != want_len {
+            false
+        } else {
+            loop (i: u64 = 0) {
+                if i >= want_len { break true }
+                let diff = snap[i] - oracle[start + i]
+                if diff < -0.0005 || diff > 0.0005 { break false }
+                continue(i + 1)
+            }
+        }
+    }
+}
+
+test "property: EqDsp stays finite and preserves PCM byte length for arbitrary 10-band gains" {
+    verify.property(.{ name: "eq_dsp_stability", seed: 106u64, trials: 100u64 }) { mut t =>
+        let pre = t.int_span(-60, 60).to_f64() / 10.0
+        let filt = "volume=${pre}dB"
+        loop (b: u64 = 0) {
+            if b >= 10u64 { break }
+            let g = t.int_span(-120, 120).to_f64() / 10.0
+            let f = EQ_FREQS[b].to_i64()
+            filt.push(",equalizer=f=${f}:t=q:w=1.1:g=${g}")
+            continue(b + 1)
+        }
+        let dsp = EqDsp.flat()
+        dsp.update(filt)
+        let vol = t.int_span(0, 100)
+        let ring = make_ring()
+        let pos: u64 = 0
+        let len: u64 = 0
+        let frames = t.uint_span(1u64, 48u64)
+        let raw = std.bytes.Bytes.new()
+        loop (i: u64 = 0) {
+            if i >= frames { break }
+            push_s16le(mut raw, t.int_span(-32767, 32767).to_f64() / 32768.0)
+            push_s16le(mut raw, t.int_span(-32767, 32767).to_f64() / 32768.0)
+            continue(i + 1)
+        }
+        let out = std.bytes.Bytes.new()
+        let rest = process_frames(mut ring, mut pos, mut len, mut dsp, vol, std.bytes.Bytes.new(), raw, mut out)
+        if rest.len() != 0u64 || out.len() != frames * 4u64 || len != frames {
+            false
+        } else {
+            let snap = ring_chronological(ring, pos, len)
+            loop (i: u64 = 0) {
+                if i >= snap.len() { break true }
+                let v = snap[i]
+                if !std.f64.is_finite(v) || v < -1.01 || v > 1.01 { break false }
+                continue(i + 1)
+            }
+        }
+    }
+}

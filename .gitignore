@@ -1,4 +1,11 @@
+.blood/
 .build/
 *.test
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
 /evoplayer
-

@@ -1,0 +1,176 @@
+namespace paths
+
+/// Runtime, cache, and socket locations for the Blood evoplayer.
+pub struct Env {
+    music_root: str,
+    state_dir: str,
+    cache_dir: str,
+    socket_path: str,
+    library_db: str,
+    player_state: str,
+    likes_file: str,
+    playlist_dir: str,
+    incoming_dir: str,
+    music_config: str,
+    blood_bin: str,
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    env_or("HOME", "/tmp")
+}
+
+priv fn xdg_runtime() -> str needs { std.sys.Env } {
+    env_or("XDG_RUNTIME_DIR", "/tmp")
+}
+
+priv fn xdg_cache() -> str needs { std.sys.Env } {
+    let fallback = std.path.join(home_dir(), ".cache")
+    env_or("XDG_CACHE_HOME", fallback)
+}
+
+priv fn xdg_config() -> str needs { std.sys.Env } {
+    let fallback = std.path.join(home_dir(), ".config")
+    env_or("XDG_CONFIG_HOME", fallback)
+}
+
+priv fn strip_toml_quotes(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with("'") && trimmed.ends_with("'") {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    trimmed
+}
+
+priv fn config_root(music_config: str) -> str needs { std.sys.Fs } {
+    if music_config.len() == 0 {
+        return ""
+    }
+    let text = std.sys.Fs.read_text(music_config) ?? ""
+    let in_paths = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("[") {
+            in_paths = trimmed == "[paths]"
+            continue
+        }
+        if !in_paths {
+            continue
+        }
+        let parts = trimmed.split("=")
+        if parts.len() >= 2 && parts[0].trim() == "root" {
+            return strip_toml_quotes(trimmed[parts[0].len() + 1..])
+        }
+    }
+    ""
+}
+
+priv fn music_root(music_config: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let configured = std.sys.Env.var("EVOPLAYER_ROOT") ?? ""
+    if configured.len() > 0 {
+        return configured
+    }
+    let from_toml = config_root(music_config)
+    if from_toml.len() > 0 && (std.sys.Fs.exists(from_toml) ?? false) {
+        return from_toml
+    }
+    let lower = std.path.join(home_dir(), "music")
+    if std.sys.Fs.exists(lower) ?? false {
+        return lower
+    }
+    let upper = std.path.join(home_dir(), "Music")
+    if std.sys.Fs.exists(upper) ?? false {
+        return upper
+    }
+    lower
+}
+
+priv fn default_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let self_exe = try {
+        std.sys.Fs.read_link("/proc/self/exe")?
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+    let clean_exe = if self_exe.ends_with(" (deleted)") {
+        self_exe[0..self_exe.len() - 10].clone()
+    } else {
+        self_exe
+    }
+    if clean_exe.ends_with("/evoplayer-blood") || clean_exe == "evoplayer-blood" {
+        return clean_exe
+    }
+    if clean_exe.ends_with("/evoplayer-blood-panel") {
+        let sibling = clean_exe[0..clean_exe.len() - 6].clone()
+        if std.sys.Fs.exists(sibling) ?? false {
+            return sibling
+        }
+    }
+    let home = home_dir()
+    let local_bin = std.path.join(home, ".local/bin/evoplayer-blood")
+    if std.sys.Fs.exists(local_bin) ?? false {
+        return local_bin
+    }
+    let repo_bin = std.path.join(home, "Projects/evoplayer/.build/evoplayer-blood")
+    if std.sys.Fs.exists(repo_bin) ?? false {
+        return repo_bin
+    }
+    "evoplayer-blood"
+}
+
+/// Loads evoplayer paths. Override the socket with `EVOPLAYER_SOCKET` or `EVOPLAYER_BLOOD_SOCKET`.
+pub fn load() -> Env needs { std.sys.Env, std.sys.Fs } {
+    let music_config = std.sys.Env.var("EVOPLAYER_MUSIC_CONFIG") ?? std.path.join(xdg_config(), "evoplayer/music.toml")
+    let root = music_root(music_config)
+    let state = std.sys.Env.var("EVO_PLAYER_MUSIC_STATE") ?? std.path.join(root, ".evoplayer")
+    let cache = std.sys.Env.var("EVO_PLAYER_MUSIC_CACHE") ?? std.path.join(xdg_cache(), "evoplayer")
+    let socket = std.sys.Env.var("EVOPLAYER_SOCKET")
+        ?? std.sys.Env.var("EVOPLAYER_BLOOD_SOCKET")
+        ?? std.path.join(xdg_runtime(), "evoplayer.sock")
+    let blood_bin = std.sys.Env.var("EVOPLAYER_BLOOD_BIN") ?? default_blood_bin()
+    Env {
+        music_root: root,
+        state_dir: state.clone(),
+        cache_dir: cache.clone(),
+        socket_path: socket,
+        library_db: std.path.join(cache, "library.sqlite3"),
+        player_state: std.path.join(state, "player.json"),
+        likes_file: std.path.join(state, "likes.json"),
+        playlist_dir: std.path.join(state, "playlists"),
+        incoming_dir: std.path.join(state, "incoming"),
+        music_config: music_config,
+        blood_bin: blood_bin,
+    }
+}
+
+test "socket defaults to evoplayer.sock and honors override" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/seb")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let env = load()
+        assert env.socket_path == "/run/user/1000/evoplayer.sock"
+        std.sys.Env.Test.set("EVOPLAYER_SOCKET", "/tmp/custom.sock")
+        let custom = load()
+        assert custom.socket_path == "/tmp/custom.sock"
+    }
+}
+
+test "music_root reads paths.root from music.toml" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/tester/.config")
+        std.sys.Fs.make_dir_all("/home/tester/.config/evoplayer")?
+        std.sys.Fs.make_dir_all("/mnt/custom-music")?
+        std.sys.write_text("/home/tester/.config/evoplayer/music.toml", "[paths]\nroot = \"/mnt/custom-music\"\n")?
+        let env = load()
+        assert env.music_root == "/mnt/custom-music"
+    }
+}

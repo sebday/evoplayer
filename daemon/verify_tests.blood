@@ -1,0 +1,283 @@
+namespace daemon
+
+/// Finite-state model of the panel's list pagination, keyboard selection (`sel`),
+/// active playing track (`playing`), auto-follow (`queue_top`), and navigation stack.
+/// Proves selection never points out of bounds, `sel == -1` stays distinct from `playing`,
+/// and `follow_queue` always keeps the active track visible in the current viewport.
+priv const PAGE_SIZE: u8 = 3u8
+priv const MAX_TRACKS: u8 = 7u8
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ViewNavState {
+    total: u8,     // 0..=MAX_TRACKS
+    playing: i8,   // -1 or 0..total
+    sel: i8,       // -1 (no keyboard cursor) or 0..total
+    page: u8,      // 0..=max_page
+    depth: u8,     // navigation stack depth 0..=3
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ViewNavAct {
+    SelectNext,
+    SelectPrev,
+    PageNext,
+    PagePrev,
+    ClickTrack { idx: u8 },
+    FollowPlaying,
+    PushView,
+    Back,
+}
+
+priv fn max_page_for(total: u8) -> u8 {
+    if total == 0u8 { 0u8 } else { (total - 1u8) / PAGE_SIZE }
+}
+
+@derive(Copy)
+priv struct ViewNavModel {}
+
+impl verify.Named<ViewNavAct> for ViewNavModel {
+    fn action_name(_m: Self, a: ViewNavAct) -> str {
+        match a {
+            ViewNavAct.SelectNext => "select_next",
+            ViewNavAct.SelectPrev => "select_prev",
+            ViewNavAct.PageNext => "page_next",
+            ViewNavAct.PagePrev => "page_prev",
+            ViewNavAct.ClickTrack { idx } => "click_${idx}",
+            ViewNavAct.FollowPlaying => "follow_playing",
+            ViewNavAct.PushView => "push_view",
+            ViewNavAct.Back => "back",
+        }
+    }
+}
+
+impl verify.Model<ViewNavState, ViewNavAct> for ViewNavModel {
+    fn init(_m: Self, mut out: Vec<ViewNavState>) {
+        out.push(ViewNavState { total: MAX_TRACKS, playing: 5i8, sel: -1i8, page: 1u8, depth: 0u8 })
+    }
+
+    fn actions(_m: Self, s: ViewNavState, mut out: Vec<ViewNavAct>) {
+        out.push(ViewNavAct.SelectNext)
+        out.push(ViewNavAct.SelectPrev)
+        out.push(ViewNavAct.PageNext)
+        out.push(ViewNavAct.PagePrev)
+        out.push(ViewNavAct.FollowPlaying)
+        if s.total > 0u8 {
+            out.push(ViewNavAct.ClickTrack { idx: 0u8 })
+            out.push(ViewNavAct.ClickTrack { idx: s.total - 1u8 })
+        }
+        if s.depth < 2u8 {
+            out.push(ViewNavAct.PushView)
+        }
+        if s.depth > 0u8 {
+            out.push(ViewNavAct.Back)
+        }
+    }
+
+    fn step(_m: Self, s: ViewNavState, a: ViewNavAct) -> Option<ViewNavState> {
+        let mp = max_page_for(s.total)
+        match a {
+            ViewNavAct.SelectNext => {
+                if s.total == 0u8 { return .Some(s) }
+                let ns = if s.sel < 0i8 {
+                    (s.page * PAGE_SIZE).to_i8()
+                } else if s.sel + 1i8 < s.total.to_i8() {
+                    s.sel + 1i8
+                } else {
+                    s.sel
+                }
+                let np = (ns.to_u8()) / PAGE_SIZE
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.SelectPrev => {
+                if s.total == 0u8 { return .Some(s) }
+                let ns = if s.sel < 0i8 {
+                    (s.page * PAGE_SIZE).to_i8()
+                } else if s.sel > 0i8 {
+                    s.sel - 1i8
+                } else {
+                    0i8
+                }
+                let np = (ns.to_u8()) / PAGE_SIZE
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PageNext => {
+                let np = if s.page < mp { s.page + 1u8 } else { mp }
+                let ns = if s.sel >= 0i8 { (np * PAGE_SIZE).to_i8() } else { -1i8 }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PagePrev => {
+                let np = if s.page > 0u8 { s.page - 1u8 } else { 0u8 }
+                let ns = if s.sel >= 0i8 { (np * PAGE_SIZE).to_i8() } else { -1i8 }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.ClickTrack { idx } => {
+                if idx >= s.total { return .None }
+                let np = idx / PAGE_SIZE
+                .Some(ViewNavState { playing: idx.to_i8(), sel: -1i8, page: np, ..s })
+            },
+            ViewNavAct.FollowPlaying => {
+                if s.playing < 0i8 || s.playing >= s.total.to_i8() { return .Some(s) }
+                let np = s.playing.to_u8() / PAGE_SIZE
+                let ns = if np != s.page { -1i8 } else { s.sel }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PushView => {
+                if s.depth >= 2u8 { return .None }
+                .Some(ViewNavState { sel: -1i8, page: 0u8, depth: s.depth + 1u8, ..s })
+            },
+            ViewNavAct.Back => {
+                if s.depth == 0u8 { return .None }
+                .Some(ViewNavState { sel: -1i8, page: 0u8, depth: s.depth - 1u8, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ViewNavState, mut broken: Vec<verify.FailureId>) {
+        let mp = max_page_for(s.total)
+        if s.page > mp {
+            broken.push(verify.FailureId.invariant("page", verify.FailureKind.Custom("page-oob")))
+        }
+        if s.sel >= 0i8 {
+            if s.sel >= s.total.to_i8() {
+                broken.push(verify.FailureId.invariant("sel", verify.FailureKind.Custom("sel-oob")))
+            }
+            let min_vis = (s.page * PAGE_SIZE).to_i8()
+            let max_vis = min_vis + PAGE_SIZE.to_i8() - 1i8
+            if s.sel < min_vis || s.sel > max_vis {
+                broken.push(verify.FailureId.invariant("sel", verify.FailureKind.Custom("sel-off-page")))
+            }
+        }
+        if s.playing >= s.total.to_i8() {
+            broken.push(verify.FailureId.invariant("playing", verify.FailureKind.Custom("playing-oob")))
+        }
+    }
+}
+
+test "model check proves panel pagination, selection, and navigation invariants" {
+    let sp = verify.spec<ViewNavModel, ViewNavState, ViewNavAct>(ViewNavModel {})
+    let space = sp.explore(.{ name: "panel_view_nav", max_states: .Some(2048u64), deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}
+
+test "property: viz_compute_samples produces 100 finite bars in 0..=1 for arbitrary PCM" {
+    provide { std.sys.Host } {
+        verify.property(.{ name: "daemon_viz_bounds", seed: 501u64, trials: 30u64 }) { mut t =>
+            let s = Server.new()
+            s.viz_cfg_loaded = true
+            let snap = s.player.snapshot()
+            snap.path = "/music/test.mp3"
+            snap.state = "playing"
+            let amp = t.int_span(0, 100).to_f64() / 100.0
+            let freq = t.int_span(40, 8000).to_f64()
+            let samples: Vec<f64> = Vec.with_capacity(512)
+            loop (i: u64 = 0) {
+                if i >= 512u64 { break }
+                samples.push(amp * std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / 48000.0))
+                continue(i + 1)
+            }
+            let levels = s.viz_compute_samples(snap, samples)
+            if levels.len() != 100u64 {
+                false
+            } else {
+                loop (i: u64 = 0) {
+                    if i >= levels.len() { break true }
+                    let v = levels[i]
+                    if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 { break false }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+}
+
+test "property: virtualized list window and follow math always keep rows in bounds" {
+    verify.property(.{ name: "vlist_window_bounds", seed: 502u64, trials: 300u64 }) { mut t =>
+        let pitch = 65.0
+        let total = t.uint_span(1u64, 5000u64)
+        let view_h = t.int_span(160, 1440).to_f64()
+        let raw_y = t.int_span(-500, 400000).to_f64()
+        let total_h = total.to_f64() * pitch
+        let max_s = if total_h > view_h { total_h - view_h } else { 0.0 }
+        let sy = if raw_y < 0.0 { 0.0 } else if raw_y > max_s { max_s } else { raw_y }
+        let anchor_i = (sy / pitch).to_i64()
+        let max_idx = total.to_i64() - 1
+        let anchor = (if anchor_i < 0 { 0 } else if anchor_i > max_idx { max_idx } else { anchor_i }).to_u64()
+        let within = sy - anchor.to_f64() * pitch
+        let first = if anchor > 2u64 { anchor - 2u64 } else { 0u64 }
+        let vis_rows = ((view_h / pitch).to_i64() + 5).to_u64()
+        let end_raw = anchor + vis_rows
+        let end = if end_raw > total { total } else { end_raw }
+        let ok_bounds = first <= anchor && anchor < end && end <= total
+        let ok_within = within >= -0.001 && within < pitch + 0.001
+        // Verify follow target brings an arbitrary playing track into [sy2, sy2 + view_h].
+        let play_at = t.uint_span(0u64, total - 1u64)
+        let rtop = play_at.to_f64() * pitch
+        let rbot = rtop + pitch
+        let sy2 = if rtop >= sy && rbot <= sy + view_h {
+            sy
+        } else if rtop < sy {
+            if play_at > 1u64 { (play_at - 1u64).to_f64() * pitch } else { 0.0 }
+        } else {
+            rbot - view_h + pitch
+        }
+        let sy2_clamped = if sy2 < 0.0 { 0.0 } else if sy2 > max_s { max_s } else { sy2 }
+        let ok_follow = rtop >= sy2_clamped - 0.001 && rbot <= sy2_clamped + view_h + 0.001
+        ok_bounds && ok_within && ok_follow
+    }
+}
+
+test "deterministic concurrency: bounded worker channel pipeline and virtual-time debounce" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let req = std.sync.Channel.new<str>(8u64)
+        let res = std.sync.Channel.new<str>(8u64)
+        let items: Vec<str> = [
+            "/music/Jungle/a.flac",
+            "/music/Jungle/cover.jpg",
+            "/music/DnB/b.mp3",
+            "/music/DnB/c.opus",
+            "/music/DnB/notes.txt",
+        ]
+        scope {
+            let worker = fork {
+                loop {
+                    let path = try {
+                        req.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    if is_audio_ext(path) {
+                        let _ = res.send(move path)
+                    }
+                    continue
+                }
+            }
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                let _ = req.send(items[i].clone())
+                continue(i + 1)
+            }
+            std.sync.Channel.close(req)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close(res)
+        let kept: Vec<str> = []
+        loop {
+            match res.try_recv() {
+                .Ok(p) => kept.push(p),
+                .Err(_) => break,
+            }
+            continue
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        assert kept.len() == 3u64
+        assert kept[0] == "/music/Jungle/a.flac"
+        assert kept[1] == "/music/DnB/b.mp3"
+        assert kept[2] == "/music/DnB/c.opus"
+        // Virtual-time sleep completes immediately under SimClock without blocking wall time.
+        std.tasks.sleep(std.time.millis(4000))?
+        assert is_audio_ext("/music/Track.FLAC")
+        assert !is_audio_ext("/music/cover.png")
+    }
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "player"
+    version: "0.1.0"
+    entry: "player.main"
+    ffi: Ffi {
+        symbols: []
+    }
+    deps: [
+        Dep { name: "ipc", source: .Path { path: "../ipc" } }
+        Dep { name: "paths", source: .Path { path: "../paths" } }
+        Dep { name: "daemon", source: .Path { path: "../daemon" }, caps: [.Clock, .Fs, .Stdio, .Process, .Env], allow_ffi: true }
+        Dep { name: "library", source: .Path { path: "../library" }, caps: [.Clock, .Fs, .Stdio, .Process] }
+        Dep { name: "proc", source: .Path { path: "../proc" } }
+        Dep { name: "playback", source: .Path { path: "../playback" } }
+        Dep { name: "remote", source: .Path { path: "../remote" }, caps: [.Clock, .Fs, .Stdio, .Process, .Env] }
+        Dep { name: "config", source: .Path { path: "../config" }, caps: [.Fs, .Env, .Process] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}
