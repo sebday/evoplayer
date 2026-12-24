@@ -226,3 +226,58 @@ test "property: virtualized list window and follow math always keep rows in boun
         ok_bounds && ok_within && ok_follow
     }
 }
+
+test "deterministic concurrency: bounded worker channel pipeline and virtual-time debounce" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let req = std.sync.Channel.new<str>(8u64)
+        let res = std.sync.Channel.new<str>(8u64)
+        let items: Vec<str> = [
+            "/music/Jungle/a.flac",
+            "/music/Jungle/cover.jpg",
+            "/music/DnB/b.mp3",
+            "/music/DnB/c.opus",
+            "/music/DnB/notes.txt",
+        ]
+        scope {
+            let worker = fork {
+                loop {
+                    let path = try {
+                        req.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    if is_audio_ext(path) {
+                        let _ = res.send(move path)
+                    }
+                    continue
+                }
+            }
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                let _ = req.send(items[i].clone())
+                continue(i + 1)
+            }
+            std.sync.Channel.close(req)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close(res)
+        let kept: Vec<str> = []
+        loop {
+            match res.try_recv() {
+                .Ok(p) => kept.push(p),
+                .Err(_) => break,
+            }
+            continue
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        assert kept.len() == 3u64
+        assert kept[0] == "/music/Jungle/a.flac"
+        assert kept[1] == "/music/DnB/b.mp3"
+        assert kept[2] == "/music/DnB/c.opus"
+        // Virtual-time sleep completes immediately under SimClock without blocking wall time.
+        std.tasks.sleep(std.time.millis(4000))?
+        assert is_audio_ext("/music/Track.FLAC")
+        assert !is_audio_ext("/music/cover.png")
+    }
+}

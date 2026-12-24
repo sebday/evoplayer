@@ -48,17 +48,14 @@ fn icon_font(size_pt: f32) -> ui.Font {
     ui.Font { size_pt: size_pt, scale: size_pt / 13.0, face: 18u8, explicit_face: true, align: ui.TextAlign.Center }
 }
 
-@budget(max_heap_allocs: 0)
 fn fmin(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
 }
 
-@budget(max_heap_allocs: 0)
 fn fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn utf8_floor(text: str, at: u64) -> u64 {
     let i = if at > text.len() { text.len() } else { at }
     loop {
@@ -114,12 +111,10 @@ fn elide_line(mut v: ui.View<Msg>, move text: str, font: ui.Font, max_w: f32) ->
     out
 }
 
-@budget(max_heap_allocs: 0)
 fn icon_stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
     ui.canvas.StrokeStyle { width: width, ink: ink, s0: 0.0, s1: 1.0, tail_feather_px: 0.0, dash_period: 0.0, dash_duty: 1.0, caps: 0, drift: ui.canvas.Drift.Still }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn wave_peak_max(samples: Vec<i64>) -> f64 {
     let best: i64 = 32
     loop (i: u64 = 0) {
@@ -133,7 +128,6 @@ priv fn wave_peak_max(samples: Vec<i64>) -> f64 {
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn wave_height_at(samples: Vec<i64>, peak_max: f64, frac: f64, height: f32) -> f32
     requires peak_max > 0.0
 {

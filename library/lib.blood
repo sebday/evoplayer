@@ -4958,13 +4958,39 @@ priv fn cached_stat(db_path: str, path: str) -> (i64, i64) needs { std.sys.Fs } 
     }
 }
 
-/// Rebuilds the SQLite cache from the music tree.
-pub fn cache_library(db_path: str, music_root: str, likes_file: str, genre: str, force: bool) -> (i64, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+priv struct ProbedTrack {
+    path: str,
+    genre: str,
+    title: str,
+    artist: str,
+    album: str,
+    year: str,
+    label: str,
+    duration: f64,
+}
+
+priv fn probe_one_track(music_root: str, path: str) -> ProbedTrack needs { std.sys.Fs, std.sys.Process } {
+    let tags = probe_tags(path)
+    let title = json_tag(tags, "title")
+    let artist = json_tag(tags, "artist")
+    ProbedTrack {
+        path: path.clone(),
+        genre: genre_from_path(music_root, path),
+        title: if title.len() > 0 { title } else { title_fallback(path, "") },
+        artist: artist,
+        album: json_tag(tags, "album"),
+        year: json_tag(tags, "year"),
+        label: json_tag(tags, "label"),
+        duration: probe_duration(path),
+    }
+}
+
+/// Rebuilds the SQLite cache from the music tree, probing changed files in parallel across cores.
+pub fn cache_library(db_path: str, music_root: str, likes_file: str, genre: str, force: bool) -> (i64, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { bsqlite.Error, std.sys.IoError } {
     ensure_schema(db_path)?
     let root = if genre.trim().len() > 0 { std.path.join(music_root, genre.trim()) } else { music_root.clone() }
     let files = walk_audio(root, [])
-    let built: i64 = 0
-    let built_paths: Vec<str> = []
+    let dirty: Vec<str> = []
     loop (i: u64 = 0) {
         if i >= files.len() {
             break
@@ -4972,25 +4998,39 @@ pub fn cache_library(db_path: str, music_root: str, likes_file: str, genre: str,
         let path = files[i].clone()
         let (mtime, size) = file_stat(path)
         let (old_mtime, old_size) = cached_stat(db_path, path)
-        if !force && old_mtime == mtime && old_size == size && old_size > 0 {
-            continue(i + 1)
+        if force || old_mtime != mtime || old_size != size || old_size <= 0 {
+            dirty.push(path)
         }
-        let tags = probe_tags(path)
-        let title = json_tag(tags, "title")
-        let artist = json_tag(tags, "artist")
+        continue(i + 1)
+    }
+    let probed: Vec<ProbedTrack> = if dirty.len() > 1 {
+        let root_copy = music_root.clone()
+        std.tasks.par_map(dirty, { p => probe_one_track(root_copy, p) })
+    } else if dirty.len() == 1 {
+        [probe_one_track(music_root, dirty[0])]
+    } else {
+        []
+    }
+    let built: i64 = 0
+    let built_paths: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= probed.len() {
+            break
+        }
+        let item = probed[i].clone()
         upsert_cached(
             db_path,
-            path.clone(),
-            genre_from_path(music_root, path.clone()),
-            if title.len() > 0 { title } else { title_fallback(path.clone(), "") },
-            artist,
-            json_tag(tags, "album"),
-            json_tag(tags, "year"),
-            json_tag(tags, "label"),
-            probe_duration(path.clone()),
-            likes_liked(likes_file, path.clone()),
+            item.path.clone(),
+            item.genre,
+            item.title,
+            item.artist,
+            item.album,
+            item.year,
+            item.label,
+            item.duration,
+            likes_liked(likes_file, item.path.clone()),
         )?
-        built_paths.push(path)
+        built_paths.push(item.path)
         built += 1
         continue(i + 1)
     }

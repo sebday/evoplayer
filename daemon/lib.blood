@@ -98,6 +98,8 @@ pub struct Server {
     viz_noise: f64,
     viz_monstercat: f64,
     viz_fps: f64,
+    watch_dirty: bool,
+    watch_due_at: i64,
 }
 
 pub struct SlowReq {
@@ -200,6 +202,8 @@ pub fn Server.from_env_paths(library_db: str, likes_file: str, incoming_dir: str
         viz_noise: 0.34,
         viz_monstercat: 1.0,
         viz_fps: 30.0,
+        watch_dirty: false,
+        watch_due_at: 0,
     }
 }
 
@@ -3493,15 +3497,104 @@ priv fn reap_mpris(move child: Option<std.sys.IoChild>) -> Option<std.sys.IoChil
     }
 }
 
-pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.IoError needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+priv fn is_audio_ext(path: str) -> bool {
+    let low = std.text.lower(path)
+    low.ends_with(".mp3")
+        || low.ends_with(".flac")
+        || low.ends_with(".ogg")
+        || low.ends_with(".opus")
+        || low.ends_with(".m4a")
+        || low.ends_with(".wav")
+        || low.ends_with(".aac")
+        || low.ends_with(".wma")
+        || low.ends_with(".aiff")
+        || low.ends_with(".aif")
+        || low.ends_with(".alac")
+        || low.ends_with(".wv")
+}
+
+priv fn open_music_watcher(music_root: str, incoming_dir: str) -> Option<watch.Watch> needs { std.sys.Fs, std.Log } {
+    let cfg = watch.Config {
+        ignore: [".evoplayer", ".git", ".blood", "*.tmp", "*.part"],
+        coalesce_ms: 800u64,
+        gitignore: false,
+    }
+    let opened: Option<watch.Watch> = try {
+        .Some(watch.Watch.open(move cfg)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match opened {
+        .None => {
+            std.Log.warn("filesystem watcher unavailable")
+            .None
+        },
+        .Some(held) => {
+            let attached: i64 = 0
+            if music_root.len() > 0 && (std.sys.Fs.exists(music_root) ?? false) {
+                if watch.Watch.attach(mut held, music_root) is .Some(_) {
+                    attached += 1
+                }
+            }
+            if incoming_dir.len() > 0 && incoming_dir != music_root && (std.sys.Fs.exists(incoming_dir) ?? false) {
+                if watch.Watch.attach(mut held, incoming_dir) is .Some(_) {
+                    attached += 1
+                }
+            }
+            if attached > 0 {
+                std.Log.info("filesystem watcher attached", [std.log.Field.Int("roots", attached), std.log.Field.Str("music_root", music_root)])
+                .Some(held)
+            } else {
+                watch.Watch.close(move held)
+                .None
+            }
+        },
+    }
+}
+
+priv fn close_music_watcher(move w: Option<watch.Watch>) needs { std.sys.Fs } {
+    match w {
+        .Some(held) => watch.Watch.close(move held),
+        .None => {},
+    }
+}
+
+priv fn poll_music_watcher(move w: Option<watch.Watch>) -> (Option<watch.Watch>, i64) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    match w {
+        .None => (.None, 0),
+        .Some(held) => {
+            let evs: Vec<watch.Event> = []
+            let _ = try {
+                watch.Watch.next_batch(mut held, mut evs, 0u64)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => 0u64,
+            }
+            let hits: i64 = 0
+            loop (i: u64 = 0) {
+                if i >= evs.len() {
+                    break
+                }
+                if is_audio_ext(evs[i].path) {
+                    hits += 1
+                }
+                continue(i + 1)
+            }
+            (.Some(held), hits)
+        },
+    }
+}
+
+pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.IoError needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, std.Log } {
     let s = Server.from_env_paths(env.library_db, env.likes_file, env.incoming_dir, env.blood_bin, env.state_dir, env.music_root, env.music_config)
     let _ = library.rebuild_fts(s.library_db)
     let _ = library.checkpoint_wal(s.library_db)
     restore_player(mut s)
     persist_blood(mut s)
+    std.Log.info("daemon started", [std.log.Field.Str("socket", env.socket_path), std.log.Field.Str("music_root", env.music_root)])
     let engine = playback.Engine.idle()
     let worker = jobs.Worker.idle()
     let slow = SlowWorker.idle()
+    let watcher = open_music_watcher(env.music_root, env.incoming_dir)
     let mpris_bin = env.blood_bin.clone()
     mpris_bin.push("-mpris")
     let mpris = spawn_mpris(mpris_bin)
@@ -3510,7 +3603,9 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
         playback.Engine.close(move engine)
         jobs.Worker.close(move worker)
         SlowWorker.close(move slow)
+        close_music_watcher(move watcher)
         close_mpris(move mpris)
+        std.Log.error("listener poll registration failed")
         return std.sys.io(std.sys.IoKind.Invalid, "listener")
     }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -3540,7 +3635,9 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
                 playback.Engine.close(move engine)
                 jobs.Worker.close(move worker)
                 SlowWorker.close(move slow)
+                close_music_watcher(move watcher)
                 close_mpris(move mpris)
+                std.Log.info("daemon stopped")
                 break value
             },
             .None => {
@@ -3560,6 +3657,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
                     let args = s.pending_args.clone()
                     s.pending_job = ""
                     s.pending_args = []
+                    std.Log.info("job started", [std.log.Field.Str("name", name), std.log.Field.Str("id", s.job_id)])
                     worker = jobs.Worker.start(move worker, s.blood_bin, name, args, job_log_path(s))
                     s.job_ended = ""
                 }
@@ -3568,6 +3666,11 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
                 s.copy_job(worker.status, worker.name, worker.error)
                 if was_running && s.job_status != "running" && s.job_ended.len() == 0 {
                     s.job_ended = std.time.format_rfc3339(std.sys.Clock.wall())
+                    if s.job_status == "error" {
+                        std.Log.error("job failed", [std.log.Field.Str("name", s.job_name), std.log.Field.Str("error", s.job_error)])
+                    } else {
+                        std.Log.info("job finished", [std.log.Field.Str("name", s.job_name), std.log.Field.Str("status", s.job_status)])
+                    }
                 }
                 let job_key = s.job_status.clone()
                 job_key.push(":")
@@ -3606,6 +3709,20 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
                 s.note_warm()
                 s.tick_scan()
                 s.tick_warm()
+                if s.viz_seq % 20 == 0 {
+                    let (next_watcher, watch_hits) = poll_music_watcher(move watcher)
+                    watcher = next_watcher
+                    if watch_hits > 0 {
+                        s.watch_dirty = true
+                        s.watch_due_at = wall_unix() + 4
+                    }
+                }
+                if s.watch_dirty && wall_unix() >= s.watch_due_at && !s.job_busy() {
+                    s.watch_dirty = false
+                    if s.queue_pending("scan", ["cache"]) {
+                        std.Log.info("filesystem watcher queued library scan")
+                    }
+                }
                 if slow.child is .None && s.pending_slow.len() > 0 {
                     let req = s.pending_slow[0].clone()
                     let rest: Vec<SlowReq> = []
@@ -3673,7 +3790,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
 }
 
 /// Listens on the Blood socket and serves until the poll wait fails.
-pub fn serve(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+pub fn serve(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, std.Log } fails { std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
     std.sys.Fs.make_dir_all(env.state_dir)?
     let lock = std.path.join(env.state_dir, "evoplayer-blood.lock")

@@ -10,6 +10,7 @@ Package {
         Dep { name: "config", source: .Path { path: "../config" }, caps: [.Fs, .Env, .Process] }
         Dep { name: "remote", source: .Path { path: "../remote" }, caps: [.Clock, .Fs, .Stdio, .Process, .Env] }
         Dep { name: "proc", source: .Path { path: "../proc" } }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

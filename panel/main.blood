@@ -2230,6 +2230,7 @@ priv fn blank_model(move error: str) -> Model {
         tag_art_file: "",
         tag_art_img: ui.ImageId.none(),
         tag_art_loaded: "",
+        img_inflight: Map.new(),
     }
 }
 
@@ -2385,6 +2386,7 @@ priv fn load_state() -> Model needs { std.sys.Unix, std.sys.Net, std.sys.Env, st
             tag_art_file: "",
             tag_art_img: ui.ImageId.none(),
             tag_art_loaded: "",
+            img_inflight: Map.new(),
         }
     }
     load_library(mut mut_model)
@@ -2914,9 +2916,9 @@ priv fn load_wave(path: str) -> Vec<i64> needs { std.sys.Fs } {
     }
 }
 
-priv fn decode_upload(path: str, mut win: ui.Window) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+priv fn decode_pixels(path: str) -> (bool, u64, u64, Vec<u8>) needs { std.sys.Fs } {
     if path.len() == 0 {
-        return ui.ImageId.none()
+        return (false, 0, 0, [])
     }
     let bytes = try {
         std.sys.Fs.read(path)?
@@ -2924,16 +2926,16 @@ priv fn decode_upload(path: str, mut win: ui.Window) -> ui.ImageId needs { std.s
         std.sys.IoError { kind: _, path: _ } => [],
     }
     if bytes.len() == 0 {
-        return ui.ImageId.none()
+        return (false, 0, 0, [])
     }
     let img = try {
         image.decode(bytes, image.Caps.default())?
     } catch {
-        image.Error.Malformed => return ui.ImageId.none(),
-        image.Error.Unsupported => return ui.ImageId.none(),
-        image.Error.PixelLimit { w: _, h: _ } => return ui.ImageId.none(),
+        image.Error.Malformed => return (false, 0, 0, []),
+        image.Error.Unsupported => return (false, 0, 0, []),
+        image.Error.PixelLimit { w: _, h: _ } => return (false, 0, 0, []),
     }
-    win.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64())
+    (true, img.w.to_u64(), img.h.to_u64(), img.pixels)
 }
 
 priv fn clamp_u8(v: f64) -> u8 {
@@ -3057,9 +3059,9 @@ priv fn crop_banner_band(img: image.Image) -> image.Image {
     image.Image { w: img.w, h: band_h.to_u32(), pixels: pixels }
 }
 
-priv fn decode_blur(path: str, mut win: ui.Window) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+priv fn decode_blur_pixels(path: str) -> (bool, u64, u64, Vec<u8>) needs { std.sys.Fs } {
     if path.len() == 0 {
-        return ui.ImageId.none()
+        return (false, 0, 0, [])
     }
     let bytes = try {
         std.sys.Fs.read(path)?
@@ -3067,22 +3069,22 @@ priv fn decode_blur(path: str, mut win: ui.Window) -> ui.ImageId needs { std.sys
         std.sys.IoError { kind: _, path: _ } => [],
     }
     if bytes.len() == 0 {
-        return ui.ImageId.none()
+        return (false, 0, 0, [])
     }
     let img = try {
         image.decode(bytes, image.Caps.default())?
     } catch {
-        image.Error.Malformed => return ui.ImageId.none(),
-        image.Error.Unsupported => return ui.ImageId.none(),
-        image.Error.PixelLimit { w: _, h: _ } => return ui.ImageId.none(),
+        image.Error.Malformed => return (false, 0, 0, []),
+        image.Error.Unsupported => return (false, 0, 0, []),
+        image.Error.PixelLimit { w: _, h: _ } => return (false, 0, 0, []),
     }
     let band = crop_banner_band(img)
     let small = try {
         image.resize(band, 320, 51)?
     } catch {
-        image.Error.Malformed => return ui.ImageId.none(),
-        image.Error.Unsupported => return ui.ImageId.none(),
-        image.Error.PixelLimit { w: _, h: _ } => return ui.ImageId.none(),
+        image.Error.Malformed => return (false, 0, 0, []),
+        image.Error.Unsupported => return (false, 0, 0, []),
+        image.Error.PixelLimit { w: _, h: _ } => return (false, 0, 0, []),
     }
     let faded = desaturate_pixels(small.pixels.clone())
     let pass1 = blur_axis(faded, small.w.to_u64(), small.h.to_u64(), 10, true)
@@ -3090,7 +3092,125 @@ priv fn decode_blur(path: str, mut win: ui.Window) -> ui.ImageId needs { std.sys
     let pass3 = blur_axis(pass2, small.w.to_u64(), small.h.to_u64(), 8, true)
     let pass4 = blur_axis(pass3, small.w.to_u64(), small.h.to_u64(), 3, false)
     let shaded = fade_banner_pixels(pass4, small.w.to_u64(), small.h.to_u64())
-    win.upload_image(shaded, small.w.to_u64(), small.h.to_u64())
+    (true, small.w.to_u64(), small.h.to_u64(), shaded)
+}
+
+priv fn img_worker_loop(req_ch: std.sync.Channel<ImgReq>, res_ch: std.sync.Channel<ImgRes>) needs { std.sys.Fs } {
+    loop {
+        let req = try {
+            req_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        let (ok, w, h, pixels) = if req.blur {
+            decode_blur_pixels(req.path)
+        } else {
+            decode_pixels(req.path)
+        }
+        let res = ImgRes {
+            path: req.path,
+            blur: req.blur,
+            ok: ok,
+            w: w,
+            h: h,
+            pixels: pixels,
+        }
+        match res_ch.send(move res) {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+        continue
+    }
+}
+
+priv fn img_req_key(path: str, blur: bool) -> str {
+    let out = if blur { "b:" } else { "r:" }
+    out.push(path)
+    out
+}
+
+priv fn request_img(mut s: Model, req_ch: std.sync.Channel<ImgReq>, path: str, blur: bool) {
+    if path.len() == 0 {
+        return
+    }
+    let key = img_req_key(path.clone(), blur)
+    if s.img_inflight.contains(key) {
+        return
+    }
+    match req_ch.try_send(ImgReq { path: path.clone(), blur: blur }) {
+        .Ok(_) => {
+            s.img_inflight.insert(key, true)
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn drain_img_results(mut s: Model, mut win: ui.Window, res_ch: std.sync.Channel<ImgRes>) -> bool needs { ui.WindowHost } {
+    let changed = false
+    loop {
+        match res_ch.try_recv() {
+            .Err(_) => break changed,
+            .Ok(res) => {
+                let key = img_req_key(res.path.clone(), res.blur)
+                let _ = s.img_inflight.remove(key)
+                if !res.ok || res.w == 0 || res.h == 0 || res.pixels.len() == 0 {
+                    continue
+                }
+                if res.blur {
+                    if res.path == s.art && res.path != s.blur_path {
+                        let id = win.upload_image(res.pixels, res.w, res.h)
+                        if !s.blur.is_none() {
+                            win.release_image(s.blur)
+                        }
+                        s.blur = id
+                        if !s.blur.is_none() {
+                            s.blur_path = res.path.clone()
+                        }
+                        changed = true
+                    }
+                    continue
+                }
+                if res.path == s.art && res.path != s.cover_path {
+                    let id = win.upload_image(res.pixels.clone(), res.w, res.h)
+                    if !s.cover.is_none() {
+                        win.release_image(s.cover)
+                    }
+                    s.cover = id
+                    if !s.cover.is_none() {
+                        s.cover_path = res.path.clone()
+                    }
+                    changed = true
+                }
+                if s.tag_open && res.path == s.tag_art_file && res.path != s.tag_art_loaded {
+                    let id = win.upload_image(res.pixels.clone(), res.w, res.h)
+                    if !s.tag_art_img.is_none() {
+                        win.release_image(s.tag_art_img)
+                    }
+                    s.tag_art_img = id
+                    if !s.tag_art_img.is_none() {
+                        s.tag_art_loaded = res.path.clone()
+                    }
+                    changed = true
+                }
+                let thumb_hit = false
+                loop (i: u64 = 0) {
+                    if i >= s.thumb_paths.len() || i >= s.thumbs.len() {
+                        break
+                    }
+                    if s.thumb_paths[i] == res.path && s.thumbs[i].is_none() {
+                        s.thumbs[i] = win.upload_image(res.pixels.clone(), res.w, res.h)
+                        thumb_hit = true
+                    }
+                    continue(i + 1)
+                }
+                if thumb_hit {
+                    s.thumb_rev = s.thumb_rev.wrapping_add(1u64)
+                    changed = true
+                }
+                continue
+            },
+        }
+    }
 }
 
 priv fn fade_banner_pixels(src: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
@@ -3124,31 +3244,25 @@ priv fn fade_banner_pixels(src: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
     }
 }
 
-priv fn sync_cover(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
-    if s.art == s.cover_path && s.art == s.blur_path && (!s.cover.is_none() || s.art.len() == 0) {
-        return
-    }
-    if !s.cover.is_none() {
-        win.release_image(s.cover)
-        s.cover = ui.ImageId.none()
-    }
-    if !s.blur.is_none() {
-        win.release_image(s.blur)
-        s.blur = ui.ImageId.none()
-    }
+priv fn sync_cover(mut s: Model, mut win: ui.Window, req_ch: std.sync.Channel<ImgReq>) needs { ui.WindowHost } {
     if s.art.len() == 0 {
+        if !s.cover.is_none() {
+            win.release_image(s.cover)
+            s.cover = ui.ImageId.none()
+        }
+        if !s.blur.is_none() {
+            win.release_image(s.blur)
+            s.blur = ui.ImageId.none()
+        }
         s.cover_path = ""
         s.blur_path = ""
         return
     }
-    let cover = decode_upload(s.art, mut win)
-    let blur = if !cover.is_none() { decode_blur(s.art, mut win) } else { ui.ImageId.none() }
-    s.cover = cover
-    s.blur = blur
-    // Only cache cover_path when decode succeeded so newly warmed art retries.
-    if !s.cover.is_none() {
-        s.cover_path = s.art.clone()
-        s.blur_path = s.art.clone()
+    if s.art != s.cover_path || s.cover.is_none() {
+        request_img(mut s, req_ch, s.art.clone(), false)
+    }
+    if s.art != s.blur_path || s.blur.is_none() {
+        request_img(mut s, req_ch, s.art.clone(), true)
     }
 }
 
@@ -3189,62 +3303,70 @@ priv fn same_paths(a: Vec<str>, b: Vec<str>) -> bool {
     }
 }
 
-priv fn sync_thumbs(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+priv fn sync_thumbs(mut s: Model, mut win: ui.Window, req_ch: std.sync.Channel<ImgReq>) needs { ui.WindowHost } {
     let (start_now, paths_now) = visible_thumbs(s)
-    if s.thumb_start == start_now && same_paths(paths_now.clone(), s.thumb_paths.clone()) && s.thumbs.len() == paths_now.len() {
-        return
-    }
-    // Reuse already-uploaded GPU textures for paths still visible on screen.
-    let reused: Vec<bool> = []
-    loop (i: u64 = 0) {
-        if i >= s.thumbs.len() {
-            break
-        }
-        reused.push(false)
-        continue(i + 1)
-    }
-    let ids: Vec<ui.ImageId> = []
-    loop (i: u64 = 0) {
-        if i >= paths_now.len() {
-            break
-        }
-        let target = paths_now[i].clone()
-        let found: Option<ui.ImageId> = if target.len() == 0 {
-            .Some(ui.ImageId.none())
-        } else {
-            loop (j: u64 = 0) {
-                if j >= s.thumb_paths.len() || j >= s.thumbs.len() {
-                    break .None
-                }
-                if !reused[j] && s.thumb_paths[j] == target && !s.thumbs[j].is_none() {
-                    reused[j] = true
-                    break .Some(s.thumbs[j])
-                }
-                continue(j + 1)
+    if s.thumb_start != start_now || !same_paths(paths_now.clone(), s.thumb_paths.clone()) || s.thumbs.len() != paths_now.len() {
+        // Reuse already-uploaded GPU textures for paths still visible on screen.
+        let reused: Vec<bool> = []
+        loop (i: u64 = 0) {
+            if i >= s.thumbs.len() {
+                break
             }
+            reused.push(false)
+            continue(i + 1)
         }
-        match found {
-            .Some(id) => ids.push(id),
-            .None => ids.push(decode_upload(target, mut win)),
+        let ids: Vec<ui.ImageId> = []
+        loop (i: u64 = 0) {
+            if i >= paths_now.len() {
+                break
+            }
+            let target = paths_now[i].clone()
+            let found: Option<ui.ImageId> = if target.len() == 0 {
+                .Some(ui.ImageId.none())
+            } else {
+                loop (j: u64 = 0) {
+                    if j >= s.thumb_paths.len() || j >= s.thumbs.len() {
+                        break .None
+                    }
+                    if !reused[j] && s.thumb_paths[j] == target && !s.thumbs[j].is_none() {
+                        reused[j] = true
+                        break .Some(s.thumbs[j])
+                    }
+                    continue(j + 1)
+                }
+            }
+            match found {
+                .Some(id) => ids.push(id),
+                .None => ids.push(ui.ImageId.none()),
+            }
+            continue(i + 1)
         }
-        continue(i + 1)
+        loop (i: u64 = 0) {
+            if i >= s.thumbs.len() {
+                break
+            }
+            if !reused[i] && !s.thumbs[i].is_none() {
+                win.release_image(s.thumbs[i])
+            }
+            continue(i + 1)
+        }
+        s.thumb_start = start_now
+        s.thumbs = ids
+        s.thumb_paths = paths_now
+        s.thumb_rev = s.thumb_rev.wrapping_add(1u64)
     }
     loop (i: u64 = 0) {
-        if i >= s.thumbs.len() {
+        if i >= s.thumb_paths.len() || i >= s.thumbs.len() {
             break
         }
-        if !reused[i] && !s.thumbs[i].is_none() {
-            win.release_image(s.thumbs[i])
+        if s.thumb_paths[i].len() > 0 && s.thumbs[i].is_none() {
+            request_img(mut s, req_ch, s.thumb_paths[i].clone(), false)
         }
         continue(i + 1)
     }
-    s.thumb_start = start_now
-    s.thumbs = ids
-    s.thumb_paths = paths_now
-    s.thumb_rev = s.thumb_rev.wrapping_add(1u64)
 }
 
-priv fn sync_tag_art(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+priv fn sync_tag_art(mut s: Model, mut win: ui.Window, req_ch: std.sync.Channel<ImgReq>) needs { ui.WindowHost } {
     if !s.tag_open {
         if !s.tag_art_img.is_none() {
             win.release_image(s.tag_art_img)
@@ -3253,21 +3375,16 @@ priv fn sync_tag_art(mut s: Model, mut win: ui.Window) needs { std.sys.Fs, ui.Wi
         }
         return
     }
-    if s.tag_art_file == s.tag_art_loaded && (!s.tag_art_img.is_none() || s.tag_art_file.len() == 0) {
-        return
-    }
-    if !s.tag_art_img.is_none() {
-        win.release_image(s.tag_art_img)
-        s.tag_art_img = ui.ImageId.none()
-    }
     if s.tag_art_file.len() == 0 {
+        if !s.tag_art_img.is_none() {
+            win.release_image(s.tag_art_img)
+            s.tag_art_img = ui.ImageId.none()
+        }
         s.tag_art_loaded = ""
         return
     }
-    let uploaded = decode_upload(s.tag_art_file, mut win)
-    s.tag_art_img = uploaded
-    if !s.tag_art_img.is_none() {
-        s.tag_art_loaded = s.tag_art_file.clone()
+    if s.tag_art_file != s.tag_art_loaded || s.tag_art_img.is_none() {
+        request_img(mut s, req_ch, s.tag_art_file.clone(), false)
     }
 }
 
@@ -4295,7 +4412,7 @@ priv fn send_eq(s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sy
 }
 
 pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
         std.sys.Process.ignore_sigpipe()
         let s = load_state()
         let sock_path = paths.load().socket_path
@@ -4306,22 +4423,27 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
         r.font(17u8, "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Bold.ttf", 3u8)
         r.font(18u8, "/usr/share/fonts/TTF/CaskaydiaMonoNerdFontPropo-Regular.ttf", 0u8)
         defer r.close()
-        while !r.should_exit() {
-            let want_viz = viz_visible(s)
-            stream = ipc.Stream.ensure_connected(move stream, sock_path.clone(), want_viz)
-            stream = ipc.Stream.set_viz(move stream, want_viz)
-            let (next_stream, batch) = ipc.Stream.drain(move stream)
-            stream = next_stream
-            if batch.count > 0 {
-                if apply_stream_batch(mut s, batch) {
-                    r.invalidate_all()
+        let req_ch = std.sync.Channel.new<ImgReq>(128u64)
+        let res_ch = std.sync.Channel.new<ImgRes>(128u64)
+        scope {
+            let w1 = fork { img_worker_loop(req_ch, res_ch) }
+            let w2 = fork { img_worker_loop(req_ch, res_ch) }
+            while !r.should_exit() {
+                let want_viz = viz_visible(s)
+                stream = ipc.Stream.ensure_connected(move stream, sock_path.clone(), want_viz)
+                stream = ipc.Stream.set_viz(move stream, want_viz)
+                let (next_stream, batch) = ipc.Stream.drain(move stream)
+                stream = next_stream
+                if batch.count > 0 {
+                    if apply_stream_batch(mut s, batch) {
+                        r.invalidate_all()
+                    }
                 }
-            }
-            let keep = r.next(mut s, { st, mut shell =>
-                shell.window(ui.app.MAIN, "Evoplayer", 1180.0, 720.0)
-                shell.every("stream", std.time.millis(if viz_visible(st) { 55 } else { 250 }), Msg.StreamTick)
-                shell.every("refresh", std.time.millis(2000), Msg.Refresh)
-            }, { id, st, mut v =>
+                let keep = r.next(mut s, { st, mut shell =>
+                    shell.window(ui.app.MAIN, "Evoplayer", 1180.0, 720.0)
+                    shell.every("stream", std.time.millis(if st.img_inflight.len() > 0 { 16 } else if viz_visible(st) { 55 } else { 250 }), Msg.StreamTick)
+                    shell.every("refresh", std.time.millis(2000), Msg.Refresh)
+                }, { id, st, mut v =>
                 let _ = id
                 draw(st, mut v)
             }, { mut st, move msg, mut cmds =>
@@ -5369,12 +5491,14 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                 break
             }
             let prev_thumb_rev = s.thumb_rev
-            let prev_cover_path = s.cover_path.clone()
-            let prev_tag_art = s.tag_art_loaded.clone()
+            let img_arrived = false
             let _ = r.with_window(ui.app.MAIN, { mut win =>
-                sync_cover(mut s, mut win)
-                sync_thumbs(mut s, mut win)
-                sync_tag_art(mut s, mut win)
+                if drain_img_results(mut s, mut win, res_ch) {
+                    img_arrived = true
+                }
+                sync_cover(mut s, mut win, req_ch)
+                sync_thumbs(mut s, mut win, req_ch)
+                sync_tag_art(mut s, mut win, req_ch)
                 if s.paste_art {
                     match win.clipboard_read() {
                         .Some(text) => {
@@ -5388,10 +5512,17 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     s.paste_art = false
                 }
             })
-            if s.thumb_rev != prev_thumb_rev || s.cover_path != prev_cover_path || s.tag_art_loaded != prev_tag_art {
+            if img_arrived || s.thumb_rev != prev_thumb_rev {
                 r.invalidate_all()
             }
         }
+            std.sync.Channel.close(req_ch)
+            std.sync.Channel.close(res_ch)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move res_ch)
         0
     }
 }

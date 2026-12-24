@@ -284,4 +284,19 @@ pub struct Model {
     tag_art_file: str,
     tag_art_img: ui.ImageId,
     tag_art_loaded: str,
+    img_inflight: Map<str, bool>,
+}
+
+pub struct ImgReq {
+    pub path: str,
+    pub blur: bool,
+}
+
+pub struct ImgRes {
+    pub path: str,
+    pub blur: bool,
+    pub ok: bool,
+    pub w: u64,
+    pub h: u64,
+    pub pixels: Vec<u8>,
 }

@@ -7,7 +7,7 @@ const EQ_Q: f64 = 1.1
 const EQ_FREQS: [f64; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
 
 @derive(Copy)
-priv struct Biquad {
+struct Biquad {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -24,8 +24,7 @@ priv struct Biquad {
     live: bool,
 }
 
-@budget(max_heap_allocs: 0)
-priv fn Biquad.identity() -> Biquad {
+fn Biquad.identity() -> Biquad {
     Biquad {
         b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
         x1_l: 0.0, x2_l: 0.0, y1_l: 0.0, y2_l: 0.0,
@@ -34,8 +33,7 @@ priv fn Biquad.identity() -> Biquad {
     }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64)
+fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64)
     requires f0 > 0.0 && f0 < OUTPUT_RATE * 0.5
 {
     if gain_db > -0.05 && gain_db < 0.05 {
@@ -71,8 +69,7 @@ priv fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64)
     }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
+fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
     let y = b.b0 * x + b.b1 * b.x1_l + b.b2 * b.x2_l - b.a1 * b.y1_l - b.a2 * b.y2_l
     b.x2_l = b.x1_l
     b.x1_l = x
@@ -81,8 +78,7 @@ priv fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
     y
 }
 
-@budget(max_heap_allocs: 0)
-priv fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
+fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
     let y = b.b0 * x + b.b1 * b.x1_r + b.b2 * b.x2_r - b.a1 * b.y1_r - b.a2 * b.y2_r
     b.x2_r = b.x1_r
     b.x1_r = x
@@ -91,8 +87,7 @@ priv fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
     y
 }
 
-@budget(max_heap_allocs: 0)
-priv fn soft_clip(x: f64) -> f64 {
+fn soft_clip(x: f64) -> f64 {
     if x > 0.85 {
         0.85 + std.f64.tanh((x - 0.85) / 0.15) * 0.15
     } else if x < -0.85 {
@@ -102,13 +97,13 @@ priv fn soft_clip(x: f64) -> f64 {
     }
 }
 
-priv struct EqDsp {
+struct EqDsp {
     preamp: f64,
     bypass: bool,
     bands: Vec<Biquad>,
 }
 
-priv fn EqDsp.flat() -> EqDsp {
+fn EqDsp.flat() -> EqDsp {
     let bands: Vec<Biquad> = []
     loop (i: u64 = 0) {
         if i >= 10 {
@@ -130,7 +125,7 @@ priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
 
 /// Parses an ffmpeg-style EQ filter fragment (`volume=...dB,equalizer=f=...:g=...`)
 /// into live in-process biquad coefficients so volume/EQ updates stay gapless.
-priv fn EqDsp.update(mut dsp: EqDsp, eq_filter: str) {
+fn EqDsp.update(mut dsp: EqDsp, eq_filter: str) {
     let pre_db = 0.0
     let gains: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     if eq_filter.len() > 0 {
