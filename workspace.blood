@@ -1,0 +1,3 @@
+Workspace {
+    members: ["ipc", "paths", "config", "proc", "playback", "library", "jobs", "remote", "daemon", "player", "panel"]
+}

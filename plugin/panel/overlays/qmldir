@@ -1,5 +1,0 @@
-module overlays
-HelpOverlay 1.0 HelpOverlay.qml
-TagEditor 1.0 TagEditor.qml
-EqOverlay 1.0 EqOverlay.qml
-LibraryOverlay 1.0 LibraryOverlay.qml

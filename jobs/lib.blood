@@ -1,0 +1,152 @@
+namespace jobs
+
+/// One background worker. The Blood `_job` binary runs native library jobs.
+linear struct Worker {
+    child: Option<std.sys.IoChild>
+    pub name: str
+    pub status: str
+    pub error: str
+    pub log_path: str
+}
+
+pub fn Worker.idle() -> Worker {
+    Worker { child: .None, name: "", status: "idle", error: "", log_path: "" }
+}
+
+pub fn Worker.snapshot(w: Worker) -> std.json.Value needs { std.sys.Fs } {
+    let o = std.json.object()
+    o.push("status", std.json.Value.Str(w.status.clone()))
+    if w.name.len() > 0 {
+        o.push("name", std.json.Value.Str(w.name.clone()))
+    }
+    if w.error.len() > 0 {
+        o.push("error", std.json.Value.Str(w.error.clone()))
+    }
+    let log = Worker.log_text(w.log_path)
+    if log.len() > 0 {
+        o.push("log", std.json.Value.Str(log))
+    }
+    o.finish()
+}
+
+pub fn Worker.log_text(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return ""
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let lines = text.lines()
+    let start = if lines.len() > 48 { lines.len() - 48 } else { 0 }
+    let out = ""
+    loop (i: u64 = start) {
+        if i >= lines.len() {
+            break out
+        }
+        if out.len() > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+        continue(i + 1)
+    }
+}
+
+pub fn Worker.running(w: Worker) -> bool {
+    w.status == "running"
+}
+
+priv fn spawn_job(bin: str, args: Vec<str>, log_path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "_job")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let stdout = if log_path.len() > 0 {
+        std.sys.Stream.File { path: log_path.clone(), append: false }
+    } else {
+        std.sys.Stream.Null
+    }
+    let stderr = if log_path.len() > 0 {
+        std.sys.Stream.MergeStdout
+    } else {
+        std.sys.Stream.Null
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: stdout,
+        stderr: stderr,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn Worker.start(move w: Worker, bin: str, name: str, args: Vec<str>, log_path: str) -> Worker needs { std.sys.Process } {
+    if w.status == "running" {
+        return w
+    }
+    let Worker { child, name: _, status: _, error: _, log_path: _ } = move w
+    match child {
+        .Some(held) => std.sys.IoChild.abort(move held),
+        .None => {},
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(spawn_job(bin, args, log_path.clone())?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match spawned {
+        .Some(held) => Worker { child: .Some(held), name: name.clone(), status: "running", error: "", log_path: log_path.clone() },
+        .None => Worker { child: .None, name: name.clone(), status: "error", error: "could not start job", log_path: log_path.clone() },
+    }
+}
+
+pub fn Worker.cancel(move w: Worker) -> (Worker, bool) needs { std.sys.Process } {
+    let Worker { child, name, status, error: _, log_path } = move w
+    match child {
+        .Some(held) => {
+            std.sys.IoChild.abort(move held)
+            (Worker { child: .None, name: name, status: "idle", error: "", log_path: log_path }, true)
+        },
+        .None => (Worker { child: .None, name: name, status: status, error: "", log_path: log_path }, false),
+    }
+}
+
+pub fn Worker.tick(move w: Worker) -> Worker needs { std.sys.Process } {
+    let Worker { child, name, status, error, log_path } = move w
+    match child {
+        .None => Worker { child: .None, name: name, status: status, error: error, log_path: log_path },
+        .Some(held) => {
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut held)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            }
+            match waited {
+                .None => Worker { child: .Some(held), name: name, status: "running", error: "", log_path: log_path },
+                .Some(exit) => {
+                    let _ = try {
+                        std.sys.IoChild.close_exit(move held)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => std.sys.Exit.Unknown,
+                    }
+                    let ok = match exit {
+                        .Code { code } => code == 0,
+                        _ => false,
+                    }
+                    if ok {
+                        Worker { child: .None, name: name, status: "done", error: "", log_path: log_path }
+                    } else {
+                        Worker { child: .None, name: name, status: "error", error: "job failed", log_path: log_path }
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fn Worker.close(move w: Worker) needs { std.sys.Process } {
+    let Worker { child, name: _, status: _, error: _, log_path: _ } = move w
+    match child {
+        .Some(held) => std.sys.IoChild.abort(move held),
+        .None => {},
+    }
+}

@@ -1,0 +1,134 @@
+namespace library
+
+/// Encodes integer peaks (0..=255) into a compact comma-separated string for SQLite storage.
+pub fn encode_peaks_csv(peaks: Vec<i64>) -> str {
+    let out = ""
+    loop (i: u64 = 0) {
+        if i >= peaks.len() {
+            break out
+        }
+        if i > 0 {
+            out.push(",")
+        }
+        let v = peaks[i]
+        let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+        std.text.push_i64(mut out, clamped)
+        continue(i + 1)
+    }
+}
+
+/// Decodes a compact comma-separated peak list stored in SQLite.
+pub fn decode_peaks_csv(raw: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if raw.trim().len() == 0 {
+        return out
+    }
+    for part in raw.split(",") {
+        let p = part.trim()
+        if p.len() == 0 {
+            continue
+        }
+        let v = try {
+            std.num.parse_i64(p)?
+        } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 255,
+        }
+        let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+        out.push(clamped)
+    }
+    out
+}
+
+/// Parses peaks from a legacy audiowaveform JSON file (`{"data":[...]}`).
+pub fn parse_waveform_json(text: str) -> Vec<i64> {
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    let out: Vec<i64> = []
+    match parsed.get_view("data") {
+        .Some(list) => {
+            if !list.is_array() {
+                return out
+            }
+            loop (i: u64 = 0) {
+                if i >= list.len() {
+                    break out
+                }
+                let v = match list.at_view(i) {
+                    .Some(item) => item.as_i64() ?? (item.as_f64() ?? 0.0).to_i64(),
+                    .None => 0,
+                }
+                let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+                out.push(clamped)
+                continue(i + 1)
+            }
+        },
+        .None => out,
+    }
+}
+
+/// Stores waveform peaks canonically in SQLite WAL (`waveforms` table).
+pub fn store_waveform_peaks(db_path: str, path: str, peaks: Vec<i64>) needs { std.sys.Fs } {
+    if db_path.len() == 0 || path.len() == 0 || peaks.len() == 0 {
+        return
+    }
+    let _ = try {
+        ensure_schema(db_path.clone())?
+        let (mtime, _) = file_stat(path.clone())
+        let csv = encode_peaks_csv(peaks)
+        exec_sql(
+            db_path,
+            "INSERT INTO waveforms(path,mtime,peaks) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, peaks=excluded.peaks",
+            [
+                bsqlite.OwnedVal.text(path),
+                bsqlite.OwnedVal.Int(mtime),
+                bsqlite.OwnedVal.text(csv),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Loads waveform peaks canonically from SQLite; migrates from `fallback_json` on first hit.
+pub fn load_waveform_peaks(db_path: str, path: str, fallback_json: str) -> Vec<i64> needs { std.sys.Fs } {
+    if db_path.len() > 0 && path.len() > 0 {
+        let from_db: Option<Vec<i64>> = try {
+            let db = open_rw(db_path.clone())?
+            let res: Option<Vec<i64>> = try {
+                let rows = db.query_params("SELECT peaks FROM waveforms WHERE path = ?1 LIMIT 1", [bsqlite.OwnedVal.text(path.clone())])?
+                match rows.get(0) {
+                    .Some(row) => {
+                        let raw = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
+                        let peaks = decode_peaks_csv(raw)
+                        if peaks.len() > 0 { Option.Some(peaks) } else { Option<Vec<i64>>.None }
+                    },
+                    .None => Option<Vec<i64>>.None,
+                }
+            } catch {
+                _ => Option<Vec<i64>>.None,
+            }
+            bsqlite.Database.close(move db)
+            res
+        } catch {
+            _ => Option<Vec<i64>>.None,
+        }
+        match from_db {
+            .Some(peaks) => return peaks,
+            .None => {},
+        }
+    }
+    if fallback_json.len() > 0 {
+        let text = std.sys.Fs.read_text(fallback_json) ?? ""
+        if text.len() > 0 {
+            let peaks = parse_waveform_json(text)
+            if peaks.len() > 0 {
+                if db_path.len() > 0 && path.len() > 0 {
+                    store_waveform_peaks(db_path, path, peaks.clone())
+                }
+                return peaks
+            }
+        }
+    }
+    []
+}

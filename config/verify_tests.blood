@@ -1,0 +1,40 @@
+namespace config
+
+test "property: escape_toml and unquote round-trip arbitrary ASCII including quotes, slashes, and comments" {
+    verify.property(.{ name: "toml_escape_roundtrip", seed: 301u64, trials: 200u64 }) { mut t =>
+        let raw = t.ascii(48u64)
+        let escaped = escape_toml(raw.clone())
+        let quoted = "\"${escaped}\" # trailing comment"
+        unquote(quoted) == raw
+    }
+}
+
+test "property: db_text formats finite tenths and parses back within 0.05 dB" {
+    verify.property(.{ name: "db_text_rounding", seed: 302u64, trials: 200u64 }) { mut t =>
+        let hundredths = t.int_span(-1200, 1200)
+        let val = hundredths.to_f64() / 100.0
+        let text = db_text(val)
+        let back = parse_f64_or(text.clone(), 999.0)
+        let diff = back - val
+        text.len() > 0 && !text.contains("\n") && diff >= -0.0501 && diff <= 0.0501
+    }
+}
+
+test "property: genre_key is idempotent and emits only lowercase ASCII letters and digits" {
+    verify.property(.{ name: "genre_key_normalizes", seed: 303u64, trials: 200u64 }) { mut t =>
+        let raw = t.ascii(40u64)
+        let once = genre_key(raw)
+        let twice = genre_key(once.clone())
+        if once != twice {
+            false
+        } else {
+            loop (i: u64 = 0) {
+                if i >= once.len() { break true }
+                let b = once.byte(i)
+                let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                if !ok { break false }
+                continue(i + 1)
+            }
+        }
+    }
+}

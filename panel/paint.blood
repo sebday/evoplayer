@@ -1,0 +1,369 @@
+namespace panel
+
+fn theme_fg() -> ui.Color {
+    ui.Color.srgb(205, 214, 244, 1.0)
+}
+
+fn theme_bg() -> ui.Color {
+    ui.Color.srgb(30, 30, 46, 1.0)
+}
+
+fn theme_mantle() -> ui.Color {
+    ui.Color.srgb(24, 24, 37, 1.0)
+}
+
+fn theme_accent() -> ui.Color {
+    ui.Color.srgb(137, 180, 250, 1.0)
+}
+
+fn theme_good() -> ui.Color {
+    ui.Color.srgb(166, 227, 161, 1.0)
+}
+
+fn theme_liked() -> ui.Color {
+    ui.Color.srgb(243, 139, 168, 1.0)
+}
+
+fn theme_muted() -> ui.Color {
+    ui.Color.srgb(108, 112, 134, 1.0)
+}
+
+fn theme_faint() -> ui.Color {
+    ui.Color.srgb(205, 214, 244, 0.10)
+}
+
+fn theme_wash() -> ui.Color {
+    ui.Color.srgb(205, 214, 244, 0.12)
+}
+
+fn ui_font(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt: size_pt, scale: size_pt / 13.0, face: 16u8, explicit_face: true }
+}
+
+fn ui_font_bold(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt: size_pt, scale: size_pt / 13.0, face: 17u8, explicit_face: true }
+}
+
+fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn utf8_floor(text: str, at: u64) -> u64 {
+    let i = if at > text.len() { text.len() } else { at }
+    loop {
+        if i == 0 || i == text.len() {
+            break i
+        }
+        // Step back over UTF-8 continuation bytes (10xxxxxx).
+        if (text.byte(i) & 0xC0) != 0x80 {
+            break i
+        }
+        i -= 1
+    }
+}
+
+fn elide_line(mut v: ui.View<Msg>, move text: str, font: ui.Font, max_w: f32) -> str {
+    if text.len() == 0 || max_w <= 0.0 {
+        return text
+    }
+    if v.measure_text(text.clone(), font) <= max_w {
+        return text
+    }
+    let dots = "…"
+    let dots_w = v.measure_text(dots, font)
+    let budget = if max_w > dots_w { max_w - dots_w } else { 0.0 }
+    if budget <= 0.0 {
+        return dots
+    }
+    let lo: u64 = 0
+    let hi: u64 = text.len()
+    let best: u64 = 0
+    loop (steps: u64 = 0) {
+        if lo >= hi || steps >= 32 {
+            break
+        }
+        let mid_raw = lo + (hi - lo + 1) / 2
+        let mid = utf8_floor(text, mid_raw)
+        if mid <= lo {
+            break
+        }
+        if v.measure_text(text[0..mid].clone(), font) <= budget {
+            best = mid
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+        continue(steps + 1)
+    }
+    if best == 0 {
+        return dots
+    }
+    let out = text[0..best].clone()
+    out.push(dots)
+    out
+}
+
+fn icon_stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: width, ink: ink, s0: 0.0, s1: 1.0, tail_feather_px: 0.0, dash_period: 0.0, dash_duty: 1.0, caps: 0, drift: ui.canvas.Drift.Still }
+}
+
+fn paint_prev(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    let st = icon_stroke(ink, 1.8)
+    ctx.line(ui.canvas.Pt.new(8.0, 10.0), ui.canvas.Pt.new(8.0, 24.0), st)
+    ctx.tri_solid(ui.canvas.Pt.new(22.0, 10.0), ui.canvas.Pt.new(22.0, 24.0), ui.canvas.Pt.new(11.0, 17.0), ink, 0)
+}
+
+fn paint_next(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    let st = icon_stroke(ink, 1.8)
+    ctx.tri_solid(ui.canvas.Pt.new(8.0, 10.0), ui.canvas.Pt.new(8.0, 24.0), ui.canvas.Pt.new(19.0, 17.0), ink, 0)
+    ctx.line(ui.canvas.Pt.new(22.0, 10.0), ui.canvas.Pt.new(22.0, 24.0), st)
+}
+
+fn paint_disc(mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, radius: f32, ink: ui.Color) {
+    loop (i: u64 = 0) {
+        if i >= 28 {
+            break
+        }
+        let a0 = i.to_f64() * 6.28318530718 / 28.0
+        let a1 = (i + 1).to_f64() * 6.28318530718 / 28.0
+        ctx.tri_solid(
+            ui.canvas.Pt.new(cx, cy),
+            ui.canvas.Pt.new(cx + (std.f64.cos(a0) * radius.to_f64()).to_f32(), cy + (std.f64.sin(a0) * radius.to_f64()).to_f32()),
+            ui.canvas.Pt.new(cx + (std.f64.cos(a1) * radius.to_f64()).to_f32(), cy + (std.f64.sin(a1) * radius.to_f64()).to_f32()),
+            ink,
+            0,
+        )
+        continue(i + 1)
+    }
+}
+
+fn paint_play(mut ctx: ui.canvas.Ctx, fill: ui.Color, glyph: ui.Color, playing: bool) {
+    paint_disc(mut ctx, 17.0, 17.0, 13.0, fill)
+    if playing {
+        ctx.line(ui.canvas.Pt.new(13.2, 11.2), ui.canvas.Pt.new(13.2, 22.8), icon_stroke(glyph, 2.6))
+        ctx.line(ui.canvas.Pt.new(20.8, 11.2), ui.canvas.Pt.new(20.8, 22.8), icon_stroke(glyph, 2.6))
+    } else {
+        ctx.tri_solid(ui.canvas.Pt.new(13.4, 10.8), ui.canvas.Pt.new(13.4, 23.2), ui.canvas.Pt.new(23.2, 17.0), glyph, 0)
+    }
+}
+
+priv fn wave_peak_max(samples: Vec<i64>) -> f64 {
+    let best: i64 = 32
+    loop (i: u64 = 0) {
+        if i >= samples.len() {
+            break best.to_f64()
+        }
+        if samples[i] > best {
+            best = samples[i]
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn wave_height_at(samples: Vec<i64>, peak_max: f64, frac: f64, height: f32) -> f32 {
+    let n = samples.len()
+    if n == 0 {
+        return 1.0
+    }
+    let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    let src = if n <= 1 { 0 } else { (f * n.to_f64()).to_i64().to_u64() }
+    let idx = if src >= n { n - 1 } else { src }
+    let v = samples[idx].to_f64() / peak_max
+    if v < 0.0 {
+        v = 0.0
+    }
+    if v > 1.0 {
+        v = 1.0
+    }
+    let h = (v * height.to_f64() * 0.48).to_f32()
+    if h < 1.0 { 1.0 } else { h }
+}
+
+fn paint_wave_part(mut ctx: ui.canvas.Ctx, samples: Vec<i64>, progress: f64, width: f32, height: f32, from: f64, to: f64) {
+    let mid = height / 2.0
+    let muted = ui.Color.srgb(108, 112, 134, 0.85)
+    let shade = ui.Color.mix_srgb(theme_bg(), ui.Color.srgb(108, 112, 134, 1.0), 0.35)
+    let n = samples.len()
+    if n > 0 && width > 2.0 && height > 2.0 {
+        let peak_max = wave_peak_max(samples)
+        // Stay safely within pkg/ui's 256-stroke canvas limit (120 * 2 + 2 = 242).
+        let raw_bars = if width / 4.0 < 8.0 { 8 } else { (width / 4.0).to_i64() }
+        let bars = if raw_bars > 120 { 120 } else { raw_bars }
+        let slot = width / bars.to_f32()
+        let bar_w = if slot * 0.70 < 1.0 { 1.0 } else { slot * 0.70 }
+        loop (i: i64 = 0) {
+            if i >= bars {
+                break
+            }
+            let frac = from + (to - from) * (if bars <= 1 { 0.0 } else { i.to_f64() / bars.to_f64() })
+            let h = wave_height_at(samples, peak_max, frac, height)
+            let x = i.to_f32() * slot + bar_w / 2.0
+            ctx.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid), icon_stroke(muted, bar_w))
+            ctx.line(ui.canvas.Pt.new(x, mid), ui.canvas.Pt.new(x, mid + h), icon_stroke(shade, bar_w))
+            continue(i + 1)
+        }
+    }
+    ctx.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(width, mid), ui.canvas.StrokeStyle.plain(theme_fg()))
+    if progress >= from && progress <= to {
+        let local = if to > from { (progress - from) / (to - from) } else { 0.0 }
+        let px = (local * (width.to_f64() - 1.0)).to_f32()
+        ctx.line(ui.canvas.Pt.new(px, 0.0), ui.canvas.Pt.new(px, height), ui.canvas.StrokeStyle.plain(theme_fg()))
+    }
+}
+
+/// Paints a quarter-slice of the 100-bar Quickshell green mirrored CAVA overlay centered on the
+/// waveform baseline, clipped strictly inside the waveform's normalized shape/height.
+fn paint_cava_part(mut ctx: ui.canvas.Ctx, levels: Vec<f64>, samples: Vec<i64>, progress: f64, width: f32, height: f32, from: f64, to: f64) {
+    let mid = height / 2.0
+    let n = levels.len()
+    if n > 0 && width > 2.0 && height > 2.0 {
+        let has_wave = samples.len() > 0
+        let peak_max = if has_wave { wave_peak_max(samples) } else { 255.0 }
+        let start_bar = (from * n.to_f64()).to_i64().to_u64()
+        let end_bar_raw = (to * n.to_f64()).to_i64().to_u64()
+        let end_bar = if end_bar_raw > n { n } else { end_bar_raw }
+        let slice_n = if end_bar > start_bar { end_bar - start_bar } else { 0 }
+        if slice_n > 0 {
+            let slot = width / slice_n.to_f32()
+            let bar_w = if slot * 0.62 < 1.0 { 1.0 } else { slot * 0.62 }
+            let top_col = ui.Color.srgb(166, 227, 161, 0.78)
+            let bot_col = ui.Color.srgb(166, 227, 161, 0.26)
+            loop (i: u64 = 0) {
+                if i >= slice_n {
+                    break
+                }
+                let v = levels[start_bar + i]
+                if v < 0.0 { v = 0.0 }
+                if v > 1.0 { v = 1.0 }
+                let shaped = std.f64.pow(v, 0.85)
+                let raw_h = fmax(1.0, (shaped * height.to_f64() * 0.48).to_f32())
+                let frac = from + (to - from) * ((i.to_f64() + 0.5) / slice_n.to_f64())
+                let h = if has_wave {
+                    fmin(raw_h, wave_height_at(samples, peak_max, frac, height))
+                } else {
+                    raw_h
+                }
+                let x = i.to_f32() * slot + slot / 2.0
+                ctx.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid), icon_stroke(top_col, bar_w))
+                ctx.line(ui.canvas.Pt.new(x, mid), ui.canvas.Pt.new(x, mid + h), icon_stroke(bot_col, bar_w))
+                continue(i + 1)
+            }
+        }
+    }
+    ctx.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(width, mid), ui.canvas.StrokeStyle.plain(theme_fg()))
+    if progress >= from && progress <= to {
+        let local = if to > from { (progress - from) / (to - from) } else { 0.0 }
+        let px = (local * (width.to_f64() - 1.0)).to_f32()
+        ctx.line(ui.canvas.Pt.new(px, 0.0), ui.canvas.Pt.new(px, height), ui.canvas.StrokeStyle.plain(theme_fg()))
+    }
+}
+
+fn paint_wave(mut ctx: ui.canvas.Ctx, samples: Vec<i64>, progress: f64, width: f32, height: f32) {
+    paint_wave_part(mut ctx, samples, progress, width, height, 0.0, 1.0)
+}
+
+fn paint_banner_fade(mut ctx: ui.canvas.Ctx, width: f32, height: f32, from: f64, to: f64) {
+    loop (i: u64 = 0) {
+        if i >= 24 {
+            break
+        }
+        let t = from + (to - from) * (i.to_f64() / 23.0)
+        let alpha = if t < 0.6 {
+            0.86 - (0.86 - 0.62) * (t / 0.6)
+        } else {
+            0.62 - (0.62 - 0.35) * ((t - 0.6) / 0.4)
+        }
+        let x0 = (i.to_f64() * width.to_f64() / 24.0).to_f32()
+        let x1 = ((i + 1).to_f64() * width.to_f64() / 24.0).to_f32()
+        let ink = ui.Color.srgb(30, 30, 46, alpha.to_f32())
+        ctx.tri_solid(ui.canvas.Pt.new(x0, 0.0), ui.canvas.Pt.new(x1, 0.0), ui.canvas.Pt.new(x0, height), ink, 0)
+        ctx.tri_solid(ui.canvas.Pt.new(x1, 0.0), ui.canvas.Pt.new(x1, height), ui.canvas.Pt.new(x0, height), ink, 0)
+        continue(i + 1)
+    }
+}
+
+fn paint_shuffle(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    let st = icon_stroke(ink, 1.6)
+    ctx.line(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(16.0, 12.0), st)
+    ctx.line(ui.canvas.Pt.new(16.0, 12.0), ui.canvas.Pt.new(24.0, 22.0), st)
+    ctx.tri_solid(ui.canvas.Pt.new(24.0, 22.0), ui.canvas.Pt.new(20.5, 21.0), ui.canvas.Pt.new(22.5, 18.2), ink, 0)
+    ctx.line(ui.canvas.Pt.new(8.0, 22.0), ui.canvas.Pt.new(16.0, 22.0), st)
+    ctx.line(ui.canvas.Pt.new(16.0, 22.0), ui.canvas.Pt.new(24.0, 12.0), st)
+    ctx.tri_solid(ui.canvas.Pt.new(24.0, 12.0), ui.canvas.Pt.new(20.5, 13.0), ui.canvas.Pt.new(22.5, 15.8), ink, 0)
+}
+
+fn paint_repeat(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    let st = icon_stroke(ink, 1.6)
+    ctx.arc(ui.canvas.Pt.new(17.0, 17.0), 7.0, 0.8, 5.6, st)
+    ctx.tri_solid(ui.canvas.Pt.new(22.6, 12.2), ui.canvas.Pt.new(19.4, 10.4), ui.canvas.Pt.new(20.2, 14.6), ink, 0)
+}
+
+fn paint_heart(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    paint_heart_sized(mut ctx, ink, 34.0)
+}
+
+priv fn heart_bez(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+priv fn heart_map_x(x: f32, side: f32) -> f32 {
+    let k = side / 34.0
+    let scale = 16.0 / 20.0 * k
+    let ox = side / 2.0 - 10.0 * scale
+    ox + (x - 2.0) * scale
+}
+
+priv fn heart_map_y(y: f32, side: f32) -> f32 {
+    let k = side / 34.0
+    let scale = 16.0 / 20.0 * k
+    let oy = side / 2.0 + 1.3 * k - 9.175 * scale
+    oy + (y - 3.0) * scale
+}
+
+priv fn fill_heart_cubic(mut ctx: ui.canvas.Ctx, side: f32, ink: ui.Color, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) {
+    let fx = heart_map_x(12.0, side)
+    let fy = heart_map_y(11.0, side)
+    let steps: u64 = 10
+    let px = heart_map_x(x0, side)
+    let py = heart_map_y(y0, side)
+    loop (i: u64 = 1) {
+        if i > steps {
+            break
+        }
+        let t = i.to_f32() / steps.to_f32()
+        let nx = heart_map_x(heart_bez(x0, x1, x2, x3, t), side)
+        let ny = heart_map_y(heart_bez(y0, y1, y2, y3, t), side)
+        ctx.tri_solid(ui.canvas.Pt.new(fx, fy), ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(nx, ny), ink, 0)
+        px = nx
+        py = ny
+        continue(i + 1)
+    }
+}
+
+fn paint_heart_sized(mut ctx: ui.canvas.Ctx, ink: ui.Color, side: f32) {
+    fill_heart_cubic(mut ctx, side, ink, 12.0, 21.35, 5.4, 15.36, 2.0, 12.28, 2.0, 8.5)
+    fill_heart_cubic(mut ctx, side, ink, 2.0, 8.5, 2.0, 5.42, 4.42, 3.0, 7.5, 3.0)
+    fill_heart_cubic(mut ctx, side, ink, 7.5, 3.0, 9.24, 3.0, 10.91, 3.81, 12.0, 5.09)
+    fill_heart_cubic(mut ctx, side, ink, 12.0, 5.09, 13.09, 3.81, 14.76, 3.0, 16.5, 3.0)
+    fill_heart_cubic(mut ctx, side, ink, 16.5, 3.0, 19.58, 3.0, 22.0, 5.42, 22.0, 8.5)
+    fill_heart_cubic(mut ctx, side, ink, 22.0, 8.5, 22.0, 12.28, 18.6, 15.36, 12.0, 21.35)
+}
+
+fn paint_gear(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
+    let st = icon_stroke(ink, 1.7)
+    ctx.arc(ui.canvas.Pt.new(17.0, 17.0), 5.2, 0.0, 6.2832, st)
+    ctx.arc(ui.canvas.Pt.new(17.0, 17.0), 2.2, 0.0, 6.2832, st)
+    ctx.line(ui.canvas.Pt.new(17.0, 7.0), ui.canvas.Pt.new(17.0, 10.2), st)
+    ctx.line(ui.canvas.Pt.new(17.0, 23.8), ui.canvas.Pt.new(17.0, 27.0), st)
+    ctx.line(ui.canvas.Pt.new(7.0, 17.0), ui.canvas.Pt.new(10.2, 17.0), st)
+    ctx.line(ui.canvas.Pt.new(23.8, 17.0), ui.canvas.Pt.new(27.0, 17.0), st)
+    ctx.line(ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(12.2, 12.2), st)
+    ctx.line(ui.canvas.Pt.new(21.8, 21.8), ui.canvas.Pt.new(24.0, 24.0), st)
+    ctx.line(ui.canvas.Pt.new(24.0, 10.0), ui.canvas.Pt.new(21.8, 12.2), st)
+    ctx.line(ui.canvas.Pt.new(12.2, 21.8), ui.canvas.Pt.new(10.0, 24.0), st)
+}

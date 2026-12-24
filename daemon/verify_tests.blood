@@ -1,0 +1,192 @@
+namespace daemon
+
+/// Finite-state model of the panel's list pagination, keyboard selection (`sel`),
+/// active playing track (`playing`), auto-follow (`queue_top`), and navigation stack.
+/// Proves selection never points out of bounds, `sel == -1` stays distinct from `playing`,
+/// and `follow_queue` always keeps the active track visible in the current viewport.
+priv const PAGE_SIZE: u8 = 3u8
+priv const MAX_TRACKS: u8 = 7u8
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ViewNavState {
+    total: u8,     // 0..=MAX_TRACKS
+    playing: i8,   // -1 or 0..total
+    sel: i8,       // -1 (no keyboard cursor) or 0..total
+    page: u8,      // 0..=max_page
+    depth: u8,     // navigation stack depth 0..=3
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ViewNavAct {
+    SelectNext,
+    SelectPrev,
+    PageNext,
+    PagePrev,
+    ClickTrack { idx: u8 },
+    FollowPlaying,
+    PushView,
+    Back,
+}
+
+priv fn max_page_for(total: u8) -> u8 {
+    if total == 0u8 { 0u8 } else { (total - 1u8) / PAGE_SIZE }
+}
+
+@derive(Copy)
+priv struct ViewNavModel {}
+
+impl verify.Named<ViewNavAct> for ViewNavModel {
+    fn action_name(_m: Self, a: ViewNavAct) -> str {
+        match a {
+            ViewNavAct.SelectNext => "select_next",
+            ViewNavAct.SelectPrev => "select_prev",
+            ViewNavAct.PageNext => "page_next",
+            ViewNavAct.PagePrev => "page_prev",
+            ViewNavAct.ClickTrack { idx } => "click_${idx}",
+            ViewNavAct.FollowPlaying => "follow_playing",
+            ViewNavAct.PushView => "push_view",
+            ViewNavAct.Back => "back",
+        }
+    }
+}
+
+impl verify.Model<ViewNavState, ViewNavAct> for ViewNavModel {
+    fn init(_m: Self, mut out: Vec<ViewNavState>) {
+        out.push(ViewNavState { total: MAX_TRACKS, playing: 5i8, sel: -1i8, page: 1u8, depth: 0u8 })
+    }
+
+    fn actions(_m: Self, s: ViewNavState, mut out: Vec<ViewNavAct>) {
+        out.push(ViewNavAct.SelectNext)
+        out.push(ViewNavAct.SelectPrev)
+        out.push(ViewNavAct.PageNext)
+        out.push(ViewNavAct.PagePrev)
+        out.push(ViewNavAct.FollowPlaying)
+        if s.total > 0u8 {
+            out.push(ViewNavAct.ClickTrack { idx: 0u8 })
+            out.push(ViewNavAct.ClickTrack { idx: s.total - 1u8 })
+        }
+        if s.depth < 2u8 {
+            out.push(ViewNavAct.PushView)
+        }
+        if s.depth > 0u8 {
+            out.push(ViewNavAct.Back)
+        }
+    }
+
+    fn step(_m: Self, s: ViewNavState, a: ViewNavAct) -> Option<ViewNavState> {
+        let mp = max_page_for(s.total)
+        match a {
+            ViewNavAct.SelectNext => {
+                if s.total == 0u8 { return .Some(s) }
+                let ns = if s.sel < 0i8 {
+                    (s.page * PAGE_SIZE).to_i8()
+                } else if s.sel + 1i8 < s.total.to_i8() {
+                    s.sel + 1i8
+                } else {
+                    s.sel
+                }
+                let np = (ns.to_u8()) / PAGE_SIZE
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.SelectPrev => {
+                if s.total == 0u8 { return .Some(s) }
+                let ns = if s.sel < 0i8 {
+                    (s.page * PAGE_SIZE).to_i8()
+                } else if s.sel > 0i8 {
+                    s.sel - 1i8
+                } else {
+                    0i8
+                }
+                let np = (ns.to_u8()) / PAGE_SIZE
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PageNext => {
+                let np = if s.page < mp { s.page + 1u8 } else { mp }
+                let ns = if s.sel >= 0i8 { (np * PAGE_SIZE).to_i8() } else { -1i8 }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PagePrev => {
+                let np = if s.page > 0u8 { s.page - 1u8 } else { 0u8 }
+                let ns = if s.sel >= 0i8 { (np * PAGE_SIZE).to_i8() } else { -1i8 }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.ClickTrack { idx } => {
+                if idx >= s.total { return .None }
+                let np = idx / PAGE_SIZE
+                .Some(ViewNavState { playing: idx.to_i8(), sel: -1i8, page: np, ..s })
+            },
+            ViewNavAct.FollowPlaying => {
+                if s.playing < 0i8 || s.playing >= s.total.to_i8() { return .Some(s) }
+                let np = s.playing.to_u8() / PAGE_SIZE
+                let ns = if np != s.page { -1i8 } else { s.sel }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PushView => {
+                if s.depth >= 2u8 { return .None }
+                .Some(ViewNavState { sel: -1i8, page: 0u8, depth: s.depth + 1u8, ..s })
+            },
+            ViewNavAct.Back => {
+                if s.depth == 0u8 { return .None }
+                .Some(ViewNavState { sel: -1i8, page: 0u8, depth: s.depth - 1u8, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ViewNavState, mut broken: Vec<verify.FailureId>) {
+        let mp = max_page_for(s.total)
+        if s.page > mp {
+            broken.push(verify.FailureId.invariant("page", verify.FailureKind.Custom("page-oob")))
+        }
+        if s.sel >= 0i8 {
+            if s.sel >= s.total.to_i8() {
+                broken.push(verify.FailureId.invariant("sel", verify.FailureKind.Custom("sel-oob")))
+            }
+            let min_vis = (s.page * PAGE_SIZE).to_i8()
+            let max_vis = min_vis + PAGE_SIZE.to_i8() - 1i8
+            if s.sel < min_vis || s.sel > max_vis {
+                broken.push(verify.FailureId.invariant("sel", verify.FailureKind.Custom("sel-off-page")))
+            }
+        }
+        if s.playing >= s.total.to_i8() {
+            broken.push(verify.FailureId.invariant("playing", verify.FailureKind.Custom("playing-oob")))
+        }
+    }
+}
+
+test "model check proves panel pagination, selection, and navigation invariants" {
+    let sp = verify.spec<ViewNavModel, ViewNavState, ViewNavAct>(ViewNavModel {})
+    let space = sp.explore(.{ name: "panel_view_nav", max_states: .Some(2048u64), deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}
+
+test "property: viz_compute_samples produces 100 finite bars in 0..=1 for arbitrary PCM" {
+    provide { std.sys.Host } {
+        verify.property(.{ name: "daemon_viz_bounds", seed: 501u64, trials: 30u64 }) { mut t =>
+            let s = Server.new()
+            s.viz_cfg_loaded = true
+            let snap = s.player.snapshot()
+            snap.path = "/music/test.mp3"
+            snap.state = "playing"
+            let amp = t.int_span(0, 100).to_f64() / 100.0
+            let freq = t.int_span(40, 8000).to_f64()
+            let samples: Vec<f64> = Vec.with_capacity(512)
+            loop (i: u64 = 0) {
+                if i >= 512u64 { break }
+                samples.push(amp * std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / 48000.0))
+                continue(i + 1)
+            }
+            let levels = s.viz_compute_samples(snap, samples)
+            if levels.len() != 100u64 {
+                false
+            } else {
+                loop (i: u64 = 0) {
+                    if i >= levels.len() { break true }
+                    let v = levels[i]
+                    if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 { break false }
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+}

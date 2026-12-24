@@ -1,0 +1,9 @@
+Package {
+    name: "remote"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "proc", source: .Path { path: "../proc" } }
+        Dep { name: "config", source: .Path { path: "../config" } }
+        Dep { name: "library", source: .Path { path: "../library" }, caps: [.Clock, .Fs, .Stdio, .Process] }
+    ]
+}

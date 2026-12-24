@@ -1,0 +1,4336 @@
+namespace player
+
+pub const VERSION: str = "0.0.0-blood"
+
+priv fn usage() -> str {
+    "usage: evoplayer-blood <serve|start|restart|daemon stop|status|toggle|next|prev|stop|close|open|seek|load|like|favorite|library|playlist|job|download|likes|discover|queue|volume|shuffle|repeat|current|tags|config|viz|eq|find|meta|browse|genres|tracks|cache|stats|scrobble|playback|warm|soundcloud|art|sort|history|jsonlog|lastfm|placement|vinyl|version>"
+}
+
+priv fn say_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn run_local(env: paths.Env, cmd: str, args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if cmd == "tags" {
+        if args.len() >= 3 && args[1] == "sanitize" {
+            std.sys.Stdio.write_out("${one_line(library.sanitize_filename_part(args[2]))}")?
+            return .Some(0)
+        }
+        if args.len() >= 3 && args[1] == "slugify" {
+            std.sys.Stdio.write_out("${library.slugify(args[2])}")?
+            return .Some(0)
+        }
+        if args.len() >= 3 && args[1] == "read" {
+            std.sys.Stdio.write_out("${library.probe_tags(args[2]).encode()}\n")?
+            return .Some(0)
+        }
+        if args.len() >= 3 && args[1] == "standardize" {
+            return .Some(print_standardize(env, args[2])?)
+        }
+        say_err("usage: evoplayer-blood tags read|standardize|sanitize|slugify <path-or-string>")
+        return .Some(1)
+    }
+    if cmd == "config" {
+        if args.len() >= 2 && args[1] == "get" {
+            return .Some(print_config_get(env, args)?)
+        }
+        if args.len() >= 2 && args[1] == "toml-get" {
+            if args.len() < 4 {
+                std.sys.Stdio.eprintln("usage: evoplayer-blood config toml-get <section> <key> [default]")
+                return .Some(1)
+            }
+            let value = config.get(env.music_config, args[2], args[3], if args.len() >= 5 { args[4].clone() } else { "" })
+            std.sys.Stdio.write_out("$value")?
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "set" {
+            return .Some(print_config_set(env, args)?)
+        }
+        if args.len() >= 2 && args[1] == "toml-set" {
+            if args.len() >= 5 {
+                let _ = config.set(env.music_config, args[2], args[3], args[4])?
+                return .Some(0)
+            }
+        }
+        if args.len() >= 2 && args[1] == "toml-json" {
+            std.sys.Stdio.write_out("${config.json_view(env.music_config, env.music_root, oauth_source()).encode()}\n")?
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "toml-prune-derived" {
+            config.prune_derived(env.music_config)?
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "read-root" {
+            let paths: Vec<str> = [env.music_config.clone()]
+            std.sys.Stdio.write_out("${config.read_root(paths)}")?
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "skip-dirs" {
+            let dirs = config.skip_dirs(env.music_config)
+            loop (i: u64 = 0) {
+                if i >= dirs.len() {
+                    break
+                }
+                std.sys.Stdio.write_out("${dirs[i]}\n")?
+                continue(i + 1)
+            }
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "pick" {
+            let start = env.music_root.clone()
+            let picked = try {
+                proc.capture("zenity", ["--file-selection", "--directory", "--title=Select music library", "--filename=$start/"], 4096)?
+            } catch {
+                _ => "",
+            }
+            if picked.trim().len() == 0 {
+                return .Some(0)
+            }
+            let _ = config.set(env.music_config, "paths", "root", picked.trim())?
+            std.sys.Stdio.write_out("${config.json_view(env.music_config, picked.trim(), oauth_source()).encode()}\n")?
+            return .Some(0)
+        }
+        say_err("usage: evoplayer-blood config get|set|toml-get|toml-set|toml-json|toml-prune-derived|read-root|skip-dirs|pick")
+        return .Some(1)
+    }
+    if cmd == "browse" || (cmd == "library" && args.len() >= 2 && (args[1] == "browse" || args[1] == "stats")) {
+        if cmd == "browse" || args[1] == "browse" {
+            let start: u64 = if cmd == "browse" { 1 } else { 2 }
+            return .Some(print_browse(env, args, start)?)
+        }
+        std.sys.Stdio.write_out("${library.stats_json(env.music_root, env.library_db).encode()}\n")?
+        return .Some(0)
+    }
+    if cmd == "genres" || (cmd == "library" && args.len() >= 2 && args[1] == "genres") {
+        let rows = library.folder_genres(env.music_root, env.library_db)
+        if has_flag(args, "--json") {
+            std.sys.Stdio.write_out("${library.folder_genres_json(env.music_root, env.library_db).encode()}\n")?
+        } else {
+            loop (i: u64 = 0) {
+                if i >= rows.len() {
+                    break
+                }
+                std.sys.Stdio.write_out("${rows[i].0}\n")?
+                continue(i + 1)
+            }
+        }
+        return .Some(0)
+    }
+    if cmd == "tracks" || (cmd == "library" && args.len() >= 2 && args[1] == "tracks") {
+        let genre = if cmd == "tracks" {
+            if args.len() >= 2 && !args[1].starts_with("-") { args[1].clone() } else { "" }
+        } else if args.len() >= 3 && !args[2].starts_with("-") {
+            args[2].clone()
+        } else {
+            ""
+        }
+        if genre.len() == 0 {
+            say_err("usage: evoplayer-blood tracks <genre>")
+            return .Some(1)
+        }
+        let tracks = library.folder_tracks(env.music_root, env.library_db, genre)
+        if has_flag(args, "--json") {
+            std.sys.Stdio.write_out("${library.tracks_cli_json(tracks).encode()}\n")?
+        } else {
+            loop (i: u64 = 0) {
+                if i >= tracks.len() {
+                    break
+                }
+                std.sys.Stdio.write_out("${tracks[i].path}\n")?
+                continue(i + 1)
+            }
+        }
+        return .Some(0)
+    }
+    if cmd == "stats" {
+        std.sys.Stdio.write_out("${library.stats_json(env.music_root, env.library_db).encode()}\n")?
+        return .Some(0)
+    }
+    if cmd == "library" && args.len() >= 2 && args[1] == "incoming" {
+        if args.len() >= 3 && args[2] == "review" {
+            let path = remote.incoming_review(env.music_config, env.music_root, env.incoming_dir)?
+            std.sys.Stdio.write_out("wrote $path\n")?
+            return .Some(0)
+        }
+        if args.len() >= 3 && args[2] == "apply" {
+            let dry = has_flag(args, "--dry-run")
+            let (tagged, skipped) = remote.incoming_apply(env.music_config, env.music_root, env.incoming_dir, dry)?
+            std.sys.Stdio.eprintln("evoplayer-blood: tagged $tagged, skipped $skipped")
+            return .Some(0)
+        }
+        say_err("usage: evoplayer-blood library incoming <review|apply> [--dry-run]")
+        return .Some(1)
+    }
+    if cmd == "art" {
+        if args.len() >= 2 && args[1] == "set" {
+            let (clean, extra, scope, json_out) = split_art_flags(args, 2)
+            let path = nth_non_flag_vec(clean, 0)
+            let image = nth_non_flag_vec(clean, 1)
+            if path.len() == 0 || image.len() == 0 {
+                say_err("usage: evoplayer-blood art set <track> <image> [--album] [--with <path>] [--json]")
+                return .Some(1)
+            }
+            let paths = art_target_paths(path.clone(), extra.clone(), scope.clone())
+            let art = install_art_paths(env, paths.clone(), image, false)?
+            if json_out {
+                let report_scope = if extra.len() > 0 { "tracks" } else { scope.clone() }
+                std.sys.Stdio.write_out("${art_result_json(env, art, path, report_scope, paths).encode()}\n")?
+            } else {
+                std.sys.Stdio.write_out("$art\n")?
+            }
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "apply" {
+            let (clean, extra, scope, json_out) = split_art_flags(args, 2)
+            let path = nth_non_flag_vec(clean, 0)
+            let url = nth_non_flag_vec(clean, 1)
+            if path.len() == 0 || url.len() == 0 {
+                say_err("usage: evoplayer-blood art apply <track> <url> [--album] [--with <path>] [--json]")
+                return .Some(1)
+            }
+            let paths = art_target_paths(path.clone(), extra.clone(), scope.clone())
+            let art = install_art_paths(env, paths.clone(), url, true)?
+            if json_out {
+                let report_scope = if extra.len() > 0 { "tracks" } else { scope.clone() }
+                std.sys.Stdio.write_out("${art_result_json(env, art, path, report_scope, paths).encode()}\n")?
+            } else {
+                std.sys.Stdio.write_out("$art\n")?
+            }
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "clear" {
+            let path = nth_non_flag(args, 2, 0)
+            if path.len() == 0 {
+                say_err("usage: evoplayer-blood art clear <track> [--json]")
+                return .Some(1)
+            }
+            library.clear_art(env.library_db, env.cache_dir, env.music_root, path.clone())?
+            if has_flag(args, "--json") {
+                let o = std.json.object()
+                o.push("ok", std.json.Value.Bool(true))
+                o.push("path", std.json.Value.Str(path))
+                std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+            } else {
+                std.sys.Stdio.write_out("cleared $path\n")?
+            }
+            return .Some(0)
+        }
+        if args.len() >= 3 && args[1] == "notify-cache" {
+            let art = library.notify_display_art(env.library_db, env.cache_dir, env.music_root, args[2])?
+            std.sys.Stdio.write_out("$art\n")?
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "maintain" {
+            return .None
+        }
+        say_err("usage: evoplayer-blood art set|apply|clear|maintain|notify-cache")
+        return .Some(1)
+    }
+    if cmd == "sort" {
+        let folder = first_non_flag_from(args, 1)
+        if folder.len() == 0 {
+            say_err("usage: evoplayer-blood sort <folder> [--json]")
+            return .Some(1)
+        }
+        let rel = strip_music_root(env.music_root, folder)
+        let result = library.sort_folder(env.library_db, env.state_dir, env.cache_dir, env.music_root, rel.clone())?
+        rewrite_moved_paths(env, result.clone())?
+        if has_flag(args, "--json") {
+            std.sys.Stdio.write_out("${result.encode()}\n")?
+        } else {
+            let moved = match result.get_view("moved") {
+                .Some(v) => v.as_i64() ?? 0,
+                .None => 0,
+            }
+            let failed = match result.get_view("failed") {
+                .Some(v) => v.as_i64() ?? 0,
+                .None => 0,
+            }
+            let printed = match result.get_view("folder") {
+                .Some(v) => v.as_str() ?? rel.clone(),
+                .None => rel.clone(),
+            }
+            std.sys.Stdio.write_out("sorted $printed: moved $moved, failed $failed\n")?
+            if failed > 0 {
+                return .Some(1)
+            }
+        }
+        return .Some(0)
+    }
+    if cmd == "vinyl" {
+        if args.len() < 2 || args[1] != "by-label" {
+            say_err("usage: evoplayer-blood vinyl by-label [root] [--execute]")
+            return .Some(1)
+        }
+        return .Some(print_vinyl(args)?)
+    }
+    if cmd == "jsonlog" {
+        if args.len() >= 4 && args[1] == "scrobble-recent" {
+            let limit = try { std.num.parse_i64(args[3])? } catch { _ => 12 }
+            std.sys.Stdio.write_out("${library.jsonlog_recent(args[2], limit).encode()}\n")?
+            return .Some(0)
+        }
+        if args.len() >= 5 && args[1] == "queue-up-next" {
+            let limit = try { std.num.parse_i64(args[4])? } catch { _ => 8 }
+            std.sys.Stdio.write_out("${library.jsonlog_up_next(args[2], args[3], limit).encode()}\n")?
+            return .Some(0)
+        }
+        say_err("usage: evoplayer-blood jsonlog scrobble-recent|queue-up-next")
+        return .Some(1)
+    }
+    if cmd == "placement" {
+        return .Some(print_placement(env, args)?)
+    }
+    if cmd == "history" {
+        if args.len() >= 2 && args[1] == "report" {
+            let week = flag_value(args, "--week")
+            let limit = try { std.num.parse_i64(flag_value(args, "--limit"))? } catch { _ => 12 }
+            let report = remote.history_report(std.path.join(env.cache_dir, "history"), std.path.join(env.state_dir, "scrobble.jsonl"), week, limit)
+            if has_flag(args, "--json") {
+                std.sys.Stdio.write_out("${report.encode()}\n")?
+            } else {
+                let totals = report.get("totals") ?? std.json.Value.Null
+                let scrobbles = match totals.get_view("scrobbles") {
+                    .Some(v) => v.as_i64() ?? 0,
+                    .None => 0,
+                }
+                let artists = match totals.get_view("artists") {
+                    .Some(v) => v.as_i64() ?? 0,
+                    .None => 0,
+                }
+                std.sys.Stdio.write_out("scrobbles: $scrobbles artists: $artists\n")?
+            }
+            return .Some(0)
+        }
+        say_err("usage: evoplayer-blood history report")
+        return .Some(1)
+    }
+    if cmd == "lastfm" {
+        if args.len() >= 2 && args[1] == "recording-mbid" {
+            if args.len() < 4 {
+                say_err("usage: evoplayer-blood lastfm recording-mbid <artist> <title> [album]")
+                return .Some(1)
+            }
+            return .Some(print_recording_mbid(args)?)
+        }
+        say_err("usage: evoplayer-blood lastfm recording-mbid <artist> <title> [album]")
+        return .Some(1)
+    }
+    if cmd == "soundcloud" {
+        if args.len() >= 2 && args[1] == "search" {
+            return .Some(print_soundcloud_search(env, args)?)
+        }
+        if args.len() >= 2 && args[1] == "refresh-art" {
+            let limit = try { std.num.parse_i64(flag_value(args, "--limit"))? } catch { _ => 0 }
+            let (queued, updated, failed) = remote.refresh_dump_art(env.library_db, env.cache_dir, env.music_root, limit)
+            std.sys.Stdio.write_out("queued $queued, updated $updated, cleared 0, failed $failed\n")?
+            return .Some(0)
+        }
+        say_err("usage: evoplayer-blood soundcloud search|refresh-art")
+        return .Some(1)
+    }
+    if cmd == "scrobble" {
+        if args.len() >= 2 && args[1] == "auth" {
+            let url = remote.lastfm_auth_url()
+            if url.len() == 0 {
+                say_err("evoplayer-blood: set LASTFM_API_KEY and LASTFM_API_SECRET in pass")
+                return .Some(1)
+            }
+            std.sys.Stdio.write_out("open: $url\n")?
+            std.sys.Stdio.write_out("after approving, copy the token from the redirect URL and run:\n")?
+            std.sys.Stdio.write_out("  evoplayer-blood scrobble token <token>\n")?
+            let _ = try {
+                proc.run("xdg-open", [url])?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            return .Some(0)
+        }
+        if args.len() >= 3 && args[1] == "token" {
+            let session = remote.lastfm_session(args[2])
+            if session.len() == 0 {
+                say_err("evoplayer-blood: last.fm auth failed")
+                return .Some(1)
+            }
+            std.sys.Stdio.write_out("evoplayer-blood: session key: $session\n")?
+            return .Some(0)
+        }
+        if args.len() >= 2 && args[1] == "recent" {
+            return .Some(print_scrobble_recent(env, args)?)
+        }
+        if args.len() >= 2 && args[1] == "touch" {
+            return .None
+        }
+        return .None
+    }
+    if cmd == "warm" && has_flag(args, "--all") {
+        let folder = ""
+        loop (i: u64 = 1) {
+            if i >= args.len() {
+                break
+            }
+            if !args[i].starts_with("-") {
+                folder = args[i].clone()
+                break
+            }
+            continue(i + 1)
+        }
+        let dir = if folder.len() == 0 { env.music_root.clone() } else { std.path.join(env.music_root, folder) }
+        let files = library.list_audio(dir)
+        let with_art: i64 = 0
+        let art_built: i64 = 0
+        loop (i: u64 = 0) {
+            if i >= files.len() {
+                break
+            }
+            let existing = library.resolve_art(env.cache_dir, env.music_root, files[i], "")
+            let art = library.ensure_art(env.library_db, env.cache_dir, env.music_root, files[i])
+            if art.len() > 0 {
+                let _ = library.ensure_thumb(env.cache_dir, art)
+                with_art += 1
+                if existing.len() == 0 {
+                    art_built += 1
+                }
+            }
+            continue(i + 1)
+        }
+        if has_flag(args, "--json") {
+            let o = std.json.object()
+            o.push("total", std.json.Value.from_u64(files.len()))
+            o.push("with_art", std.json.Value.from_i64(with_art))
+            o.push("art_built", std.json.Value.from_i64(art_built))
+            o.push("folder", std.json.Value.Str(folder))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        } else {
+            std.sys.Stdio.eprintln("evoplayer-blood: warmed ${files.len()} track(s), $with_art with art ($art_built built)")
+        }
+        return .Some(0)
+    }
+    if cmd == "warm" && has_flag(args, "--batch") {
+        let warmed: i64 = 0
+        let encoded = "["
+        loop (i: u64 = 1) {
+            if i >= args.len() {
+                break
+            }
+            if !args[i].starts_with("-") {
+                if warmed > 0 {
+                    encoded.push(",")
+                }
+                encoded.push(warm_result_json(env, args[i]).encode())
+                warmed += 1
+            }
+            continue(i + 1)
+        }
+        encoded.push("]")
+        if has_flag(args, "--json") {
+            std.sys.Stdio.write_out("$encoded\n")?
+        } else {
+            std.sys.Stdio.write_out("warmed $warmed tracks\n")?
+        }
+        return .Some(0)
+    }
+    if cmd == "cache" {
+        return .Some(print_cache(env, args, 1)?)
+    }
+    if cmd == "like" || cmd == "favorite" {
+        return .Some(print_like(env, args)?)
+    }
+    if cmd == "playlist" {
+        return playlist_local(env, args)?
+    }
+    if cmd == "current" && args.len() >= 2 && args[1] == "save" {
+        let given: u64 = 0
+        let paths: Vec<str> = []
+        loop (i: u64 = 2) {
+            if i >= args.len() {
+                break
+            }
+            if !args[i].starts_with("-") {
+                given += 1
+                if is_supported_path(args[i].clone()) {
+                    paths.push(args[i].clone())
+                }
+            }
+            continue(i + 1)
+        }
+        if given == 0 {
+            say_err("usage: evoplayer-blood current save <path> [...]")
+            return .Some(1)
+        }
+        library.write_m3u(std.path.join(env.state_dir, "current-blood.m3u"), paths)?
+        return .Some(0)
+    }
+    if cmd == "current" && args.len() >= 2 && args[1] == "clear" {
+        library.write_m3u(std.path.join(env.state_dir, "current-blood.m3u"), [])?
+        return .Some(0)
+    }
+    .None
+}
+
+priv fn first_non_flag(args: Vec<str>) -> str {
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break ""
+        }
+        if args[i] == "--genre" || args[i] == "--folder" || args[i] == "--limit" || args[i] == "--offset" {
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") {
+            break args[i].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break false
+        }
+        if args[i] == flag {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> str {
+    loop (i: u64 = 0) {
+        if i + 1 >= args.len() {
+            break ""
+        }
+        if args[i] == flag {
+            break args[i + 1].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn one_line(raw: str) -> str {
+    raw.replace("\n", " ").replace("\r", " ").trim()
+}
+
+priv fn nth_non_flag(args: Vec<str>, start: u64, n: u64) -> str {
+    let seen: u64 = 0
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break ""
+        }
+        if !args[i].starts_with("-") {
+            if seen == n {
+                break args[i].clone()
+            }
+            seen += 1
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn like_path(args: Vec<str>) -> str {
+    loop (i: u64 = 1) {
+        if i >= args.len() {
+            break ""
+        }
+        if args[i] == "--json" || args[i] == "like" || args[i] == "favorite" || args[i] == "toggle" {
+            continue(i + 1)
+        }
+        if !args[i].starts_with("-") {
+            break args[i].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn print_like(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let given = like_path(args)
+    if given.len() == 0 {
+        say_err("usage: evoplayer-blood like <path> [--json]")
+        return 1
+    }
+    let path = try {
+        std.sys.Fs.resolve(given.clone())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => given.clone(),
+    }
+    if !file_or_missing(path.clone()) {
+        say_err("not a file: $path")
+        return 1
+    }
+    let genre = try {
+        library.meta_or_file(env.library_db, env.likes_file, path.clone())?.genre.clone()
+    } catch {
+        _ => "",
+    }
+    let liked = try {
+        library.like_toggle(env.library_db, env.likes_file, path.clone())?
+    } catch {
+        library.Missing { path: _ } => {
+            say_err("not a file: $path")
+            return 1
+        },
+        _ => {
+            say_err("like toggle failed")
+            return 1
+        },
+    }
+    library.rewrite_like_lists(env.library_db, env.likes_file, env.playlist_dir, genre)
+    if has_flag(args, "--json") {
+        let o = std.json.object()
+        o.push("path", std.json.Value.Str(path.clone()))
+        o.push("liked", std.json.Value.Bool(liked))
+        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out(if liked { "liked\n" } else { "unliked\n" })?
+    0
+}
+
+priv fn slice_from(s: str, start: u64) -> str {
+    if start >= s.len() {
+        return ""
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn is_http_url(raw: str) -> bool {
+    let s = raw.trim()
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+priv fn url_after_scheme(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("https://") {
+        return slice_from(s, 8)
+    }
+    if s.starts_with("http://") {
+        return slice_from(s, 7)
+    }
+    ""
+}
+
+priv fn url_host(raw: str) -> str {
+    let rest = url_after_scheme(raw)
+    let end = loop (i: u64 = 0) {
+        if i >= rest.len() {
+            break i
+        }
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            break i
+        }
+        continue(i + 1)
+    }
+    let lower = std.text.lower(rest[0..end])
+    if lower.starts_with("www.") {
+        return slice_from(lower, 4)
+    }
+    lower
+}
+
+priv fn url_path(raw: str) -> str {
+    let rest = url_after_scheme(raw)
+    let start: u64 = 0
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= rest.len() {
+            break
+        }
+        let b = rest.byte(i)
+        if b == '/' {
+            start = i
+            found = true
+            break
+        }
+        if b == '?' || b == '#' {
+            return ""
+        }
+        continue(i + 1)
+    }
+    if !found || start >= rest.len() {
+        return ""
+    }
+    let end = loop (i: u64 = start) {
+        if i >= rest.len() {
+            break i
+        }
+        let b = rest.byte(i)
+        if b == '?' || b == '#' {
+            break i
+        }
+        continue(i + 1)
+    }
+    rest[start..end].trim()
+}
+
+priv fn url_query_value(raw: str, key: str) -> str {
+    let marker = "$key="
+    let at = try {
+        raw.find(marker)?
+    } catch {
+        std.NotFound {} => raw.len(),
+    }
+    if at >= raw.len() {
+        return ""
+    }
+    if at > 0 {
+        let prev = raw.byte(at - 1)
+        if prev != '?' && prev != '&' {
+            return ""
+        }
+    }
+    let start = at + marker.len()
+    let end = loop (i: u64 = start) {
+        if i >= raw.len() {
+            break i
+        }
+        let b = raw.byte(i)
+        if b == '&' || b == '#' {
+            break i
+        }
+        continue(i + 1)
+    }
+    raw[start..end].trim()
+}
+
+priv fn path_trimmed(path: str) -> str {
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= path.len() {
+            break
+        }
+        if path.byte(i) != '/' {
+            start = i
+            break
+        }
+        start = i + 1
+        continue(i + 1)
+    }
+    let end = path.len()
+    loop (i: u64 = path.len()) {
+        if i == 0 {
+            break
+        }
+        if path.byte(i - 1) != '/' {
+            end = i
+            break
+        }
+        end = i - 1
+        continue(i - 1)
+    }
+    if start >= end {
+        return ""
+    }
+    path[start..end].clone()
+}
+
+priv fn supported_download_url(raw: str) -> bool {
+    let url = raw.trim()
+    if !is_http_url(url) {
+        return false
+    }
+    let host = url_host(url)
+    if host == "youtu.be" {
+        return remote.youtube_id(url).len() > 0
+    }
+    if host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" {
+        if remote.youtube_id(url).len() > 0 {
+            return true
+        }
+        return url_query_value(url, "list").len() > 0
+    }
+    if host == "on.soundcloud.com" || host == "soundcloud.com" || host == "m.soundcloud.com" {
+        return path_trimmed(url_path(url)).len() > 0
+    }
+    false
+}
+
+priv fn first_http_url(args: Vec<str>, start: u64) -> str {
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break ""
+        }
+        if args[i] == "--no-import" || args[i] == "--import" {
+            continue(i + 1)
+        }
+        let trimmed = args[i].trim()
+        if is_http_url(trimmed) {
+            break trimmed
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn plan_download(args: Vec<str>, start: u64) -> (str, str) {
+    if start < args.len() && std.text.lower(args[start].clone()) == "url" {
+        return ("usage", "")
+    }
+    let url = first_http_url(args, start)
+    if url.len() > 0 {
+        if !supported_download_url(url.clone()) {
+            return ("unsupported", url)
+        }
+        return ("url", url)
+    }
+    if start >= args.len() || has_flag(args, "--import") {
+        return ("likes", "")
+    }
+    ("usage", "")
+}
+
+priv fn art_cache_jpg(env: paths.Env, key: str) -> str {
+    let name = key.clone()
+    name.push(".jpg")
+    std.path.join(std.path.join(env.cache_dir, "art"), name)
+}
+
+priv fn art_folder_cache_path(env: paths.Env, track_path: str) -> str {
+    let parent = try {
+        std.path.parent(track_path.clone())?
+    } catch {
+        std.NotFound {} => "",
+    }
+    if parent.len() == 0 || parent == env.music_root {
+        return art_cache_jpg(env, library.cache_key(env.music_root, track_path))
+    }
+    art_cache_jpg(env, library.cache_key(env.music_root, parent))
+}
+
+priv fn art_content_cache_path(art: str) -> str needs { std.sys.Process } {
+    if art.len() == 0 {
+        return ""
+    }
+    let out = try {
+        proc.capture("sha256sum", ["--", art.clone()], 256)?
+    } catch {
+        _ => "",
+    }
+    let parts = out.trim().split(" ")
+    if parts.len() == 0 || parts[0].len() == 0 {
+        return ""
+    }
+    let dir = try {
+        std.path.parent(art)?
+    } catch {
+        std.NotFound {} => "",
+    }
+    if dir.len() == 0 {
+        return ""
+    }
+    let name = parts[0].clone()
+    name.push(".jpg")
+    std.path.join(dir, name)
+}
+
+priv fn art_result_json(env: paths.Env, art: str, track: str, scope: str, paths: Vec<str>) -> std.json.Value needs { std.sys.Process } {
+    let o = std.json.object()
+    o.push("art", std.json.Value.Str(art.clone()))
+    o.push("track", std.json.Value.Str(track.clone()))
+    let folder = art_folder_cache_path(env, track.clone())
+    if folder.len() > 0 && art == folder {
+        o.push("folder", std.json.Value.Str(folder))
+    }
+    let content = art_content_cache_path(art.clone())
+    if content.len() > 0 {
+        o.push("content", std.json.Value.Str(content))
+    }
+    o.push("scope", std.json.Value.Str(scope.clone()))
+    let encoded = "["
+    loop (i: u64 = 0) {
+        if i >= paths.len() {
+            break
+        }
+        if i > 0 {
+            encoded.push(",")
+        }
+        encoded.push(std.json.Value.Str(paths[i].clone()).encode())
+        continue(i + 1)
+    }
+    encoded.push("]")
+    o.push("paths", std.json.Value.parse(encoded) ?? std.json.Value.Null)
+    o.finish()
+}
+
+priv fn first_non_flag_from(args: Vec<str>, start: u64) -> str {
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break ""
+        }
+        if !args[i].starts_with("-") {
+            break args[i].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn nth_non_flag_vec(args: Vec<str>, n: u64) -> str {
+    let seen: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break ""
+        }
+        if !args[i].starts_with("-") {
+            if seen == n {
+                break args[i].clone()
+            }
+            seen += 1
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn split_art_flags(args: Vec<str>, start: u64) -> (Vec<str>, Vec<str>, str, bool) {
+    let clean: Vec<str> = []
+    let extra: Vec<str> = []
+    let scope = "track"
+    let json_out = false
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break (clean, extra, scope, json_out)
+        }
+        if args[i] == "--json" {
+            json_out = true
+        } else if args[i] == "--album" {
+            scope = "album"
+        } else if args[i] == "--with" {
+            if i + 1 < args.len() {
+                extra.push(args[i + 1].clone())
+                continue(i + 2)
+            }
+        } else {
+            clean.push(args[i].clone())
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_supported_path(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".flac") || lower.ends_with(".mp3") || lower.ends_with(".m4a") || lower.ends_with(".aac") || lower.ends_with(".ogg") || lower.ends_with(".opus") || lower.ends_with(".wav") || lower.ends_with(".aiff") || lower.ends_with(".aif") || lower.ends_with(".wma") || lower.ends_with(".ape") || lower.ends_with(".wv") || lower.ends_with(".alac") || lower.ends_with(".mka")
+}
+
+priv fn album_tag(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    match library.probe_tags(path).get_view("album") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn art_target_paths(path: str, extra: Vec<str>, scope: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if extra.len() > 0 {
+        let out: Vec<str> = [path.clone()]
+        loop (i: u64 = 0) {
+            if i >= extra.len() {
+                break out
+            }
+            if extra[i] != path {
+                out.push(extra[i].clone())
+            }
+            continue(i + 1)
+        }
+    }
+    if scope != "album" {
+        return [path.clone()]
+    }
+    let album = album_tag(path.clone()).trim().clone()
+    if album.len() == 0 {
+        return [path.clone()]
+    }
+    let dir = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => "",
+    }
+    let files = library.list_audio_dir(dir)
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= files.len() {
+            break
+        }
+        if std.text.lower(album_tag(files[i].clone()).trim()) == std.text.lower(album.clone()) {
+            out.push(files[i].clone())
+        }
+        continue(i + 1)
+    }
+    if out.len() == 0 {
+        [path.clone()]
+    } else {
+        out
+    }
+}
+
+priv fn basename_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn folder_covers_paths(paths: Vec<str>, dir_files: Vec<str>) -> bool {
+    if paths.len() == 0 || dir_files.len() == 0 || paths.len() != dir_files.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= dir_files.len() {
+            break true
+        }
+        let found = false
+        loop (j: u64 = 0) {
+            if j >= paths.len() {
+                break
+            }
+            if paths[j] == dir_files[i] {
+                found = true
+                break
+            }
+            continue(j + 1)
+        }
+        if !found {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn install_art_paths(env: paths.Env, paths: Vec<str>, source: str, from_url: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if paths.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "path required")
+    }
+    let art = if from_url {
+        library.apply_art_url(env.library_db, env.cache_dir, env.music_root, paths[0].clone(), source.clone())?
+    } else {
+        library.install_art(env.library_db, env.cache_dir, env.music_root, paths[0].clone(), source.clone())?
+    }
+    loop (i: u64 = 1) {
+        if i >= paths.len() {
+            break
+        }
+        let _ = library.install_art(env.library_db, env.cache_dir, env.music_root, paths[i].clone(), art.clone())?
+        continue(i + 1)
+    }
+    if paths.len() > 1 {
+        let album = album_tag(paths[0].clone())
+        let dir = try {
+            std.path.parent(paths[0].clone())?
+        } catch {
+            std.NotFound {} => "",
+        }
+        let dump = std.text.lower(basename_of(dir.clone())) == "soundcloud"
+        if album.len() > 0 && !dump && folder_covers_paths(paths.clone(), library.list_audio_dir(dir)) {
+            return library.install_folder_art(env.library_db, env.cache_dir, env.music_root, paths[0].clone(), art, paths)?
+        }
+    }
+    art
+}
+
+priv fn trim_trailing_slash(raw: str) -> str {
+    let out = raw.clone()
+    loop {
+        if out.len() > 1 && out.ends_with("/") {
+            out = slice_from_end(out)
+            continue
+        }
+        break out
+    }
+}
+
+priv fn slice_from_end(s: str) -> str {
+    if s.len() == 0 {
+        return ""
+    }
+    s[0..s.len() - 1].clone()
+}
+
+priv fn dir_ready(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn file_or_missing(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn print_config_set(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let json_out = false
+    let key = ""
+    let value = ""
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] == "--json" {
+            json_out = true
+        } else if key.len() == 0 {
+            key = args[i].clone()
+        } else if value.len() == 0 {
+            value = args[i].clone()
+        }
+        continue(i + 1)
+    }
+    if key.len() == 0 || value.len() == 0 || !key.contains(".") {
+        say_err("usage: evoplayer-blood config set section.key value")
+        return 1
+    }
+    let parts = key.split(".")
+    if parts.len() < 2 || parts[0].len() == 0 || parts[1].len() == 0 {
+        say_err("usage: evoplayer-blood config set section.key value")
+        return 1
+    }
+    let section = parts[0].clone()
+    let field = slice_from(key, section.len() + 1)
+    let root = env.music_root.clone()
+    if section == "paths" && field == "root" {
+        value = trim_trailing_slash(value)
+        if !dir_ready(value.clone()) {
+            say_err("evoplayer-blood: music library not found: $value")
+            return 1
+        }
+        root = value.clone()
+        std.sys.Fs.make_dir_all(env.cache_dir)?
+    }
+    let _ = config.set(env.music_config, section, field, value)?
+    if json_out {
+        std.sys.Stdio.write_out("${config.json_view(env.music_config, root, oauth_source()).encode()}\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("ok\n")?
+    0
+}
+
+priv fn load_star_names(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let path = std.path.join(state_dir, "playlist-stars.json")
+    let parsed = try {
+        std.json.Value.parse(std.sys.Fs.read_text(path) ?? "[]")?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    let out: Vec<str> = []
+    if !parsed.is_array() {
+        return out
+    }
+    loop (i: u64 = 0) {
+        if i >= parsed.len() {
+            break out
+        }
+        match parsed.at_view(i) {
+            .Some(item) => {
+                if item.as_str() is .Some(name) {
+                    out.push(name.clone())
+                }
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn playlist_positionals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (i: u64 = 1) {
+        if i >= args.len() {
+            break out
+        }
+        if args[i] == "--offset" || args[i] == "--limit" {
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") {
+            out.push(args[i].clone())
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn reserved_playlist_name(name: str) -> bool {
+    let key = std.text.lower(name.trim())
+    key == "all" || key == "current" || key == "mixes" || key == "favorites"
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn playlist_name_ok(env: paths.Env, name: str) -> bool needs { std.sys.Fs } {
+    if name.len() == 0 || reserved_playlist_name(name) {
+        return false
+    }
+    if name.contains("/") || name.contains("..") {
+        return false
+    }
+    let first = true
+    for item in std.text.char_indices(name) {
+        let c = item.1
+        if first {
+            first = false
+            if !std.text.is_alphabetic(c) && !(c >= 48u32 && c <= 57u32) {
+                return false
+            }
+        } else if !std.text.is_alphabetic(c) && !(c >= 48u32 && c <= 57u32) && c != 95u32 && c != 45u32 && c != 32u32 {
+            return false
+        }
+    }
+    if path_is_dir(std.path.join(env.music_root, name)) {
+        return false
+    }
+    true
+}
+
+priv fn save_star_names(state_dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(state_dir)?
+    let encoded = library.strs_json(names).encode()
+    encoded.push("\n")
+    std.sys.write_text(std.path.join(state_dir, "playlist-stars.json"), encoded)?
+}
+
+priv fn rename_star_name(state_dir: str, old_name: str, new_name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = load_star_names(state_dir)
+    let out: Vec<str> = []
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= names.len() {
+            break
+        }
+        if names[i] == old_name {
+            found = true
+            if !out.contains(new_name.clone()) {
+                out.push(new_name.clone())
+            }
+        } else if !out.contains(names[i].clone()) {
+            out.push(names[i].clone())
+        }
+        continue(i + 1)
+    }
+    if found {
+        save_star_names(state_dir, out)?
+    }
+}
+
+priv fn remove_star_name(state_dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = load_star_names(state_dir)
+    let out: Vec<str> = []
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= names.len() {
+            break
+        }
+        if names[i] == name {
+            found = true
+        } else {
+            out.push(names[i].clone())
+        }
+        continue(i + 1)
+    }
+    if found {
+        save_star_names(state_dir, out)?
+    }
+}
+
+priv fn rewrite_track_order_key(state_dir: str, old_name: str, new_name: str, drop: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(state_dir, "playlist-track-order.json")
+    let parsed = try {
+        std.json.Value.parse(std.sys.Fs.read_text(path) ?? "{}")?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let moved = std.json.Value.Null
+            let found = false
+            loop (i: u64 = 0) {
+                if i >= keys.len() {
+                    break
+                }
+                if keys[i] == old_name {
+                    found = true
+                    moved = values[i].clone()
+                } else if new_name.len() == 0 || keys[i] != new_name {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+                continue(i + 1)
+            }
+            if found && !drop && new_name.len() > 0 {
+                o.push(new_name, moved)
+            }
+            if found {
+                let encoded = o.finish().encode()
+                encoded.push("\n")
+                std.sys.write_text(path, encoded)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn user_playlist_editable(env: paths.Env, name: str) -> bool needs { std.sys.Fs } {
+    if reserved_playlist_name(name) || path_is_dir(std.path.join(env.music_root, name)) {
+        return false
+    }
+    std.sys.Fs.exists(std.path.join(env.playlist_dir, "$name.m3u")) ?? false
+}
+
+priv fn playlist_star_ready(env: paths.Env, name: str) -> bool needs { std.sys.Fs } {
+    if name == "all" || name == "mixes" {
+        return true
+    }
+    if path_is_dir(std.path.join(env.music_root, name)) {
+        return true
+    }
+    std.sys.Fs.exists(std.path.join(env.playlist_dir, "$name.m3u")) ?? false
+}
+
+priv fn current_playlist_paths(env: paths.Env) -> Vec<str> needs { std.sys.Fs } {
+    library.read_m3u(std.path.join(env.state_dir, "current-blood.m3u"))
+}
+
+priv fn playlist_tracks_local(env: paths.Env, name: str) -> Vec<library.Track> needs { std.sys.Fs } {
+    if name == "current" {
+        return library.tracks_for_paths(env.library_db, current_playlist_paths(env))
+    }
+    try {
+        library.playlist_tracks_named(env.library_db, env.state_dir, env.playlist_dir, env.music_root, name)?
+    } catch {
+        _ => [],
+    }
+}
+
+priv fn print_playlist_tracks(env: paths.Env, args: Vec<str>, name: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let json_out = has_flag(args, "--json")
+    let tracks = playlist_tracks_local(env, name.clone())
+    let offset_raw = flag_value(args, "--offset")
+    let limit_raw = flag_value(args, "--limit")
+    let paged = offset_raw.len() > 0 || limit_raw.len() > 0
+    if paged {
+        let offset = try { std.num.parse_i64(offset_raw)? } catch { _ => 0 }
+        let limit = try { std.num.parse_i64(limit_raw)? } catch { _ => 50 }
+        let start = if offset < 0 { 0 } else { offset }
+        let take = if limit <= 0 { 50 } else { limit }
+        let page: Vec<library.Track> = []
+        loop (i: u64 = start.to_u64()) {
+            if i >= tracks.len() || page.len().to_i64() >= take {
+                break
+            }
+            page.push(tracks[i].clone())
+            continue(i + 1)
+        }
+        if json_out {
+            let o = std.json.object()
+            o.push("total", std.json.Value.from_u64(tracks.len()))
+            o.push("offset", std.json.Value.from_i64(start))
+            o.push("items", playlist_items_with_name(library.tracks_json(page), name.clone()))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        } else {
+            loop (i: u64 = 0) {
+                if i >= page.len() {
+                    break
+                }
+                std.sys.Stdio.write_out("${page[i].path}\n")?
+                continue(i + 1)
+            }
+        }
+        return 0
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${playlist_items_with_name(library.tracks_json(tracks), name.clone()).encode()}\n")?
+        return 0
+    }
+    loop (i: u64 = 0) {
+        if i >= tracks.len() {
+            break
+        }
+        std.sys.Stdio.write_out("${tracks[i].path}\n")?
+        continue(i + 1)
+    }
+    0
+}
+
+priv fn playlist_local(env: paths.Env, args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let positional = playlist_positionals(args)
+    let json_out = has_flag(args, "--json")
+    if positional.len() == 0 {
+        let rows = library.playlist_index(env.library_db, env.state_dir, env.playlist_dir, env.music_root, env.likes_file, current_playlist_paths(env).len().to_i64())
+        if json_out {
+            std.sys.Stdio.write_out("${library.playlist_index_json(rows).encode()}\n")?
+        } else {
+            loop (i: u64 = 0) {
+                if i >= rows.len() {
+                    break
+                }
+                std.sys.Stdio.write_out("${rows[i].name}\n")?
+                continue(i + 1)
+            }
+        }
+        return .Some(0)
+    }
+    let sub = positional[0].clone()
+    if sub != "create" && sub != "rename" && sub != "delete" && sub != "star" {
+        return .Some(print_playlist_tracks(env, args, sub)?)
+    }
+    if sub == "create" {
+        let name = if positional.len() >= 2 { positional[1].clone() } else { "" }
+        if !playlist_name_ok(env, name.clone()) {
+            say_err("invalid playlist name: $name")
+            return .Some(1)
+        }
+        let path = std.path.join(env.playlist_dir, "$name.m3u")
+        if std.sys.Fs.exists(path.clone()) ?? false {
+            say_err("playlist already exists: $name")
+            return .Some(1)
+        }
+        std.sys.Fs.make_dir_all(env.playlist_dir)?
+        std.sys.write_text(path, "#EXTM3U\n")?
+        if json_out {
+            let o = std.json.object()
+            o.push("ok", std.json.Value.Bool(true))
+            o.push("name", std.json.Value.Str(name.clone()))
+            o.push("action", std.json.Value.Str("create"))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        } else {
+            std.sys.Stdio.write_out("created playlist $name\n")?
+        }
+        return .Some(0)
+    }
+    if sub == "rename" {
+        if positional.len() < 3 {
+            say_err("usage: evoplayer-blood playlist rename <old> <new> [--json]")
+            return .Some(1)
+        }
+        let old_name = positional[1].clone()
+        let new_name = positional[2].clone()
+        if !user_playlist_editable(env, old_name.clone()) {
+            say_err("cannot rename playlist: $old_name")
+            return .Some(1)
+        }
+        if !playlist_name_ok(env, new_name.clone()) {
+            say_err("invalid playlist name: $new_name")
+            return .Some(1)
+        }
+        let from = std.path.join(env.playlist_dir, "$old_name.m3u")
+        let to = std.path.join(env.playlist_dir, "$new_name.m3u")
+        if std.sys.Fs.exists(to.clone()) ?? false {
+            say_err("playlist already exists: $new_name")
+            return .Some(1)
+        }
+        std.sys.Fs.rename(from, to)?
+        rename_star_name(env.state_dir, old_name.clone(), new_name.clone())?
+        rewrite_track_order_key(env.state_dir, old_name.clone(), new_name.clone(), false)?
+        if json_out {
+            let o = std.json.object()
+            o.push("ok", std.json.Value.Bool(true))
+            o.push("old", std.json.Value.Str(old_name.clone()))
+            o.push("new", std.json.Value.Str(new_name.clone()))
+            o.push("action", std.json.Value.Str("rename"))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        } else {
+            std.sys.Stdio.write_out("renamed playlist $old_name -> $new_name\n")?
+        }
+        return .Some(0)
+    }
+    if sub == "delete" {
+        let name = if positional.len() >= 2 { positional[1].clone() } else { "" }
+        if !user_playlist_editable(env, name.clone()) {
+            say_err("cannot delete playlist: $name")
+            return .Some(1)
+        }
+        std.sys.Fs.remove(std.path.join(env.playlist_dir, "$name.m3u"))?
+        remove_star_name(env.state_dir, name.clone())?
+        rewrite_track_order_key(env.state_dir, name.clone(), "", true)?
+        if json_out {
+            let o = std.json.object()
+            o.push("ok", std.json.Value.Bool(true))
+            o.push("name", std.json.Value.Str(name.clone()))
+            o.push("action", std.json.Value.Str("delete"))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        } else {
+            std.sys.Stdio.write_out("deleted playlist $name\n")?
+        }
+        return .Some(0)
+    }
+    if positional.len() < 2 || positional[1] != "toggle" {
+        say_err("usage: evoplayer-blood playlist star toggle <name> [--json]")
+        return .Some(1)
+    }
+    let name = if positional.len() >= 3 { positional[2].clone() } else { "" }
+    if name.len() == 0 {
+        say_err("playlist name required")
+        return .Some(1)
+    }
+    if !playlist_star_ready(env, name.clone()) {
+        say_err("unknown playlist: $name")
+        return .Some(1)
+    }
+    let starred = library.playlist_star_toggle(env.state_dir, name.clone())?
+    if json_out {
+        let stars = load_star_names(env.state_dir)
+        let o = std.json.object()
+        o.push("name", std.json.Value.Str(name.clone()))
+        o.push("starred", std.json.Value.Bool(starred))
+        o.push("stars", library.strs_json(stars))
+        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+    } else if starred {
+        std.sys.Stdio.write_out("starred $name\n")?
+    } else {
+        std.sys.Stdio.write_out("unstarred $name\n")?
+    }
+    .Some(0)
+}
+
+priv fn strip_music_root(music_root: str, folder: str) -> str {
+    if folder.starts_with(music_root) {
+        let rest = slice_from(folder, music_root.len())
+        if rest.starts_with("/") {
+            return slice_from(rest, 1)
+        }
+        return rest
+    }
+    folder.clone()
+}
+
+priv fn vinyl_root(args: Vec<str>) -> str {
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break ""
+        }
+        if args[i] != "--execute" {
+            break args[i].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn vinyl_is_release(name: str) -> bool {
+    if name.starts_with("medi-") || name.starts_with("whitelabel-") || name == "dubstep_collection_9" {
+        return true
+    }
+    loop (i: u64 = 0) {
+        if i >= name.len() {
+            break false
+        }
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' {
+            continue(i + 1)
+        }
+        break i > 0 && b >= '0' && b <= '9'
+    }
+}
+
+priv fn vinyl_label(name: str) -> str {
+    if name.starts_with("medi-") {
+        return "medi"
+    }
+    if name.starts_with("whitelabel-") {
+        return "whitelabel"
+    }
+    if name == "dubstep_collection_9" {
+        return "_misc"
+    }
+    let out = ""
+    loop (i: u64 = 0) {
+        if i >= name.len() {
+            break out
+        }
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' {
+            std.text.push_byte(mut out, b)
+            continue(i + 1)
+        }
+        break out
+    }
+}
+
+priv fn sort_strs(move names: Vec<str>) -> Vec<str> {
+    let out = names
+    loop (i: u64 = 1) {
+        if i >= out.len() {
+            break out
+        }
+        let key = out[i].clone()
+        let j = i
+        loop {
+            if j == 0 || out[j - 1] <= key {
+                break
+            }
+            out[j] = out[j - 1].clone()
+            j = j - 1
+            continue
+        }
+        out[j] = key
+        continue(i + 1)
+    }
+}
+
+priv fn print_vinyl(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let root = vinyl_root(args)
+    let dir = if root.len() == 0 { "/mnt/external/music/dubstep/vinyl" } else { root.clone() }
+    if !path_is_dir(dir.clone()) {
+        say_err("error: not a directory: $dir")
+        return 1
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let move_names: Vec<str> = []
+    let move_labels: Vec<str> = []
+    let skipped: Vec<str> = []
+    let unmapped: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        if !vinyl_is_release(entry.name) {
+            continue
+        }
+        let label = vinyl_label(entry.name)
+        if label.len() == 0 {
+            unmapped.push(entry.name.clone())
+            continue
+        }
+        let dest = std.path.join(std.path.join(dir, label.clone()), entry.name)
+        if std.sys.Fs.exists(dest) ?? false {
+            let line = entry.name.clone()
+            line.push(" -> ")
+            line.push(label)
+            line.push("/ (destination exists)")
+            skipped.push(line)
+            continue
+        }
+        move_names.push(entry.name.clone())
+        move_labels.push(label)
+    }
+    if unmapped.len() > 0 {
+        say_err("error: could not determine label for:")
+        loop (i: u64 = 0) {
+            if i >= unmapped.len() {
+                break
+            }
+            let line = "  "
+            line.push(unmapped[i])
+            say_err(line)
+            continue(i + 1)
+        }
+        return 1
+    }
+    let order = sort_strs(move move_names)
+    let labels_for: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= order.len() {
+            break
+        }
+        let label = ""
+        loop (j: u64 = 0) {
+            if j >= move_labels.len() {
+                break
+            }
+            if vinyl_label(order[i]) == move_labels[j] {
+                label = move_labels[j].clone()
+                break
+            }
+            continue(j + 1)
+        }
+        labels_for.push(if label.len() > 0 { label } else { vinyl_label(order[i]) })
+        continue(i + 1)
+    }
+    let execute = has_flag(args, "--execute")
+    if execute {
+        let unique = sort_strs(move labels_for.clone())
+        loop (i: u64 = 0) {
+            if i >= unique.len() {
+                break
+            }
+            if i == 0 || unique[i] != unique[i - 1] {
+                std.sys.Fs.make_dir_all(std.path.join(dir, unique[i].clone()))?
+            }
+            continue(i + 1)
+        }
+        loop (i: u64 = 0) {
+            if i >= order.len() {
+                break
+            }
+            let src = std.path.join(dir, order[i].clone())
+            let dest = std.path.join(std.path.join(dir, labels_for[i].clone()), order[i].clone())
+            let moved = try {
+                std.sys.Fs.rename(src.clone(), dest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !moved {
+                say_err("error: move failed $src")
+                return 1
+            }
+            continue(i + 1)
+        }
+    }
+    let label_names: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= labels_for.len() {
+            break
+        }
+        if !label_names.contains(labels_for[i].clone()) {
+            label_names.push(labels_for[i].clone())
+        }
+        continue(i + 1)
+    }
+    let label_names = sort_strs(move label_names)
+    std.sys.Stdio.write_out("root: $dir\n")?
+    std.sys.Stdio.write_out(if execute { "mode: execute\n" } else { "mode: dry-run\n" })?
+    std.sys.Stdio.write_out("label folders to use/create: ${label_names.len()}\n")?
+    std.sys.Stdio.write_out("releases to move: ${order.len()}\n")?
+    std.sys.Stdio.write_out("skipped: ${skipped.len()}\n")?
+    std.sys.Stdio.write_out("\n")?
+    loop (i: u64 = 0) {
+        if i >= order.len() {
+            break
+        }
+        std.sys.Stdio.write_out("  ${order[i]} -> ${labels_for[i]}/\n")?
+        continue(i + 1)
+    }
+    if skipped.len() > 0 {
+        std.sys.Stdio.write_out("\nskipped:\n")?
+        loop (i: u64 = 0) {
+            if i >= skipped.len() {
+                break
+            }
+            std.sys.Stdio.write_out("  ${skipped[i]}\n")?
+            continue(i + 1)
+        }
+    }
+    std.sys.Stdio.write_out("\nlabel summary:\n")?
+    loop (i: u64 = 0) {
+        if i >= label_names.len() {
+            break
+        }
+        let count: u64 = 0
+        loop (j: u64 = 0) {
+            if j >= labels_for.len() {
+                break
+            }
+            if labels_for[j] == label_names[i] {
+                count += 1
+            }
+            continue(j + 1)
+        }
+        std.sys.Stdio.write_out("  ${label_names[i]}/: $count\n")?
+        continue(i + 1)
+    }
+    if !execute {
+        std.sys.Stdio.write_out("\ndry-run complete; re-run with --execute to apply\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("\nmoved ${order.len()} release folders into ${label_names.len()} label folders\n")?
+    0
+}
+
+priv fn lookup_move(moves: std.json.Value, path: str) -> str {
+    if !moves.is_array() {
+        return path.clone()
+    }
+    loop (i: u64 = 0) {
+        if i >= moves.len() {
+            break path.clone()
+        }
+        match moves.at_view(i) {
+            .Some(item) => {
+                let from = match item.get_view("from") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                if from == path {
+                    break match item.get_view("to") {
+                        .Some(v) => v.as_str() ?? path.clone(),
+                        .None => path.clone(),
+                    }
+                }
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn rewrite_m3u_moves(path: str, moves: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let out = ""
+    let changed = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            out.push(line)
+            out.push("\n")
+            continue
+        }
+        let next = lookup_move(moves, trimmed)
+        if next != trimmed {
+            changed = true
+        }
+        out.push(next)
+        out.push("\n")
+    }
+    if changed {
+        std.sys.write_text(path, out)?
+    }
+}
+
+priv fn rewrite_moved_paths(env: paths.Env, result: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moves = match result.get_view("moves") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    if !moves.is_array() || moves.len() == 0 {
+        return
+    }
+    let likes = try {
+        std.json.Value.parse(std.sys.Fs.read_text(env.likes_file) ?? "{}")?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    match likes {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let changed = false
+            loop (i: u64 = 0) {
+                if i >= keys.len() {
+                    break
+                }
+                let next = lookup_move(moves, keys[i].clone())
+                if next != keys[i] {
+                    changed = true
+                }
+                o.push(next, values[i].clone())
+                continue(i + 1)
+            }
+            if changed {
+                std.sys.write_text(env.likes_file, o.finish().encode())?
+            }
+        },
+        _ => {},
+    }
+    rewrite_m3u_moves(std.path.join(env.state_dir, "current-blood.m3u"), moves.clone())?
+    let entries = std.sys.Fs.list(env.playlist_dir) ?? []
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".m3u") {
+            rewrite_m3u_moves(std.path.join(env.playlist_dir, entry.name), moves.clone())?
+        }
+    }
+    library.on_tracks_moved(env.library_db, env.state_dir, env.playlist_dir, env.music_root, moves)
+}
+
+priv fn print_cache(env: paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if has_flag(args, "--prune-art") {
+        let pruned = library.prune_art(env.music_root, env.cache_dir)
+        if has_flag(args, "--json") {
+            let o = std.json.object()
+            o.push("pruned", std.json.Value.from_i64(pruned))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        }
+        return 0
+    }
+    let genre = first_non_flag_from(args, start)
+    let root = if genre.len() > 0 { std.path.join(env.music_root, genre.clone()) } else { env.music_root.clone() }
+    if genre.len() > 0 && !dir_ready(root.clone()) {
+        say_err("evoplayer-blood: unknown genre: $genre")
+        return 1
+    }
+    let files = library.list_audio(root)
+    let (built, built_paths) = try {
+        library.cache_library(env.library_db, env.music_root, env.likes_file, genre.clone(), has_flag(args, "--force"))?
+    } catch {
+        _ => {
+            say_err("evoplayer-blood: cache failed")
+            return 1
+        },
+    }
+    let total = files.len().to_i64()
+    let skipped = if total > built { total - built } else { 0 }
+    if has_flag(args, "--json") {
+        let o = std.json.object()
+        o.push("built", std.json.Value.from_i64(built))
+        o.push("skipped", std.json.Value.from_i64(skipped))
+        o.push("total", std.json.Value.from_i64(total))
+        o.push("paths", library.strs_json(built_paths))
+        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        return 0
+    }
+    std.sys.Stdio.eprintln("evoplayer-blood: cached $built track(s), $skipped already fresh ($total total)")
+    0
+}
+
+priv fn warm_result_json(env: paths.Env, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let before = library.resolve_art(env.cache_dir, env.music_root, path.clone(), "")
+    let art = library.ensure_art(env.library_db, env.cache_dir, env.music_root, path.clone())
+    let thumb = if art.len() > 0 { library.ensure_thumb(env.cache_dir, art.clone()) } else { "" }
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(path.clone()))
+    if art.len() > 0 {
+        o.push("art", std.json.Value.Str(art.clone()))
+    }
+    if thumb.len() > 0 {
+        o.push("thumb", std.json.Value.Str(thumb))
+    } else if art.len() > 0 {
+        o.push("thumb", std.json.Value.Str(art.clone()))
+    }
+    let waveform = library.resolve_waveform(env.cache_dir, env.music_root, path.clone(), "")
+    if waveform.len() > 0 {
+        o.push("waveform", std.json.Value.Str(waveform))
+    }
+    o.push("art_built", std.json.Value.Bool(before.len() == 0 && art.len() > 0))
+    o.finish()
+}
+
+priv fn print_standardize(env: paths.Env, target: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let before = library.probe_tags(target.clone())
+    let result = library.standardize_path(env.music_root, target.clone())?
+    std.sys.Stdio.write_out("${result.encode()}\n")?
+    let changed = match result.get_view("changed") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if changed {
+        print_tag_diff("title", json_field(before.clone(), "title"), json_field(result.clone(), "title"))
+        print_tag_diff("artist", json_field(before.clone(), "artist"), json_field(result.clone(), "artist"))
+        print_tag_diff("genre", json_field(before.clone(), "genre"), json_field(result.clone(), "genre"))
+        print_tag_diff("year", json_field(before.clone(), "year"), json_field(result.clone(), "year"))
+        print_tag_diff("album", json_field(before.clone(), "album"), json_field(result.clone(), "album"))
+        print_tag_diff("publisher", json_field(before.clone(), "label"), json_field(result.clone(), "label"))
+        print_tag_diff("catalognumber", json_field(before.clone(), "catalog_number"), json_field(result.clone(), "catalog_number"))
+    }
+    let failed = match result.get_view("failed") {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+    let err = match result.get_view("error") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if failed > 0 || err { 1 } else { 0 }
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn print_tag_diff(key: str, from: str, to: str) needs { std.sys.Stdio } {
+    if to.len() == 0 || from == to {
+        return
+    }
+    let shown = if from.len() == 0 { "∅" } else { from.clone() }
+    std.sys.Stdio.eprintln("tag $key: $shown -> $to")
+}
+
+priv fn print_recording_mbid(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let query = lastfm_query(args)
+    let body = try {
+        proc.capture("curl", ["-fsSL", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "https://musicbrainz.org/ws/2/recording/"], 200000)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("evoplayer-blood: musicbrainz request failed")
+            return 1
+        },
+    }
+    let parsed = try {
+        std.json.Value.parse(body)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("evoplayer-blood: musicbrainz response was not json")
+            return 1
+        },
+    }
+    let mbid = match parsed.get_view("recordings") {
+        .Some(list) => {
+            if list.len() == 0 {
+                ""
+            } else {
+                match list.at_view(0) {
+                    .Some(item) => match item.get_view("id") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            }
+        },
+        .None => "",
+    }
+    if mbid.len() == 0 {
+        std.sys.Stdio.eprintln("evoplayer-blood: not found")
+        return 1
+    }
+    std.sys.Stdio.write_out("$mbid")?
+    0
+}
+
+priv fn print_config_get(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let json_out = has_flag(args, "--json")
+    let key = ""
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] != "--json" && key.len() == 0 {
+            key = args[i].clone()
+        }
+        continue(i + 1)
+    }
+    if key.len() > 0 {
+        if !key.contains(".") {
+            say_err("usage: evoplayer-blood config get [section.key] [--json]")
+            return 1
+        }
+        let parts = key.split(".")
+        if parts.len() < 2 || parts[0].len() == 0 || parts[1].len() == 0 {
+            say_err("usage: evoplayer-blood config get [section.key] [--json]")
+            return 1
+        }
+        let value = config.get(env.music_config, parts[0].clone(), parts[1].clone(), "")
+        if json_out {
+            let o = std.json.object()
+            o.push(key.clone(), std.json.Value.Str(value))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+            return 0
+        }
+        std.sys.Stdio.write_out("$value\n")?
+        return 0
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${config.json_view(env.music_config, env.music_root, oauth_source()).encode()}\n")?
+        return 0
+    }
+    let user = config.get(env.music_config, "soundcloud", "user", "seb-day")
+    let oauth = oauth_source()
+    if oauth.len() == 0 {
+        oauth = "missing"
+    }
+    std.sys.Stdio.write_out("user: $user\noauth: $oauth\n")?
+    0
+}
+
+priv fn exec_download(env: paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let (kind, url) = plan_download(args, start)
+    if kind == "likes" {
+        let params = std.json.object()
+        if has_flag(args, "--import") {
+            params.push("import", std.json.Value.Bool(true))
+        }
+        return ipc_json(env, "job.likes_sync", params.finish())?
+    }
+    if kind == "url" {
+        let params = std.json.object()
+        params.push("url", std.json.Value.Str(url))
+        if has_flag(args, "--no-import") {
+            params.push("import", std.json.Value.Bool(false))
+        }
+        return ipc_json(env, "job.download", params.finish())?
+    }
+    if kind == "unsupported" {
+        say_err("unsupported download url (youtube or soundcloud only)")
+        return 1
+    }
+    say_err("usage: evoplayer-blood download <youtube-or-soundcloud-url> [--no-import]")
+    1
+}
+
+priv fn search_mode_query(args: Vec<str>, start: u64) -> (str, str) {
+    let mode = "search"
+    let query = ""
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] == "--artist" && i + 1 < args.len() {
+            mode = "artist"
+            query = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if args[i] == "--genre" && i + 1 < args.len() {
+            mode = "genre"
+            query = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if args[i] == "--year" && i + 1 < args.len() {
+            mode = "year"
+            query = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if args[i] == "--album" && i + 1 < args.len() {
+            mode = "album"
+            query = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if args[i] == "--label" && i + 1 < args.len() {
+            mode = "label"
+            query = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") && query.len() == 0 {
+            query = args[i].clone()
+        }
+        continue(i + 1)
+    }
+    (mode, query)
+}
+
+priv fn print_find(env: paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let (mode, query) = search_mode_query(args, start)
+    if query.len() == 0 {
+        say_err("usage: evoplayer-blood find <query>")
+        return 1
+    }
+    let params = std.json.object()
+    params.push("mode", std.json.Value.Str(mode))
+    params.push("query", std.json.Value.Str(query))
+    let resp = ipc.call(env.socket_path, 1, "library.track.search", params.finish())?
+    if !resp.ok {
+        say_err("${resp.error}")
+        return 1
+    }
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+        return 0
+    }
+    if resp.data.is_array() {
+        loop (i: u64 = 0) {
+            if i >= resp.data.len() {
+                break
+            }
+            match resp.data.at_view(i) {
+                .Some(item) => {
+                    let path = match item.get_view("path") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    if path.len() > 0 {
+                        std.sys.Stdio.write_out("$path\n")?
+                    }
+                },
+                .None => {},
+            }
+            continue(i + 1)
+        }
+    }
+    0
+}
+
+priv fn json_text(data: std.json.Value, key: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn playlist_items_with_name(items: std.json.Value, name: str) -> std.json.Value {
+    if !items.is_array() {
+        return items.clone()
+    }
+    let encoded = "["
+    loop (i: u64 = 0) {
+        if i >= items.len() {
+            break
+        }
+        if i > 0 {
+            encoded.push(",")
+        }
+        match items.at_view(i) {
+            .Some(item) => encoded.push(track_json_with_playlist(item.to_owned(), name.clone()).encode()),
+            .None => encoded.push("null"),
+        }
+        continue(i + 1)
+    }
+    encoded.push("]")
+    std.json.Value.parse(encoded) ?? items.clone()
+}
+
+priv fn track_json_with_playlist(item: std.json.Value, name: str) -> std.json.Value {
+    match item {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            loop (i: u64 = 0) {
+                if i >= keys.len() {
+                    break
+                }
+                if keys[i] != "playlist" {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+                continue(i + 1)
+            }
+            if name.len() > 0 {
+                o.push("playlist", std.json.Value.Str(name.clone()))
+            }
+            o.finish()
+        },
+        _ => item,
+    }
+}
+
+priv fn file_title(path: str) -> str {
+    let base = basename_of(path)
+    let parts = base.split(".")
+    if parts.len() <= 1 {
+        return base
+    }
+    let out = parts[0].clone()
+    loop (i: u64 = 1) {
+        if i + 1 >= parts.len() {
+            break out
+        }
+        out.push(".")
+        out.push(parts[i].clone())
+        continue(i + 1)
+    }
+}
+
+priv fn path_liked(env: paths.Env, path: str) -> bool needs { std.sys.Fs } {
+    let parsed = try {
+        std.json.Value.parse(std.sys.Fs.read_text(env.likes_file) ?? "{}")?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    parsed.get_view(path) is .Some(_)
+}
+
+priv fn meta_from_file_tags(env: paths.Env, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let tags = library.probe_tags(path.clone())
+    let title = json_text(tags.clone(), "title")
+    let track = library.Track {
+        path: path.clone(),
+        genre: json_text(tags.clone(), "genre"),
+        title: if title.len() > 0 { title } else { file_title(path.clone()) },
+        artist: json_text(tags.clone(), "artist"),
+        album: json_text(tags.clone(), "album"),
+        year: json_text(tags.clone(), "year"),
+        label: json_text(tags, "label"),
+        duration: 0.0,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: path_liked(env, path.clone()),
+    }
+    library.fill_assets(move track, env.cache_dir, env.music_root).to_json()
+}
+
+priv fn print_meta_from_file(env: paths.Env, path: str, json_out: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let got = try {
+        Option.Some(library.meta_or_file(env.library_db, env.likes_file, path.clone())?)
+    } catch {
+        _ => Option<library.Track>.None,
+    }
+    let data = match got {
+        .Some(track) => library.fill_assets(move track, env.cache_dir, env.music_root).to_json(),
+        .None => meta_from_file_tags(env, path),
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${data.encode()}\n")?
+        return 0
+    }
+    let artist = json_text(data.clone(), "artist")
+    let title = json_text(data, "title")
+    std.sys.Stdio.write_out("$artist — $title\n")?
+    0
+}
+
+priv fn oauth_source() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    config.oauth_source()
+}
+
+priv fn print_browse(env: paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let rel = ""
+    let offset: i64 = 0
+    let limit: i64 = 50
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] == "--offset" && i + 1 < args.len() {
+            offset = try { std.num.parse_i64(args[i + 1])? } catch { _ => 0 }
+            continue(i + 2)
+        }
+        if args[i] == "--limit" && i + 1 < args.len() {
+            limit = try { std.num.parse_i64(args[i + 1])? } catch { _ => 50 }
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") && rel.len() == 0 {
+            rel = args[i].clone()
+        }
+        continue(i + 1)
+    }
+    if has_flag(args, "--queue") {
+        let data = library.browse_queue_json(env.music_root, env.library_db, rel, has_flag(args, "--paths-only"))
+        if has_flag(args, "--json") {
+            std.sys.Stdio.write_out("${data.encode()}\n")?
+            return 0
+        }
+        match data.get_view("paths") {
+            .Some(list) => {
+                loop (i: u64 = 0) {
+                    if i >= list.len() {
+                        break
+                    }
+                    match list.at_view(i) {
+                        .Some(item) => std.sys.Stdio.write_out("${item.as_str() ?? ""}\n")?,
+                        .None => {},
+                    }
+                    continue(i + 1)
+                }
+            },
+            .None => {},
+        }
+        return 0
+    }
+    let data = library.browse_json(env.music_root, env.library_db, rel, offset, if limit <= 0 { 50 } else { limit })
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${data.encode()}\n")?
+        return 0
+    }
+    match data.get_view("entries") {
+        .Some(list) => {
+            loop (i: u64 = 0) {
+                if i >= list.len() {
+                    break
+                }
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let kind = json_text(item.to_owned(), "type")
+                        if kind == "dir" {
+                            std.sys.Stdio.write_out("${json_text(item.to_owned(), "name")}\n")?
+                        } else {
+                            std.sys.Stdio.write_out("${json_text(item.to_owned(), "path")}\n")?
+                        }
+                    },
+                    .None => {},
+                }
+                continue(i + 1)
+            }
+        },
+        .None => {},
+    }
+    0
+}
+
+priv fn print_discover(data: std.json.Value) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let artist = json_text(data.clone(), "seed_artist")
+    let title = json_text(data.clone(), "seed_title")
+    let seed = artist.clone()
+    if title.len() > 0 {
+        if seed.len() > 0 {
+            seed.push(" — ")
+        }
+        seed.push(title)
+    }
+    if seed.len() > 0 {
+        std.sys.Stdio.write_out("similar to $seed\n")?
+    }
+    match data.get_view("tracks") {
+        .Some(list) => {
+            if list.len() == 0 {
+                std.sys.Stdio.write_out("nothing new\n")?
+                return 0
+            }
+            loop (i: u64 = 0) {
+                if i >= list.len() {
+                    break
+                }
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let id = match item.get_view("id") {
+                            .Some(v) => v.as_i64() ?? 0,
+                            .None => 0,
+                        }
+                        let duration = match item.get_view("duration") {
+                            .Some(v) => v.as_f64() ?? 0.0,
+                            .None => 0.0,
+                        }
+                        let label = json_text(item.to_owned(), "artist")
+                        let track_title = json_text(item.to_owned(), "title")
+                        if track_title.len() > 0 {
+                            if label.len() > 0 {
+                                label.push(" — ")
+                            }
+                            label.push(track_title)
+                        }
+                        let line = ""
+                        std.text.push_i64(mut line, id)
+                        line.push("\t")
+                        line.push(playback.format_time(duration))
+                        line.push("\t")
+                        line.push(label)
+                        std.sys.Stdio.write_out("$line\n")?
+                    },
+                    .None => {},
+                }
+                continue(i + 1)
+            }
+        },
+        .None => std.sys.Stdio.write_out("nothing new\n")?,
+    }
+    0
+}
+
+priv fn print_up_next(data: std.json.Value) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !data.is_array() {
+        return 0
+    }
+    loop (i: u64 = 0) {
+        if i >= data.len() {
+            break
+        }
+        match data.at_view(i) {
+            .Some(item) => {
+                let title = json_text(item.to_owned(), "title")
+                let artist = json_text(item.to_owned(), "artist")
+                if artist.len() > 0 {
+                    std.sys.Stdio.write_out("$artist — $title\n")?
+                } else {
+                    std.sys.Stdio.write_out("$title\n")?
+                }
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    0
+}
+
+priv fn print_scrobble_recent(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let limit: i64 = 12
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] != "--json" {
+            limit = try { std.num.parse_i64(args[i])? } catch { _ => limit }
+        }
+        continue(i + 1)
+    }
+    let rows = library.jsonlog_recent(std.path.join(env.state_dir, "scrobble.jsonl"), limit)
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${rows.encode()}\n")?
+        return 0
+    }
+    if rows.is_array() {
+        loop (i: u64 = 0) {
+            if i >= rows.len() {
+                break
+            }
+            match rows.at_view(i) {
+                .Some(item) => {
+                    let artist = json_text(item.to_owned(), "artist")
+                    let title = json_text(item.to_owned(), "title")
+                    std.sys.Stdio.write_out("$artist — $title\n")?
+                },
+                .None => {},
+            }
+            continue(i + 1)
+        }
+    }
+    0
+}
+
+priv fn print_placement(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if args.len() < 2 || (args[1] != "log" && args[1] != "undo-plan") {
+        say_err("usage: evoplayer-blood placement <log|undo-plan>")
+        return 1
+    }
+    if args.len() >= 2 && args[1] == "undo-plan" {
+        let last = try { std.num.parse_i64(flag_value(args, "--last"))? } catch { _ => 1 }
+        std.sys.Stdio.write_out("${library.placement_undo(std.path.join(env.state_dir, "placement.jsonl"), last).encode()}\n")?
+        return 0
+    }
+    let limit = try { std.num.parse_i64(flag_value(args, "--limit"))? } catch { _ => 50 }
+    let rows = library.placement_log(std.path.join(env.state_dir, "placement.jsonl"), limit, has_flag(args, "--undoable"))
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${rows.encode()}\n")?
+        return 0
+    }
+    if rows.is_array() {
+        loop (i: u64 = 0) {
+            if i >= rows.len() {
+                break
+            }
+            match rows.at_view(i) {
+                .Some(item) => {
+                    let line = json_text(item.to_owned(), "at")
+                    line.push("\t")
+                    line.push(json_text(item.to_owned(), "op"))
+                    line.push("\t")
+                    line.push(json_text(item.to_owned(), "from"))
+                    line.push("\t->\t")
+                    line.push(json_text(item.to_owned(), "to"))
+                    std.sys.Stdio.write_out("$line\n")?
+                },
+                .None => {},
+            }
+            continue(i + 1)
+        }
+    }
+    0
+}
+
+priv fn print_soundcloud_search(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let query = ""
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] != "--json" {
+            if query.len() > 0 {
+                query.push(" ")
+            }
+            query.push(args[i])
+        }
+        continue(i + 1)
+    }
+    if query.trim().len() == 0 {
+        say_err("usage: evoplayer-blood soundcloud search [--json] <query>")
+        return 1
+    }
+    let data = remote.search_tracks(env.music_config, query, 12)
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${data.encode()}\n")?
+        return 0
+    }
+    match data.get_view("tracks") {
+        .Some(list) => {
+            loop (i: u64 = 0) {
+                if i >= list.len() {
+                    break
+                }
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let artist = json_text(item.to_owned(), "artist")
+                        let title = json_text(item.to_owned(), "title")
+                        std.sys.Stdio.write_out("$artist — $title\n")?
+                    },
+                    .None => {},
+                }
+                continue(i + 1)
+            }
+        },
+        .None => {},
+    }
+    0
+}
+
+priv fn lastfm_query(args: Vec<str>) -> str {
+    let query = "artist:\"${args[2]}\" AND recording:\"${args[3]}\""
+    if args.len() >= 5 && !args[4].starts_with("-") {
+        query.push(" AND release:\"${args[4]}\"")
+    }
+    query
+}
+
+priv fn parse_job_id(args: Vec<str>) -> i64 {
+    let raw = first_non_flag(args)
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        _ => 0,
+    }
+}
+
+priv fn run_job(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: evoplayer-blood _job <download-url|...> [args]")
+        return 1
+    }
+    let name = args[1].clone()
+    if name == "download-url" {
+        let url = first_non_flag(args)
+        if url.len() == 0 {
+            std.sys.Stdio.eprintln("download-url needs a url")
+            return 1
+        }
+        let path = remote.download_incoming(env.incoming_dir, url)?
+        let genre = flag_value(args, "--genre")
+        if path.len() > 0 && genre.len() > 0 {
+            let _ = try {
+                library.set_incoming_genre(env.incoming_dir, env.music_root, env.music_config, path, genre)?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        if has_flag(args, "--import") {
+            let imported = try {
+                library.import_incoming_state(env.library_db, env.likes_file, env.incoming_dir, env.music_root, env.music_config, env.state_dir)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !imported {
+                return 1
+            }
+        }
+        return 0
+    }
+    if name == "discover-preview" {
+        let id = parse_job_id(args)
+        if id == 0 {
+            std.sys.Stdio.eprintln("id required")
+            return 1
+        }
+        let _ = remote.download_sc_preview(env.music_config, env.cache_dir, id)?
+        return 0
+    }
+    if name == "discover-keep" {
+        let id = parse_job_id(args)
+        if id == 0 {
+            std.sys.Stdio.eprintln("id required")
+            return 1
+        }
+        let _ = remote.keep_sc(env.music_config, env.cache_dir, env.incoming_dir, id)?
+        let _ = try {
+            remote.archive_sc(env.state_dir, id)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        return 0
+    }
+    if name == "youtube-preview" {
+        let url = first_non_flag(args)
+        if url.len() == 0 {
+            std.sys.Stdio.eprintln("url required")
+            return 1
+        }
+        let _ = remote.download_yt_preview(env.cache_dir, url)?
+        return 0
+    }
+    if name == "import-incoming" {
+        let imported = try {
+            library.import_incoming_state(env.library_db, env.likes_file, env.incoming_dir, env.music_root, env.music_config, env.state_dir)?
+            true
+        } catch {
+            _ => false,
+        }
+        return if imported { 0 } else { 1 }
+    }
+    if name == "soundcloud-download" {
+        let n = try {
+            remote.sync_likes(env.music_config, env.state_dir, env.incoming_dir)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                std.sys.Stdio.eprintln("soundcloud likes sync failed")
+                return 1
+            },
+            std.Malformed { at: _ } => {
+                std.sys.Stdio.eprintln("soundcloud likes sync failed")
+                return 1
+            },
+        }
+        if has_flag(args, "--import") {
+            let imported = try {
+                library.import_incoming_state(env.library_db, env.likes_file, env.incoming_dir, env.music_root, env.music_config, env.state_dir)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !imported {
+                return 1
+            }
+        }
+        let _ = n
+        return 0
+    }
+    if name == "art-maintain" {
+        let done = try {
+            library.art_maintain(env.library_db)?
+            true
+        } catch {
+            _ => false,
+        }
+        return if done { 0 } else { 1 }
+    }
+    if name == "cache" {
+        let cached = try {
+            let _ = library.cache_library(env.library_db, env.music_root, env.likes_file, flag_value(args, "--genre"), has_flag(args, "--force"))?
+            true
+        } catch {
+            _ => false,
+        }
+        return if cached { 0 } else { 1 }
+    }
+    if name == "like-link" {
+        let source = if args.len() > 2 { args[2].clone() } else { "" }
+        let id = if args.len() > 3 { args[3].clone() } else { "" }
+        let url = if args.len() > 4 { args[4].clone() } else { "" }
+        let artist = if args.len() > 5 { args[5].clone() } else { "" }
+        let title = if args.len() > 6 { args[6].clone() } else { "" }
+        let genre = if args.len() > 7 { args[7].clone() } else { "" }
+        let imported = library.find_imported(env.library_db, artist, title)
+        if imported.len() > 0 {
+            let liked = try {
+                library.set_favorite(env.library_db, env.likes_file, imported, true)?
+                true
+            } catch {
+                _ => false,
+            }
+            return if liked { 0 } else { 1 }
+        }
+        let page = url.clone()
+        if page.len() == 0 && source == "soundcloud" {
+            let track_id = try { std.num.parse_i64(id)? } catch { _ => 0 }
+            let (permalink, got_artist, got_title) = remote.track_info(env.music_config, track_id)
+            page = permalink
+            if artist.len() == 0 {
+                artist = got_artist
+            }
+            if title.len() == 0 {
+                title = got_title
+            }
+        }
+        if page.len() == 0 && source == "youtube" && id.len() > 0 {
+            page = "https://www.youtube.com/watch?v="
+            page.push(id)
+        }
+        if page.len() == 0 {
+            std.sys.Stdio.eprintln("url required")
+            return 1
+        }
+        let incoming = remote.download_incoming(env.incoming_dir, page)?
+        if incoming.len() == 0 {
+            std.sys.Stdio.eprintln("download left no incoming file")
+            return 1
+        }
+        let liked = try {
+            library.set_favorite(env.library_db, env.likes_file, incoming, true)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !liked {
+            return 1
+        }
+        if genre.len() > 0 {
+            let _ = try {
+                library.set_incoming_genre(env.incoming_dir, env.music_root, env.music_config, incoming, genre)?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        let imported_ok = try {
+            library.import_incoming_state(env.library_db, env.likes_file, env.incoming_dir, env.music_root, env.music_config, env.state_dir)?
+            true
+        } catch {
+            _ => false,
+        }
+        return if imported_ok { 0 } else { 1 }
+    }
+    std.sys.Stdio.eprintln("evoplayer-blood: unknown job \"$name\"")
+    1
+}
+
+priv fn run_slow(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: evoplayer-blood _slow <method> <params-json>")
+        return 1
+    }
+    let params = std.json.Value.parse(args[2].clone()) ?? std.json.Value.Null
+    let outcome = daemon.slow_handle(env, args[1].clone(), params)
+    std.sys.Stdio.write_out("${daemon.outcome_json(outcome).encode()}\n")?
+    0
+}
+
+priv fn ensure_dirs(env: paths.Env) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(env.state_dir)?
+    std.sys.Fs.make_dir_all(env.cache_dir)?
+}
+
+priv fn lock_path(env: paths.Env) -> str {
+    std.path.join(env.state_dir, "evoplayer-blood.lock")
+}
+
+priv fn read_pid(env: paths.Env) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(lock_path(env)) ?? ""
+    try {
+        std.num.parse_i64(text.trim())?.to_u64()
+    } catch {
+        _ => 0,
+    }
+}
+
+priv fn spawn_detached(bin: str, arg: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    if arg.len() > 0 {
+        std.sys.arg(mut cmd, arg)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match spawned {
+        .Some(held) => {
+            match std.sys.IoChild.detach(move held) {
+                .Ok { value: _ } => true,
+                .Err { error } => {
+                    let std.sys.IoDetachError { child, error: _ } = move error
+                    std.sys.IoChild.abort(move child)
+                    false
+                },
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn wait_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    loop (i: u64 = 0) {
+        if daemon_up(env) {
+            break true
+        }
+        if i >= 40 {
+            break false
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        continue(i + 1)
+    }
+}
+
+priv fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn pid_is_evoplayer(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 {
+        return false
+    }
+    let proc_path = "/proc/"
+    std.text.push_u64(mut proc_path, pid)
+    proc_path.push("/exe")
+    let exe = try {
+        std.sys.Fs.read_link(proc_path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    exe.contains("evoplayer-blood")
+}
+
+priv fn daemon_pid(env: paths.Env) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let pid = read_pid(env)
+    if pid == 0 || !process_alive(pid) || !pid_is_evoplayer(pid) {
+        return 0
+    }
+    pid
+}
+
+priv fn daemon_binary_stale(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid = daemon_pid(env)
+    if pid == 0 {
+        return false
+    }
+    let want = try {
+        std.sys.Fs.resolve(env.blood_bin)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => env.blood_bin.clone(),
+    }
+    let proc_path = "/proc/"
+    std.text.push_u64(mut proc_path, pid)
+    proc_path.push("/exe")
+    let run = try {
+        std.sys.Fs.read_link(proc_path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return true,
+    }
+    if run.ends_with(" (deleted)") {
+        return true
+    }
+    let run_abs = try {
+        std.sys.Fs.resolve(run.clone())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => run.clone(),
+    }
+    want != run_abs
+}
+
+priv fn cleanup_stale_daemon(env: paths.Env) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    if daemon_up(env) {
+        return
+    }
+    let pid = daemon_pid(env)
+    if pid > 0 {
+        let _ = try {
+            std.sys.Process.kill(pid, std.os.SIGTERM)?
+            true
+        } catch {
+            _ => false,
+        }
+        loop (i: u64 = 0) {
+            if !process_alive(pid) || i >= 20 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue(i + 1)
+        }
+    }
+    if std.sys.Fs.exists(env.socket_path) ?? false {
+        std.sys.Fs.remove(env.socket_path) ?? ()
+    }
+}
+
+priv fn stop_daemon(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    if daemon_up(env) {
+        let _ = try {
+            save_blood_status(env)?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    let pid = daemon_pid(env)
+    if pid > 0 {
+        let _ = try {
+            std.sys.Process.kill(pid, std.os.SIGTERM)?
+            true
+        } catch {
+            _ => false,
+        }
+        loop (i: u64 = 0) {
+            if !process_alive(pid) {
+                break
+            }
+            if i >= 300 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue(i + 1)
+        }
+        if process_alive(pid) {
+            let _ = try {
+                std.sys.Process.kill(pid, std.sys.SIGKILL)?
+                true
+            } catch {
+                _ => false,
+            }
+            loop (i: u64 = 0) {
+                if !process_alive(pid) || i >= 20 {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue(i + 1)
+            }
+        }
+    }
+    if std.sys.Fs.exists(env.socket_path) ?? false {
+        std.sys.Fs.remove(env.socket_path) ?? ()
+    }
+    !process_alive(pid) && !daemon_up(env)
+}
+
+priv fn start_daemon(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if daemon_up(env) {
+        if daemon_binary_stale(env) {
+            let _ = stop_daemon(env)
+        } else {
+            return true
+        }
+    }
+    cleanup_stale_daemon(env)
+    if daemon_up(env) {
+        return true
+    }
+    if !spawn_detached(env.blood_bin, "serve") {
+        return false
+    }
+    wait_up(env)
+}
+
+priv fn ipc_json(env: paths.Env, method: str, params: std.json.Value) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = ipc.call(env.socket_path, 1, method, params)?
+    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+    if !resp.ok {
+        say_err("${resp.error}")
+        return 1
+    }
+    0
+}
+
+priv fn daemon_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+        resp.ok
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+        std.Malformed { at: _ } => false,
+        ipc.ProtocolError { message: _ } => false,
+    }
+}
+
+priv fn print_status(env: paths.Env, json_out: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+    if !resp.ok {
+        say_err("${resp.error}")
+        return 1
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+        return 0
+    }
+    let state = match resp.data.get_view("state") {
+        .Some(v) => v.as_str() ?? "stopped",
+        .None => "stopped",
+    }
+    if state == "stopped" {
+        std.sys.Stdio.write_out("stopped\n")?
+        return 0
+    }
+    let artist = match resp.data.get_view("artist") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let title = match resp.data.get_view("title") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    std.sys.Stdio.write_out("$artist — $title ($state)\n")?
+    0
+}
+
+priv fn print_saved(env: paths.Env, status: bool, json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let blood_state = std.path.join(env.state_dir, "player-blood.json")
+    let live_state = std.path.join(env.state_dir, "player.json")
+    let path = if std.sys.Fs.exists(blood_state) ?? false { blood_state } else { live_state }
+    let parsed = try {
+        std.json.Value.parse(std.sys.Fs.read_text(path) ?? "{}")?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    let track = match parsed.get_view("path") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let artist = match parsed.get_view("artist") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let title = match parsed.get_view("title") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if json_out {
+        let o = std.json.object()
+        o.push("state", std.json.Value.Str("stopped"))
+        o.push("path", std.json.Value.Str(track.clone()))
+        o.push("title", std.json.Value.Str(title.clone()))
+        o.push("artist", std.json.Value.Str(artist.clone()))
+        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        return 0
+    }
+    if !status {
+        std.sys.Stdio.write_out("$track\n")?
+        return 0
+    }
+    if track.len() == 0 {
+        std.sys.Stdio.write_out("stopped\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("$artist — $title (stopped)\n")?
+    0
+}
+
+priv fn ipc_ok(env: paths.Env, method: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = ipc.call(env.socket_path, 1, method, std.json.Value.Null)?
+    if !resp.ok {
+        say_err("${resp.error}")
+        1
+    } else {
+        0
+    }
+}
+
+priv fn save_blood_status(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+    if !resp.ok {
+        return
+    }
+    let path = json_text(resp.data.clone(), "path")
+    let genre = json_text(resp.data.clone(), "genre")
+    let title = json_text(resp.data.clone(), "title")
+    let artist = json_text(resp.data.clone(), "artist")
+    let position = match resp.data.get_view("position") {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+    let volume = match resp.data.get_view("volume") {
+        .Some(v) => v.as_i64() ?? 100,
+        .None => 100,
+    }
+    library.save_player_state(std.path.join(env.state_dir, "player-blood.json"), path, genre, title, artist, position, volume)?
+}
+
+priv fn wait_stopped(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    loop (i: u64 = 0) {
+        if i >= 50 {
+            break
+        }
+        let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+        let state = match resp.data.get_view("state") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if resp.ok && state == "stopped" {
+            save_blood_status(env)?
+            return 0
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        continue(i + 1)
+    }
+    say_err("evoplayer-blood: stop timed out")
+    1
+}
+
+priv fn wait_for_track(env: paths.Env, path: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    loop (i: u64 = 0) {
+        if i >= 50 {
+            break
+        }
+        let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+        let current = json_text(resp.data.clone(), "path")
+        let state = match resp.data.get_view("state") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if resp.ok && current == path && state != "stopped" {
+            return 0
+        }
+        if resp.ok && current == path && state == "stopped" {
+            say_err("evoplayer-blood: failed to start playback for $path")
+            return 1
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+        continue(i + 1)
+    }
+    say_err("evoplayer-blood: timed out loading $path")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let env = paths.load()
+        if args.len() == 0 {
+            if !start_daemon(env) {
+                say_err("evoplayer-blood: could not start daemon")
+                return 1
+            }
+            let panel = env.blood_bin.clone()
+            panel.push("-panel")
+            if !spawn_detached(panel, "") {
+                say_err("evoplayer-blood: could not start panel")
+                return 1
+            }
+            return 0
+        }
+        let args = if args[0] == "playback" {
+            if args.len() < 2 {
+                say_err("usage: evoplayer-blood playback <toggle|next|prev|stop|seek|volume|shuffle|repeat>")
+                return 1
+            }
+            let sub = args[1].clone()
+            if sub != "toggle" && sub != "next" && sub != "prev" && sub != "stop" && sub != "seek" && sub != "volume" && sub != "shuffle" && sub != "repeat" {
+                say_err("usage: evoplayer-blood playback <toggle|next|prev|stop|seek|volume|shuffle|repeat>")
+                return 1
+            }
+            let shifted: Vec<str> = []
+            loop (i: u64 = 1) {
+                if i >= args.len() {
+                    break shifted
+                }
+                shifted.push(args[i].clone())
+                continue(i + 1)
+            }
+        } else {
+            args
+        }
+        let cmd = args[0].clone()
+        if cmd == "_job" {
+            return run_job(env, args)?
+        }
+        if cmd == "_slow" {
+            return run_slow(env, args)?
+        }
+        if cmd == "version" {
+            std.sys.Stdio.write_out("evoplayer-blood $VERSION\n")?
+            return 0
+        }
+        if cmd == "serve" {
+            ensure_dirs(env)?
+            std.sys.Stdio.eprintln("evoplayer-blood: serving ${env.socket_path}")
+            daemon.serve(env)?
+            return 1
+        }
+        if cmd == "start" {
+            if start_daemon(env) {
+                return 0
+            }
+            say_err("evoplayer-blood: could not start daemon")
+            return 1
+        }
+        if cmd == "daemon" {
+            if args.len() >= 2 && args[1] == "stop" {
+                if stop_daemon(env) {
+                    return 0
+                }
+                say_err("evoplayer-blood: daemon still running")
+                return 1
+            }
+            say_err("usage: evoplayer-blood daemon stop")
+            return 1
+        }
+        if cmd == "restart" {
+            let _ = stop_daemon(env)
+            if start_daemon(env) {
+                return 0
+            }
+            say_err("evoplayer-blood: could not restart daemon")
+            return 1
+        }
+        match run_local(env, cmd.clone(), args.clone())? {
+            .Some(code) => return code,
+            .None => {},
+        }
+        if cmd == "seek" {
+            let sec = if args.len() >= 2 { args[1].clone() } else { "0" }
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(sec.clone())?)
+            } catch {
+                std.Malformed { at: _ } => .None,
+            }
+            if parsed.is_none() {
+                say_err("invalid seek seconds: $sec")
+                return 1
+            }
+        }
+        if cmd == "volume" {
+            if args.len() >= 2 && args[1] == "set" {
+                let raw = if args.len() >= 3 { args[2].clone() } else { "" }
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(raw.clone())?)
+                } catch {
+                    _ => .None,
+                }
+                if parsed.is_none() {
+                    say_err("invalid volume: $raw")
+                    return 1
+                }
+            } else if args.len() >= 2 {
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(args[1].clone())?)
+                } catch {
+                    _ => .None,
+                }
+                if parsed.is_none() {
+                    say_err("invalid volume delta: ${args[1]}")
+                    return 1
+                }
+            }
+        }
+        if cmd == "load" {
+            let path = first_non_flag_from(args, 1)
+            if path.len() > 0 && !file_or_missing(path.clone()) {
+                say_err("evoplayer-blood: not a file: $path")
+                return 1
+            }
+        }
+        if cmd == "shuffle" || cmd == "repeat" {
+            let mode = if args.len() >= 2 { args[1].clone() } else { "toggle" }
+            if mode != "on" && mode != "off" && mode != "toggle" {
+                say_err("unknown $cmd mode: $mode")
+                return 1
+            }
+        }
+        if cmd == "download" {
+            let (kind, _) = plan_download(args, 1)
+            if kind == "usage" {
+                say_err("usage: evoplayer-blood download <youtube-or-soundcloud-url> [--no-import]")
+                return 1
+            }
+            if kind == "unsupported" {
+                say_err("unsupported download url (youtube or soundcloud only)")
+                return 1
+            }
+        }
+        if cmd == "library" && args.len() >= 2 && args[1] == "download" {
+            let (kind, _) = plan_download(args, 2)
+            if kind == "usage" {
+                say_err("usage: evoplayer-blood download <youtube-or-soundcloud-url> [--no-import]")
+                return 1
+            }
+            if kind == "unsupported" {
+                say_err("unsupported download url (youtube or soundcloud only)")
+                return 1
+            }
+        }
+        if (cmd == "status" || cmd == "open") && !daemon_up(env) {
+            return print_saved(env, cmd == "status", has_flag(args, "--json"))?
+        }
+        if cmd == "job" && (args.len() < 2 || args[1] == "status") && !daemon_up(env) {
+            if args.len() >= 2 && args[1] != "status" && args[1] != "cancel" && args[1] != "stop" {
+                say_err("unknown job command: ${args[1]}")
+                return 1
+            }
+            if args.len() < 2 {
+                say_err("usage: evoplayer-blood job <status|cancel> [--json]")
+                return 1
+            }
+            std.sys.Stdio.write_out("{\"status\":\"idle\"}\n")?
+            return 0
+        }
+        if (cmd == "stop" || cmd == "close") && !daemon_up(env) {
+            return 0
+        }
+        if !daemon_up(env) && !start_daemon(env) {
+            say_err("evoplayer-blood: could not start daemon on ${env.socket_path}")
+            return 1
+        }
+        if cmd == "status" {
+            return print_status(env, has_flag(args, "--json"))?
+        }
+        if cmd == "toggle" {
+            return ipc_ok(env, "playback.toggle")?
+        }
+        if cmd == "next" {
+            let code = ipc_ok(env, "playback.next")?
+            if code == 0 {
+                save_blood_status(env)?
+            }
+            return code
+        }
+        if cmd == "prev" {
+            let code = ipc_ok(env, "playback.prev")?
+            if code == 0 {
+                save_blood_status(env)?
+            }
+            return code
+        }
+        if cmd == "stop" || cmd == "close" {
+            if cmd == "close" {
+                save_blood_status(env)?
+            }
+            let stopped = ipc_ok(env, "playback.stop")?
+            if stopped != 0 {
+                return stopped
+            }
+            return wait_stopped(env)?
+        }
+        if cmd == "open" {
+            let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+            let path = match resp.data.get_view("path") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if path.len() > 0 {
+                save_blood_status(env)?
+            }
+            if has_flag(args, "--json") {
+                std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                return if resp.ok { 0 } else { 1 }
+            }
+            std.sys.Stdio.write_out("$path\n")?
+            return 0
+        }
+        if cmd == "seek" {
+            let sec = if args.len() >= 2 { args[1].clone() } else { "0" }
+            let seconds = try {
+                std.num.parse_f64(sec.clone())?
+            } catch {
+                std.Malformed { at: _ } => {
+                    say_err("invalid seek seconds: $sec")
+                    return 1
+                },
+            }
+            let params = std.json.object()
+            params.push("seconds", std.json.Value.from_f64(seconds))
+            let resp = ipc.call(env.socket_path, 1, "playback.seek", params.finish())?
+            if !resp.ok {
+                say_err("${resp.error}")
+                return 1
+            }
+            return 0
+        }
+        if cmd == "load" {
+            let path = ""
+            loop (i: u64 = 1) {
+                if i >= args.len() {
+                    break
+                }
+                if !args[i].starts_with("-") {
+                    path = args[i].clone()
+                    break
+                }
+                continue(i + 1)
+            }
+            if path.len() == 0 {
+                say_err("usage: evoplayer-blood load <path> [--folder] [--json]")
+                return 1
+            }
+            if !file_or_missing(path.clone()) {
+                say_err("evoplayer-blood: not a file: $path")
+                return 1
+            }
+            let paths: Vec<str> = [path.clone()]
+            if has_flag(args, "--folder") {
+                let dir = try {
+                    std.path.parent(path)?
+                } catch {
+                    std.NotFound {} => "",
+                }
+                paths = library.list_audio_dir(dir)
+                let found = false
+                loop (i: u64 = 0) {
+                    if i >= paths.len() {
+                        break
+                    }
+                    if paths[i] == path {
+                        found = true
+                        break
+                    }
+                    continue(i + 1)
+                }
+                if !found {
+                    say_err("evoplayer-blood: track not in folder listing: $path")
+                    return 1
+                }
+            }
+            let encoded = "["
+            loop (i: u64 = 0) {
+                if i >= paths.len() {
+                    break
+                }
+                if i > 0 {
+                    encoded.push(",")
+                }
+                encoded.push(std.json.Value.Str(paths[i].clone()).encode())
+                continue(i + 1)
+            }
+            encoded.push("]")
+            let params = std.json.object()
+            params.push("paths", std.json.Value.parse(encoded) ?? std.json.Value.Null)
+            params.push("start_path", std.json.Value.Str(path.clone()))
+            let resp = ipc.call(env.socket_path, 1, "queue.replace", params.finish())?
+            if !resp.ok {
+                say_err("${resp.error}")
+                return 1
+            }
+            let waited = wait_for_track(env, path.clone())?
+            if waited != 0 {
+                return waited
+            }
+            save_blood_status(env)?
+            if has_flag(args, "--json") {
+                return print_status(env, true)?
+            }
+            return print_status(env, false)?
+        }
+        if cmd == "library" {
+            if args.len() >= 2 && args[1] == "meta" {
+                let path = first_non_flag_from(args, 2)
+                if path.len() == 0 {
+                    say_err("usage: evoplayer-blood library meta <path> [--json]")
+                    return 1
+                }
+                let params = std.json.object()
+                params.push("path", std.json.Value.Str(path.clone()))
+                let resp = ipc.call(env.socket_path, 1, "library.track.get", params.finish())?
+                if !resp.ok {
+                    if file_or_missing(path.clone()) {
+                        return print_meta_from_file(env, path, has_flag(args, "--json"))?
+                    }
+                    if has_flag(args, "--json") {
+                        std.sys.Stdio.write_out("{}\n")?
+                    }
+                    say_err("${resp.error}")
+                    return 1
+                }
+                if has_flag(args, "--json") {
+                    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                    return 0
+                }
+                let artist = match resp.data.get_view("artist") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let title = match resp.data.get_view("title") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                std.sys.Stdio.write_out("$artist — $title\n")?
+                return 0
+            }
+            if args.len() >= 2 && args[1] == "search" {
+                return print_find(env, args, 2)?
+            }
+            if args.len() >= 3 && args[1] == "index" {
+                let params = std.json.object()
+                params.push("kind", std.json.Value.Str(args[2].clone()))
+                let resp = ipc.call(env.socket_path, 1, "library.index", params.finish())?
+                std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                return if resp.ok { 0 } else { 1 }
+            }
+            if args.len() >= 3 && args[1] == "tags" {
+                let params = std.json.object()
+                params.push("path", std.json.Value.Str(args[2].clone()))
+                let resp = ipc.call(env.socket_path, 1, "library.track.tags.get", params.finish())?
+                if !resp.ok {
+                    say_err("${resp.error}")
+                    return 1
+                }
+                std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                return 0
+            }
+            if args.len() >= 2 && args[1] == "genres" {
+                match run_local(env, "library", args)? {
+                    .Some(code) => return code,
+                    .None => return 1,
+                }
+            }
+            if args.len() >= 2 && args[1] == "tracks" {
+                match run_local(env, "library", args)? {
+                    .Some(code) => return code,
+                    .None => return 1,
+                }
+            }
+            if args.len() >= 2 && args[1] == "import" {
+                return ipc_json(env, "job.import", std.json.Value.Null)?
+            }
+            if args.len() >= 2 && args[1] == "cache" {
+                if has_flag(args, "--prune-art") {
+                    let pruned = library.prune_art(env.music_root, env.cache_dir)
+                    if has_flag(args, "--json") {
+                        let o = std.json.object()
+                        o.push("pruned", std.json.Value.from_i64(pruned))
+                        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+                    }
+                    return 0
+                }
+                let params = std.json.object()
+                if has_flag(args, "--force") {
+                    params.push("force", std.json.Value.Bool(true))
+                }
+                loop (i: u64 = 2) {
+                    if i >= args.len() {
+                        break
+                    }
+                    if !args[i].starts_with("-") {
+                        params.push("genre", std.json.Value.Str(args[i].clone()))
+                        break
+                    }
+                    continue(i + 1)
+                }
+                return ipc_json(env, "job.cache", params.finish())?
+            }
+            if args.len() >= 2 && args[1] == "download" {
+                return exec_download(env, args, 2)?
+            }
+            if args.len() >= 2 && args[1] == "browse" {
+                return print_browse(env, args, 2)?
+            }
+            if args.len() >= 2 && args[1] == "stats" {
+                std.sys.Stdio.write_out("${library.stats_json(env.music_root, env.library_db).encode()}\n")?
+                return 0
+            }
+            if args.len() >= 2 && args[1] == "incoming" {
+                return ipc_json(env, "library.incoming.list", std.json.Value.Null)?
+            }
+            say_err("usage: evoplayer-blood library meta|search|index|tags|genres|tracks|browse|stats|incoming|import|cache|download")
+            return 1
+        }
+        if cmd == "shuffle" {
+            let mode = if args.len() >= 2 { args[1].clone() } else { "toggle" }
+            if mode != "on" && mode != "off" && mode != "toggle" {
+                say_err("unknown shuffle mode: $mode")
+                return 1
+            }
+            let on = if mode == "on" { true } else if mode == "off" { false } else {
+                let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+                let cur = match resp.data.get_view("shuffle") {
+                    .Some(v) => v.as_bool() ?? false,
+                    .None => false,
+                }
+                !cur
+            }
+            let params = std.json.object()
+            params.push("on", std.json.Value.Bool(on))
+            return ipc_json(env, "playback.shuffle.set", params.finish())?
+        }
+        if cmd == "repeat" {
+            let mode = if args.len() >= 2 { args[1].clone() } else { "toggle" }
+            if mode != "on" && mode != "off" && mode != "toggle" {
+                say_err("unknown repeat mode: $mode")
+                return 1
+            }
+            let on = if mode == "on" { true } else if mode == "off" { false } else {
+                let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+                let cur = match resp.data.get_view("repeat") {
+                    .Some(v) => v.as_bool() ?? false,
+                    .None => false,
+                }
+                !cur
+            }
+            let params = std.json.object()
+            params.push("on", std.json.Value.Bool(on))
+            return ipc_json(env, "playback.repeat.set", params.finish())?
+        }
+        if cmd == "volume" {
+            if args.len() < 2 {
+                let params = std.json.object()
+                params.push("delta", std.json.Value.from_i64(0))
+                return ipc_json(env, "playback.volume.delta", params.finish())?
+            }
+            if args[1] == "set" {
+                let raw = if args.len() >= 3 { args[2].clone() } else { "" }
+                let value = try {
+                    std.num.parse_i64(raw.clone())?
+                } catch {
+                    _ => {
+                        say_err("invalid volume: $raw")
+                        return 1
+                    },
+                }
+                let params = std.json.object()
+                params.push("volume", std.json.Value.from_i64(value))
+                return ipc_json(env, "playback.volume.set", params.finish())?
+            }
+            let delta = try {
+                std.num.parse_i64(args[1].clone())?
+            } catch {
+                _ => {
+                    say_err("invalid volume delta: ${args[1]}")
+                    return 1
+                },
+            }
+            let params = std.json.object()
+            params.push("delta", std.json.Value.from_i64(delta))
+            return ipc_json(env, "playback.volume.delta", params.finish())?
+        }
+        if cmd == "queue" {
+            if args.len() >= 2 && args[1] == "up-next" {
+                let limit: i64 = 5
+                let raw = flag_value(args, "--limit")
+                if raw.len() > 0 {
+                    let parsed = try { std.num.parse_i64(raw)? } catch { _ => 5 }
+                    if parsed > 0 {
+                        limit = parsed
+                    }
+                }
+                let params = std.json.object()
+                params.push("limit", std.json.Value.from_i64(limit))
+                let resp = ipc.call(env.socket_path, 1, "queue.up_next", params.finish())?
+                if !resp.ok {
+                    say_err("${resp.error}")
+                    return 1
+                }
+                if has_flag(args, "--json") {
+                    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                    return 0
+                }
+                return print_up_next(resp.data)?
+            }
+            if args.len() >= 3 && args[1] == "append" {
+                let encoded = "["
+                let kept: u64 = 0
+                loop (i: u64 = 2) {
+                    if i >= args.len() {
+                        break
+                    }
+                    if is_supported_path(args[i].clone()) {
+                        if kept > 0 {
+                            encoded.push(",")
+                        }
+                        encoded.push(std.json.Value.Str(args[i].clone()).encode())
+                        kept += 1
+                    }
+                    continue(i + 1)
+                }
+                encoded.push("]")
+                if kept == 0 {
+                    return 0
+                }
+                let params = std.json.object()
+                params.push("paths", std.json.Value.parse(encoded) ?? std.json.Value.Null)
+                return ipc_json(env, "queue.append", params.finish())?
+            }
+            if args.len() >= 4 && args[1] == "play" {
+                let encoded = "["
+                loop (i: u64 = 3) {
+                    if i >= args.len() {
+                        break
+                    }
+                    if i > 3 {
+                        encoded.push(",")
+                    }
+                    encoded.push(std.json.Value.Str(args[i].clone()).encode())
+                    continue(i + 1)
+                }
+                encoded.push("]")
+                let params = std.json.object()
+                params.push("paths", std.json.Value.parse(encoded) ?? std.json.Value.Null)
+                params.push("start_path", std.json.Value.Str(args[2].clone()))
+                return ipc_json(env, "queue.replace", params.finish())?
+            }
+            if args.len() >= 3 && args[1] == "play" {
+                say_err("usage: evoplayer-blood queue play <start-path> <path> [...]")
+                return 1
+            }
+            if args.len() >= 2 && args[1] == "extend" {
+                let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+                let shuffle = match resp.data.get_view("shuffle") {
+                    .Some(v) => v.as_bool() ?? false,
+                    .None => false,
+                }
+                if shuffle {
+                    if has_flag(args, "--json") {
+                        let o = std.json.object()
+                        o.push("added", std.json.Value.from_i64(0))
+                        o.push("folder", std.json.Value.Str(""))
+                        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+                        return 0
+                    }
+                    say_err("cannot extend queue while shuffle is on")
+                    return 1
+                }
+                let path = match resp.data.get_view("path") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let list_params = std.json.object()
+                list_params.push("name", std.json.Value.Str("current"))
+                list_params.push("limit", std.json.Value.from_i64(100000))
+                let listed = ipc.call(env.socket_path, 1, "library.playlist.tracks", list_params.finish())?
+                let last = path.clone()
+                match listed.data.get_view("items") {
+                    .Some(items) => {
+                        if items.len() > 0 {
+                            match items.at_view(items.len() - 1) {
+                                .Some(item) => last = match item.get_view("path") {
+                                    .Some(v) => v.as_str() ?? last,
+                                    .None => last,
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                let (folder, files) = library.extend_folder(env.music_root, last)
+                if files.len() == 0 {
+                    say_err("no tracks to extend")
+                    return 1
+                }
+                let encoded = "["
+                loop (i: u64 = 0) {
+                    if i >= files.len() {
+                        break
+                    }
+                    if i > 0 {
+                        encoded.push(",")
+                    }
+                    encoded.push(std.json.Value.Str(files[i].clone()).encode())
+                    continue(i + 1)
+                }
+                encoded.push("]")
+                let params = std.json.object()
+                params.push("paths", std.json.Value.parse(encoded) ?? std.json.Value.Null)
+                let app_resp = ipc.call(env.socket_path, 1, "queue.append", params.finish())?
+                let appended: u8 = if app_resp.ok { 0 } else {
+                    say_err(if app_resp.error.len() > 0 { app_resp.error } else { "queue append failed" })
+                    1
+                }
+                if appended == 0 {
+                    let at_end = false
+                    match listed.data.get_view("items") {
+                        .Some(items) => {
+                            if items.len() > 0 && path.len() > 0 {
+                                match items.at_view(items.len() - 1) {
+                                    .Some(item) => {
+                                        let last_path = match item.get_view("path") {
+                                            .Some(v) => v.as_str() ?? "",
+                                            .None => "",
+                                        }
+                                        at_end = last_path == path
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    if at_end {
+                        let _ = ipc.call(env.socket_path, 1, "playback.next", std.json.Value.Null)?
+                    }
+                    if has_flag(args, "--json") {
+                        let o = std.json.object()
+                        o.push("added", std.json.Value.from_u64(files.len()))
+                        o.push("folder", std.json.Value.Str(folder.clone()))
+                        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+                    } else {
+                        std.sys.Stdio.eprintln("evoplayer-blood: extended queue with ${files.len()} track(s) from ${basename_of(folder.clone())}")
+                    }
+                }
+                return appended
+            }
+            say_err("usage: evoplayer-blood queue <append|play|extend|up-next>")
+            return 1
+        }
+        if cmd == "current" {
+            if args.len() < 2 || args[1] == "load" || args[1] == "--json" {
+                let params = std.json.object()
+                params.push("name", std.json.Value.Str("current"))
+                params.push("limit", std.json.Value.from_i64(100000))
+                let resp = ipc.call(env.socket_path, 1, "library.playlist.tracks", params.finish())?
+                if has_flag(args, "--json") || args.len() < 2 {
+                    match resp.data.get_view("items") {
+                        .Some(items) => std.sys.Stdio.write_out("${items.to_owned().encode()}\n")?,
+                        .None => std.sys.Stdio.write_out("${resp.data.encode()}\n")?,
+                    }
+                    return if resp.ok { 0 } else { 1 }
+                }
+                match resp.data.get_view("items") {
+                    .Some(list) => {
+                        loop (i: u64 = 0) {
+                            if i >= list.len() {
+                                break
+                            }
+                            match list.at_view(i) {
+                                .Some(item) => {
+                                    let path = match item.get_view("path") {
+                                        .Some(v) => v.as_str() ?? "",
+                                        .None => "",
+                                    }
+                                    if path.len() > 0 {
+                                        std.sys.Stdio.write_out("$path\n")?
+                                    }
+                                },
+                                .None => {},
+                            }
+                            continue(i + 1)
+                        }
+                    },
+                    .None => {},
+                }
+                return if resp.ok { 0 } else { 1 }
+            }
+            if args.len() >= 2 && args[1] == "save" {
+                say_err("usage: evoplayer-blood current save <path> [...]")
+                return 1
+            }
+            let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+            if args.len() >= 2 && args[1] == "path" {
+                let path = match resp.data.get_view("path") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                if path.len() > 0 {
+                    save_blood_status(env)?
+                }
+                if has_flag(args, "--json") {
+                    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                    return if resp.ok { 0 } else { 1 }
+                }
+                std.sys.Stdio.write_out("$path\n")?
+                return 0
+            }
+            std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+            return if resp.ok { 0 } else { 1 }
+        }
+        if cmd == "download" {
+            return exec_download(env, args, 1)?
+        }
+        if cmd == "likes" {
+            if args.len() >= 2 && args[1] == "sync" {
+                let params = std.json.object()
+                if has_flag(args, "--import") {
+                    params.push("import", std.json.Value.Bool(true))
+                }
+                return ipc_json(env, "job.likes_sync", params.finish())?
+            }
+            say_err("usage: evoplayer-blood likes sync [--import]")
+            return 1
+        }
+        if cmd == "job" {
+            if args.len() < 2 {
+                say_err("usage: evoplayer-blood job <status|cancel> [--json]")
+                return 1
+            }
+            if args[1] == "cancel" || args[1] == "stop" {
+                return ipc_json(env, "job.cancel", std.json.Value.Null)?
+            }
+            if args[1] == "status" {
+                return ipc_json(env, "job.status", std.json.Value.Null)?
+            }
+            say_err("unknown job command: ${args[1]}")
+            return 1
+        }
+        if cmd == "discover" {
+            if args.len() >= 2 && (args[1] == "keep" || args[1] == "dismiss" || args[1] == "preview") {
+                let id = if args.len() >= 3 { try { std.num.parse_i64(args[2])? } catch { _ => 0 } } else { 0 }
+                if id == 0 {
+                    say_err("usage: evoplayer-blood discover ${args[1]} <id>")
+                    return 1
+                }
+                let params = std.json.object()
+                params.push("id", std.json.Value.from_i64(id))
+                let method = if args[1] == "keep" { "discover.keep" } else if args[1] == "dismiss" { "discover.dismiss" } else { "discover.preview" }
+                return ipc_json(env, method, params.finish())?
+            }
+            let params = std.json.object()
+            let st = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+            let path = json_text(st.data, "path")
+            if path.len() == 0 {
+                say_err("evoplayer: nothing playing")
+                return 1
+            }
+            params.push("path", std.json.Value.Str(path))
+            let resp = ipc.call(env.socket_path, 1, "discover.list", params.finish())?
+            if !resp.ok {
+                say_err("${resp.error}")
+                return 1
+            }
+            if has_flag(args, "--json") {
+                std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                return 0
+            }
+            return print_discover(resp.data)?
+        }
+        if cmd == "tags" {
+            if args.len() >= 3 && args[1] == "read" {
+                let params = std.json.object()
+                params.push("path", std.json.Value.Str(args[2].clone()))
+                return ipc_json(env, "library.track.tags.get", params.finish())?
+            }
+            if args.len() >= 3 && args[1] == "sanitize" {
+                std.sys.Stdio.write_out("${one_line(library.sanitize_filename_part(args[2]))}")?
+                return 0
+            }
+            if args.len() >= 3 && args[1] == "slugify" {
+                std.sys.Stdio.write_out("${library.slugify(args[2])}")?
+                return 0
+            }
+            say_err("usage: evoplayer-blood tags read|sanitize|slugify <path-or-string>")
+            return 1
+        }
+        if cmd == "config" {
+            if args.len() >= 4 && (args[1] == "get" || args[1] == "toml-get") {
+                let value = config.get(env.music_config, args[2], args[3], "")
+                std.sys.Stdio.write_out("$value\n")?
+                return 0
+            }
+            if args.len() >= 5 && (args[1] == "set" || args[1] == "toml-set") {
+                let params = std.json.object()
+                params.push("section", std.json.Value.Str(args[2].clone()))
+                params.push("key", std.json.Value.Str(args[3].clone()))
+                params.push("value", std.json.Value.Str(args[4].clone()))
+                return ipc_json(env, "config.set", params.finish())?
+            }
+            if args.len() >= 2 && args[1] == "skip-dirs" {
+                std.sys.Stdio.write_out("${config.get(env.music_config, "library", "skip_dirs", "")}\n")?
+                return 0
+            }
+            say_err("usage: evoplayer-blood config get|set|toml-get|toml-set|skip-dirs")
+            return 1
+        }
+        if cmd == "viz" {
+            if args.len() < 2 {
+                say_err("usage: evoplayer-blood viz <apply|stream|get>")
+                return 1
+            }
+            if args[1] == "apply" {
+                return ipc_json(env, "viz.config.apply", std.json.Value.Null)?
+            }
+            if args[1] == "stream" {
+                let fps = if args.len() >= 4 && args[2] == "--fps" { try { std.num.parse_i64(args[3])? } catch { _ => 30 } } else { 30 }
+                let wait: i64 = if fps <= 0 { 33 } else if fps > 60 { 16 } else { 1000 / fps }
+                loop {
+                    let resp = try {
+                        ipc.call(env.socket_path, 1, "viz.get", std.json.Value.Null)?
+                    } catch {
+                        _ => {
+                            break
+                        },
+                    }
+                    if resp.ok {
+                        std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                    }
+                    std.sys.Clock.sleep(std.time.millis(wait))
+                    continue
+                }
+                return 0
+            }
+            if args[1] == "get" {
+                return ipc_json(env, "viz.get", std.json.Value.Null)?
+            }
+            say_err("evoplayer-blood: unknown viz subcommand: ${args[1]}")
+            return 1
+        }
+        if cmd == "eq" {
+            if args.len() >= 2 && args[1] == "reset" {
+                return ipc_json(env, "eq.reset", std.json.Value.Null)?
+            }
+            if args.len() >= 3 && args[1] == "preset" && args[2] == "load" {
+                let slot = if args.len() >= 4 { try { std.num.parse_i64(args[3])? } catch { _ => 0 } } else { 0 }
+                let params = std.json.object()
+                params.push("slot", std.json.Value.from_i64(slot))
+                return ipc_json(env, "eq.preset.load", params.finish())?
+            }
+            if args.len() >= 3 && args[1] == "preset" && args[2] == "save" {
+                let slot = if args.len() >= 4 { try { std.num.parse_i64(args[3])? } catch { _ => 0 } } else { 0 }
+                let params = std.json.object()
+                params.push("slot", std.json.Value.from_i64(slot))
+                return ipc_json(env, "eq.preset.save", params.finish())?
+            }
+            return ipc_json(env, "eq.get", std.json.Value.Null)?
+        }
+        if cmd == "find" || cmd == "meta" || cmd == "browse" || cmd == "genres" || cmd == "tracks" || cmd == "cache" || cmd == "stats" {
+            if cmd == "find" {
+                return print_find(env, args, 1)?
+            }
+            if cmd == "meta" {
+                if args.len() < 2 {
+                    say_err("usage: evoplayer-blood meta <path>")
+                    return 1
+                }
+                let path = ""
+                loop (i: u64 = 1) {
+                    if i >= args.len() {
+                        break
+                    }
+                    if !args[i].starts_with("-") {
+                        path = args[i].clone()
+                        break
+                    }
+                    continue(i + 1)
+                }
+                if path.len() == 0 {
+                    say_err("usage: evoplayer-blood meta <path>")
+                    return 1
+                }
+                let params = std.json.object()
+                params.push("path", std.json.Value.Str(path.clone()))
+                let resp = ipc.call(env.socket_path, 1, "library.track.get", params.finish())?
+                if !resp.ok {
+                    if file_or_missing(path.clone()) {
+                        return print_meta_from_file(env, path, has_flag(args, "--json"))?
+                    }
+                    if has_flag(args, "--json") {
+                        std.sys.Stdio.write_out("{}\n")?
+                    }
+                    say_err("${resp.error}")
+                    return 1
+                }
+                if has_flag(args, "--json") {
+                    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                    return 0
+                }
+                let artist = match resp.data.get_view("artist") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let title = match resp.data.get_view("title") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                std.sys.Stdio.write_out("$artist — $title\n")?
+                return 0
+            }
+            if cmd == "browse" {
+                return print_browse(env, args, 1)?
+            }
+            if cmd == "genres" {
+                match run_local(env, "genres", args)? {
+                    .Some(code) => return code,
+                    .None => return 1,
+                }
+            }
+            if cmd == "tracks" {
+                match run_local(env, "tracks", args)? {
+                    .Some(code) => return code,
+                    .None => return 1,
+                }
+            }
+            if cmd == "cache" {
+                if has_flag(args, "--prune-art") {
+                    let pruned = library.prune_art(env.music_root, env.cache_dir)
+                    if has_flag(args, "--json") {
+                        let o = std.json.object()
+                        o.push("pruned", std.json.Value.from_i64(pruned))
+                        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+                    }
+                    return 0
+                }
+                let params = std.json.object()
+                if has_flag(args, "--force") {
+                    params.push("force", std.json.Value.Bool(true))
+                }
+                loop (i: u64 = 1) {
+                    if i >= args.len() {
+                        break
+                    }
+                    if !args[i].starts_with("-") {
+                        params.push("genre", std.json.Value.Str(args[i].clone()))
+                        break
+                    }
+                    continue(i + 1)
+                }
+                return ipc_json(env, "job.cache", params.finish())?
+            }
+            std.sys.Stdio.write_out("${library.stats_json(env.music_root, env.library_db).encode()}\n")?
+            return 0
+        }
+        if cmd == "scrobble" {
+            if args.len() >= 2 && (args[1] == "now-playing" || args[1] == "nowplaying") {
+                return ipc_json(env, "scrobble.now_playing", std.json.Value.Null)?
+            }
+            if args.len() >= 2 && args[1] == "submit" {
+                let started: i64 = 0
+                loop (i: u64 = 2) {
+                    if i >= args.len() {
+                        break
+                    }
+                    if args[i] == "--started" && i + 1 < args.len() {
+                        started = try { std.num.parse_i64(args[i + 1])? } catch { _ => 0 }
+                    }
+                    continue(i + 1)
+                }
+                let params = std.json.object()
+                params.push("started", std.json.Value.from_i64(started))
+                return ipc_json(env, "scrobble.submit", params.finish())?
+            }
+            if args.len() >= 2 && args[1] == "recent" {
+                return print_scrobble_recent(env, args)?
+            }
+            if args.len() >= 2 && args[1] == "touch" {
+                let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+                let path = match resp.data.get_view("path") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                if path.len() == 0 {
+                    return 0
+                }
+                let artist = match resp.data.get_view("artist") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let title = match resp.data.get_view("title") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let album = match resp.data.get_view("album") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                library.scrobble_touch(std.path.join(env.state_dir, "scrobble.jsonl"), path, artist, title, album)?
+                return 0
+            }
+            say_err("usage: evoplayer-blood scrobble auth|token|now-playing|submit|recent|touch")
+            return 1
+        }
+        if cmd == "warm" {
+            if args.len() >= 2 && !args[1].starts_with("-") {
+                let params = std.json.object()
+                params.push("path", std.json.Value.Str(args[1].clone()))
+                let resp = ipc.call(env.socket_path, 1, "library.warm", params.finish())?
+                if !resp.ok {
+                    say_err("${resp.error}")
+                    return 1
+                }
+                let art = library.ensure_art(env.library_db, env.cache_dir, env.music_root, args[1])
+                if has_flag(args, "--json") {
+                    std.sys.Stdio.write_out("${warm_result_json(env, args[1]).encode()}\n")?
+                } else {
+                    std.sys.Stdio.write_out("$art\n")?
+                }
+                return 0
+            }
+            say_err("usage: evoplayer-blood warm <path> [--json] | evoplayer-blood warm --all [<folder>] [--json] | evoplayer-blood warm --batch <paths...>")
+            return 1
+        }
+        if cmd == "soundcloud" {
+            if args.len() >= 2 && args[1] == "search" {
+                return print_soundcloud_search(env, args)?
+            }
+            say_err("usage: evoplayer-blood soundcloud search <query>")
+            return 1
+        }
+        if cmd == "art" {
+            if args.len() >= 2 && args[1] == "maintain" {
+                return ipc_json(env, "job.art_maintain", std.json.Value.Null)?
+            }
+            say_err("usage: evoplayer-blood art maintain")
+            return 1
+        }
+        if cmd == "sort" {
+            let params = std.json.object()
+            params.push("name", std.json.Value.Str("current"))
+            params.push("limit", std.json.Value.from_i64(100000))
+            return ipc_json(env, "library.playlist.tracks", params.finish())?
+        }
+        if cmd == "jsonlog" {
+            if args.len() >= 2 && args[1] == "queue-up-next" {
+                let params = std.json.object()
+                params.push("limit", std.json.Value.from_i64(8))
+                return ipc_json(env, "queue.up_next", params.finish())?
+            }
+            if args.len() >= 2 && args[1] == "scrobble-recent" {
+                let text = std.sys.Fs.read_text(std.path.join(env.state_dir, "scrobble.jsonl")) ?? ""
+                std.sys.Stdio.write_out("$text")?
+                return 0
+            }
+            say_err("usage: evoplayer-blood jsonlog scrobble-recent|queue-up-next")
+            return 1
+        }
+        if cmd == "lastfm" {
+            if args.len() >= 4 && args[1] == "recording-mbid" {
+                let query = lastfm_query(args)
+                let body = proc.capture("curl", ["-fsSL", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "https://musicbrainz.org/ws/2/recording/"], 200000)?
+                let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+                let mbid = match parsed.get_view("recordings") {
+                    .Some(list) => {
+                        if list.len() == 0 {
+                            ""
+                        } else {
+                            match list.at_view(0) {
+                                .Some(item) => match item.get_view("id") {
+                                    .Some(v) => v.as_str() ?? "",
+                                    .None => "",
+                                },
+                                .None => "",
+                            }
+                        }
+                    },
+                    .None => "",
+                }
+                std.sys.Stdio.write_out("$mbid")?
+                return 0
+            }
+            say_err("usage: evoplayer-blood lastfm recording-mbid <artist> <title>")
+            return 1
+        }
+        if cmd == "placement" {
+            return print_placement(env, args)?
+        }
+        if cmd == "vinyl" {
+            say_err("usage: evoplayer-blood vinyl by-label")
+            return 1
+        }
+        say_err("evoplayer: unknown command \"$cmd\"")
+        1
+    }
+}
+
+test "version string is set" {
+    assert VERSION.starts_with("0.0.0-blood")
+}
+
+test "download plan finds url after flags" {
+    let args: Vec<str> = ["download", "--no-import", "https://soundcloud.com/artist/track"]
+    let (kind, url) = plan_download(args, 1)
+    assert kind == "url"
+    assert url == "https://soundcloud.com/artist/track"
+}
+
+test "download plan likes sync without url" {
+    let bare: Vec<str> = ["download"]
+    let (kind, _) = plan_download(bare, 1)
+    assert kind == "likes"
+    let flagged: Vec<str> = ["download", "--import"]
+    let (kind2, _) = plan_download(flagged, 1)
+    assert kind2 == "likes"
+}
+
+test "download plan usage for no-import without url" {
+    let args: Vec<str> = ["download", "--no-import"]
+    let (kind, _) = plan_download(args, 1)
+    assert kind == "usage"
+}
+
+test "download plan rejects unsupported url" {
+    let args: Vec<str> = ["download", "https://example.com/track"]
+    let (kind, _) = plan_download(args, 1)
+    assert kind == "unsupported"
+}
+
+test "like path skips flags" {
+    let args: Vec<str> = ["like", "--json", "/music/track.mp3"]
+    assert like_path(args) == "/music/track.mp3"
+}
+
+test "like path skips favorite and toggle words" {
+    let args: Vec<str> = ["favorite", "toggle", "--json", "track.mp3"]
+    assert like_path(args) == "track.mp3"
+}
+
+test "sanitize cli output stays one line" {
+    let cleaned = one_line(library.sanitize_filename_part("A\nB"))
+    assert !cleaned.contains("\n")
+    assert cleaned == "A B"
+}
+
+test "slugify matches Go NFD folding on accented strings" {
+    assert library.slugify("Café") == "cafe"
+    assert library.slugify("naïve") == "naive"
+    assert library.slugify("Motörhead") == "motorhead"
+    assert library.slugify("Björk") == "bjork"
+    assert library.slugify("São Paulo") == "sao_paulo"
+    assert library.slugify("Ångström") == "angstrom"
+    assert library.slugify("Ñandú") == "nandu"
+    assert library.slugify("e\u{301}clair") == "eclair"
+}
+
+test "playlist reserved names stay blocked" {
+    assert reserved_playlist_name("current")
+    assert reserved_playlist_name("Mixes")
+    assert !reserved_playlist_name("night drive")
+}
+
+test "vinyl release folders keep Go label prefixes" {
+    assert vinyl_is_release("abc123")
+    assert vinyl_label("abc123") == "abc"
+    assert vinyl_label("medi-foo") == "medi"
+    assert vinyl_label("whitelabel-x") == "whitelabel"
+    assert vinyl_label("dubstep_collection_9") == "_misc"
+}
