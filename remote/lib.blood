@@ -3238,38 +3238,59 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
             _ => false,
         }
     }
-    let rows = try {
-        proc.capture("sqlite3", ["-readonly", copy.clone(), "SELECT ifnull(value,''), hex(encrypted_value) FROM cookies WHERE name='oauth_token' AND (host_key='soundcloud.com' OR host_key='.soundcloud.com') ORDER BY CASE WHEN host_key='soundcloud.com' THEN 0 ELSE 1 END;"], 65536)?
+    let rows: Vec<(str, Vec<u8>)> = try {
+        let db = bsqlite.Database.open(copy.clone())?
+        let out: Vec<(str, Vec<u8>)> = try {
+            let res = db.query("SELECT ifnull(value,''), encrypted_value FROM cookies WHERE name='oauth_token' AND (host_key='soundcloud.com' OR host_key='.soundcloud.com') ORDER BY CASE WHEN host_key='soundcloud.com' THEN 0 ELSE 1 END")?
+            let pairs: Vec<(str, Vec<u8>)> = []
+            loop (i: u64 = 0) {
+                if i >= res.len() {
+                    break pairs
+                }
+                match res.get(i) {
+                    .Some(row) => {
+                        let plain_val = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
+                        let enc_bytes: Vec<u8> = []
+                        if row.vals.len() > 1 {
+                            match row.vals[1].as_blob() {
+                                .Some(raw) => {
+                                    loop (b: u64 = 0) {
+                                        if b >= raw.len() { break }
+                                        enc_bytes.push(raw[b])
+                                        continue(b + 1)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                        pairs.push((plain_val, enc_bytes))
+                    },
+                    .None => {},
+                }
+                continue(i + 1)
+            }
+        } catch {
+            _ => [],
+        }
+        bsqlite.Database.close(move db)
+        out
     } catch {
-        _ => "",
+        _ => [],
     }
     let passwords: Vec<str> = [keyring_password(app.clone()), keyring_password(std.text.lower(app)), "peanuts"]
     let found = ""
-    for line in rows.lines() {
-        if found.len() > 0 {
+    loop (i: u64 = 0) {
+        if found.len() > 0 || i >= rows.len() {
             break
         }
-        let parts = line.split("|")
-        if parts.len() == 0 {
-            continue
-        }
-        let plain = match_oauth(parts[0].trim())
+        let plain = match_oauth(rows[i].0.trim())
         if plain.len() > 0 {
             found = plain
             break
         }
-        if parts.len() < 2 || parts[1].trim().len() == 0 {
-            continue
-        }
-        let blob: Vec<u8> = []
-        let decoded = try {
-            blob.push_hex_decoded(parts[1].trim())?
-            true
-        } catch {
-            _ => false,
-        }
-        if !decoded {
-            continue
+        let blob = rows[i].1.clone()
+        if blob.len() == 0 {
+            continue(i + 1)
         }
         loop (p: u64 = 0) {
             if p >= passwords.len() {
@@ -3285,6 +3306,7 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
             }
             continue(p + 1)
         }
+        continue(i + 1)
     }
     let _ = try {
         std.sys.Fs.remove(copy.clone())?
@@ -4874,13 +4896,26 @@ test "youtube id validates host and delimiters" {
     assert youtube_id("https://evil.test/?v=abcdef12345") == ""
 }
 
-test "browser cookie oauth token cleans up temp files" {
+test "browser cookie oauth token reads via bsqlite and cleans up temp files" {
     provide { std.sys.Host } {
-        let tok = oauth_token()
-        // Only require a non-empty token when a local SoundCloud session or env var exists.
-        if (std.sys.Env.var("SOUNDCLOUD_OAUTH_TOKEN") ?? "").len() > 0 {
-            assert tok.len() > 16
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-cookie-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "Cookies")
+        let db = bsqlite.Database.open_rw(db_path.clone())?
+        let wrote = try {
+            db.exec("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB)")?
+            db.exec("INSERT INTO cookies VALUES ('.soundcloud.com', 'oauth_token', '2-123456-987654-abcdef0123456789', X'')")?
+            true
+        } catch {
+            err => {
+                bsqlite.Database.close(move db)
+                fail err
+            },
         }
+        let _ = wrote
+        bsqlite.Database.close(move db)
+        let got = cookie_token(db_path, "Brave")
+        assert got == "2-123456-987654-abcdef0123456789"
     }
 }
 
