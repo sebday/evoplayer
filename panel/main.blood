@@ -2080,6 +2080,8 @@ priv fn blank_model(move error: str) -> Model {
         queue_rows: [],
         wave_path: "",
         text_editing: false,
+        last_click_idx: -1,
+        last_click_ns: 0,
     }
 }
 
@@ -2221,6 +2223,8 @@ priv fn load_state() -> Model needs { std.sys.Unix, std.sys.Net, std.sys.Env, st
             queue_rows: [],
             wave_path: "",
             text_editing: false,
+            last_click_idx: -1,
+            last_click_ns: 0,
         }
     }
     load_library(mut mut_model)
@@ -3263,7 +3267,10 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     })
     let field_style = v.style(ui.Style.plain().with_color(fg).with_bg(theme_faint()).with_radius(8.0).with_font(ui_font(15.0)).with_pad_xy(10.0, 6.0))
     let root_style = v.style(ui.Style.plain().with_bg(bg).with_color(fg).with_font(ui_font(15.0)).with_pad(ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 10.0, specified: true }))
-    let banner_style = v.style(ui.Style.plain().with_bg(theme_mantle()).with_radius(8.0).with_pad(ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }))
+    let banner_style = v.style(ui.Style {
+        clip_children: true,
+        ..ui.Style.plain().with_bg(theme_mantle()).with_radius(8.0).with_pad(ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true })
+    })
     let banner_inner = v.style(ui.Style.plain().with_pad(ui.Insets { left: 18.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }))
     let banner_text_pad = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, top: 18.0, right: 8.0, bottom: 14.0, specified: true }))
     let cover_style = v.style(ui.Style.plain().with_radius(0.0))
@@ -3272,10 +3279,21 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let divider = v.style(ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.08)))
     let tile_sel_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.16)).with_radius(10.0).with_pad_all(8.0))
     let tile_off_style = v.style(ui.Style.plain().with_bg(ui.Color.clear()).with_hover_bg(ui.Color.srgb(205, 214, 244, 0.06)).with_radius(10.0).with_pad_all(8.0))
-    let tile_art_style = v.style(ui.Style.plain().with_radius(10.0))
+    let tile_art_style = v.style(ui.Style {
+        clip_children: true,
+        ..ui.Style.plain().with_radius(10.0)
+    })
     let tile_ph_style = v.style(ui.Style.plain().with_bg(theme_mantle()).with_radius(10.0))
-    let row_ph_style = v.style(ui.Style.plain().with_bg(theme_mantle()).with_radius(4.0))
-    let row_sel_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.22)).with_radius(6.0).with_pad_xy(6.0, 4.0))
+    let row_art_style = v.style(ui.Style {
+        clip_children: true,
+        ..ui.Style.plain().with_radius(6.0)
+    })
+    let row_ph_style = v.style(ui.Style.plain().with_bg(theme_mantle()).with_radius(6.0))
+    let row_sel_style = v.style(ui.Style {
+        border_w: 1.0,
+        border: Option.Some(ui.Color.srgb(137, 180, 250, 0.50)),
+        ..ui.Style.plain().with_bg(ui.Color.srgb(64, 74, 106, 0.92)).with_radius(6.0).with_pad_xy(6.0, 4.0)
+    })
     let row_cur_style = v.style(ui.Style.plain().with_bg(good).with_radius(6.0).with_pad_xy(6.0, 4.0))
     let row_pick_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(137, 180, 250, 0.20)).with_radius(6.0).with_pad_xy(6.0, 4.0))
     let row_off_style = v.style(ui.Style.plain().with_bg(ui.Color.clear()).with_radius(6.0).with_pad_xy(6.0, 4.0))
@@ -3730,7 +3748,9 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             v.col_ix(i, ui.Box { gap: 6.0, align: ui.Align.Center, style: if s.sel == i.to_i64() { tile_sel_style } else { tile_off_style } }) { mut v =>
                                 v.on_click(Msg.OpenPlaylist { name: row.name.clone() })
                                 if slot < s.thumbs.len() && !s.thumbs[slot].is_none() {
-                                    v.image_styled("cov-$i", ui.Size { w: tile, h: tile }, s.thumbs[slot], tile_art_style)
+                                    v.col("covw-$i", ui.Box { w: ui.Sizing.Fixed { pt: tile }, h: ui.Sizing.Fixed { pt: tile }, style: tile_art_style }) { mut v =>
+                                        v.image("cov-$i", ui.Size { w: tile, h: tile }, s.thumbs[slot])
+                                    }
                                 } else {
                                     v.rect("cph-$i", ui.Box { w: ui.Sizing.Fixed { pt: tile }, h: ui.Sizing.Fixed { pt: tile }, style: tile_ph_style })
                                 }
@@ -3787,17 +3807,14 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             row_off_style
                         }
                         v.row("q-$i", ui.Box { gap: 12.0, h: ui.Sizing.Fixed { pt: 64.0 }, align: ui.Align.Center, style: row_style }) { mut v =>
-                            let click_msg: Option<Msg> = if s.view == "discover" && row.id != 0 {
-                                .Some(Msg.PreviewDiscover { id: row.id })
-                            } else if s.view == "queue" {
-                                .Some(Msg.PlayPath { path: row.path.clone() })
-                            } else if row.path.len() > 0 {
-                                .Some(Msg.PlayFrom { path: row.path.clone() })
-                            } else if row.id != 0 || row.id_text.len() > 0 || row.url.len() > 0 {
-                                .Some(Msg.PlayRemote { source: row.source.clone(), id: row_remote_id(row.id, row.id_text.clone()), url: row.url.clone() })
-                            } else {
-                                .None
-                            }
+                            let click_msg: Option<Msg> = .Some(Msg.ClickTrack {
+                                index: i.to_i64(),
+                                path: row.path.clone(),
+                                id: row.id,
+                                id_text: row.id_text.clone(),
+                                source: row.source.clone(),
+                                url: row.url.clone(),
+                            })
                             match click_msg.clone() {
                                 .Some(m) => v.on_click(m),
                                 .None => {},
@@ -3848,7 +3865,9 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                 })
                             }
                             if slot < s.thumbs.len() && !s.thumbs[slot].is_none() {
-                                v.image("qcov-$i", ui.Size { w: 46.0, h: 46.0 }, s.thumbs[slot])
+                                v.col("qcovw-$i", ui.Box { w: ui.Sizing.Fixed { pt: 46.0 }, h: ui.Sizing.Fixed { pt: 46.0 }, style: row_art_style }) { mut v =>
+                                    v.image("qcov-$i", ui.Size { w: 46.0, h: 46.0 }, s.thumbs[slot])
+                                }
                             } else {
                                 v.rect("qph-$i", ui.Box { w: ui.Sizing.Fixed { pt: 46.0 }, h: ui.Sizing.Fixed { pt: 46.0 }, style: row_ph_style })
                             }
@@ -3982,7 +4001,7 @@ priv fn send_eq(s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sy
     let _ = call("eq.set", params.finish())
 }
 
-pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     provide { std.sys.Host, ui.WindowHost } {
         let s = load_state()
         let sock_path = paths.load().socket_path
@@ -4016,6 +4035,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                     Msg.Like => false,
                     Msg.LikePlaying => false,
                     Msg.LikeRow { .. } => false,
+                    Msg.ClickTrack { .. } => false,
                     Msg.Search { q: _ } => false,
                     Msg.TagTitle { q: _ } => false,
                     Msg.TagArtist { q: _ } => false,
@@ -4125,6 +4145,36 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, 
                             play_page_from(st.tracks, track_index(st.tracks, path))
                         } else {
                             play_one(path)
+                        }
+                    },
+                    Msg.ClickTrack { index, path, id, id_text, source, url } => {
+                        let now = std.sys.Clock.now()
+                        let is_double = index == st.last_click_idx && now >= st.last_click_ns && (now - st.last_click_ns) <= 400000000u64
+                        if is_double {
+                            st.last_click_idx = -1
+                            st.last_click_ns = 0
+                            st.sel = -1
+                            if st.view == "discover" && id != 0 {
+                                preview_discover(st, id)
+                            } else if st.view == "queue" && path.len() > 0 {
+                                play_one(path)
+                            } else if path.len() > 0 {
+                                if st.query.trim().len() > 0 {
+                                    play_one(path)
+                                } else if entity_page(st) || (st.view == "playlists" && st.open_name.len() > 0) {
+                                    play_page_from(st.tracks, track_index(st.tracks, path))
+                                } else {
+                                    play_one(path)
+                                }
+                            } else if id != 0 || id_text.len() > 0 || url.len() > 0 {
+                                play_remote_or_toggle(st, source, row_remote_id(id, id_text), url)
+                            }
+                            apply_transport(mut st)
+                            follow_queue(mut st)
+                        } else {
+                            st.sel = index
+                            st.last_click_idx = index
+                            st.last_click_ns = now
                         }
                     },
                     Msg.LikeRow { path, id, id_text, source, url, artist, title, liked } => {

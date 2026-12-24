@@ -19,6 +19,7 @@ pub enum Msg {
     OpenPlaylist { name: str }
     PlayPath { path: str }
     PlayFrom { path: str }
+    ClickTrack { index: i64, path: str, id: i64, id_text: str, source: str, url: str }
     LikeRow { path: str, id: i64, id_text: str, source: str, url: str, artist: str, title: str, liked: bool }
     PlayRemote { source: str, id: str, url: str }
     PlayIncoming { path: str }
@@ -260,4 +261,6 @@ pub struct Model {
     queue_rows: Vec<TrackRow>,
     wave_path: str,
     text_editing: bool,
+    last_click_idx: i64,
+    last_click_ns: u64,
 }
