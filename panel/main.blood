@@ -1303,7 +1303,7 @@ fn job_detail(s: Model) -> str {
     }
     if s.job_total > 0 {
         if parts.len() > 0 {
-            parts.push("   ·   ")
+            parts.push(" · ")
         }
         std.text.push_i64(mut parts, s.job_done)
         parts.push(" / ")
@@ -1311,7 +1311,7 @@ fn job_detail(s: Model) -> str {
     }
     if s.job_phase.len() > 0 {
         if parts.len() > 0 {
-            parts.push("   ·   ")
+            parts.push(" · ")
         }
         parts.push(s.job_phase.clone())
     }
@@ -3381,7 +3381,7 @@ priv fn banner_stats(s: Model) -> str {
         stats
     } else if s.tracks.len() > 0 {
         let stats = counted(s.tracks.len().to_i64(), if s.query.trim().len() > 0 { "result" } else { "track" })
-        stats.push("  ·  ")
+        stats.push(" · ")
         stats.push(long_clock(queue_seconds(s)))
         stats
     } else if s.index_rows.len() > 0 {
@@ -4104,7 +4104,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                             if row.artist.len() > 0 || row.album.len() > 0 {
                                                 let upper = row.artist.clone()
                                                 if row.artist.len() > 0 && row.album.len() > 0 {
-                                                    upper.push("  ·  ")
+                                                    upper.push(" · ")
                                                 }
                                                 if row.album.len() > 0 {
                                                     upper.push(row.album.clone())
