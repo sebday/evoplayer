@@ -24,6 +24,7 @@ priv struct Biquad {
     live: bool,
 }
 
+@budget(max_heap_allocs: 0)
 priv fn Biquad.identity() -> Biquad {
     Biquad {
         b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
@@ -33,7 +34,10 @@ priv fn Biquad.identity() -> Biquad {
     }
 }
 
-priv fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64) {
+@budget(max_heap_allocs: 0)
+priv fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64)
+    requires f0 > 0.0 && f0 < OUTPUT_RATE * 0.5
+{
     if gain_db > -0.05 && gain_db < 0.05 {
         b.live = false
         return
@@ -67,6 +71,7 @@ priv fn Biquad.set_peaking(mut b: Biquad, f0: f64, gain_db: f64) {
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
     let y = b.b0 * x + b.b1 * b.x1_l + b.b2 * b.x2_l - b.a1 * b.y1_l - b.a2 * b.y2_l
     b.x2_l = b.x1_l
@@ -76,6 +81,7 @@ priv fn Biquad.step_l(mut b: Biquad, x: f64) -> f64 {
     y
 }
 
+@budget(max_heap_allocs: 0)
 priv fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
     let y = b.b0 * x + b.b1 * b.x1_r + b.b2 * b.x2_r - b.a1 * b.y1_r - b.a2 * b.y2_r
     b.x2_r = b.x1_r
@@ -85,6 +91,7 @@ priv fn Biquad.step_r(mut b: Biquad, x: f64) -> f64 {
     y
 }
 
+@budget(max_heap_allocs: 0)
 priv fn soft_clip(x: f64) -> f64 {
     if x > 0.85 {
         0.85 + std.f64.tanh((x - 0.85) / 0.15) * 0.15

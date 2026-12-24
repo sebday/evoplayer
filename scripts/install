@@ -29,9 +29,9 @@ mkdir -p "$BLOOD_BUILD" "$EVOPLAYER_LIB"
 
 (
   cd "$BLOOD_ROOT"
-  blood build player.main -o "${BLOOD_BUILD}/evoplayer-blood"
+  blood build --release player.main -o "${BLOOD_BUILD}/evoplayer-blood"
   BLOOD_CC="${BLOOD_CC:-${HOME}/.local/libexec/blood-cc}" \
-    blood build panel.main -o "${BLOOD_BUILD}/evoplayer-blood-panel"
+    blood build --release panel.main -o "${BLOOD_BUILD}/evoplayer-blood-panel"
   clang -O2 -Wall -Wextra mpris/bridge.c -o "${BLOOD_BUILD}/evoplayer-blood-mpris" $(pkg-config --cflags --libs dbus-1)
 )
 

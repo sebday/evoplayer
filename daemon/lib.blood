@@ -400,6 +400,7 @@ priv fn job_busy_fail(s: Server) -> ipc.Outcome {
     ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, msg)
 }
 
+@derive(Copy)
 pub enum Step {
     Moved { n: u64 }
     Blocked
@@ -767,7 +768,7 @@ priv fn Server.viz_compute(mut s: Server, snap: playback.Status) -> Vec<f64> nee
     s.viz_compute_samples(snap, samples)
 }
 
-fn Server.viz_compute_samples(mut s: Server, snap: playback.Status, samples: Vec<f64>) -> Vec<f64> needs { std.sys.Process, std.sys.Fs } {
+fn Server.viz_compute_samples(mut s: Server, snap: playback.Status, samples: Vec<f64>) -> Vec<f64> needs { std.sys.Fs } {
     if snap.path.len() == 0 {
         s.reset_viz()
         s.viz_track = ""
@@ -778,10 +779,10 @@ fn Server.viz_compute_samples(mut s: Server, snap: playback.Status, samples: Vec
         s.viz_track = snap.path.clone()
         s.viz_gen = s.viz_gen + 1
     }
-    let main_fft = viz_fft(samples.clone(), 4096)
+    let main_fft = viz_fft(samples, 4096)
     let re = main_fft.0
     let im = main_fft.1
-    let bass = viz_fft(samples.clone(), 8192)
+    let bass = viz_fft(samples, 8192)
     let bass_re = bass.0
     let bass_im = bass.1
     s.ensure_viz_cfg()
@@ -2992,7 +2993,7 @@ priv fn SlowWorker.start(move w: SlowWorker, bin: str, req: SlowReq) -> SlowWork
     }
 }
 
-priv fn drain_stdout_ready(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) needs { std.sys.Process } {
+priv fn drain_stdout_ready(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
     loop {
         let n = try {
             std.sys.IoChild.read_stdout_within(mut child, mut out, 0)?
@@ -3005,7 +3006,7 @@ priv fn drain_stdout_ready(mut child: std.sys.IoChild, mut out: std.bytes.Bytes)
     }
 }
 
-priv fn drain_stdout_rest(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) needs { std.sys.Process } {
+priv fn drain_stdout_rest(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
     loop {
         let n = try {
             std.sys.IoChild.read_stdout_some(mut child, mut out)?
@@ -3494,6 +3495,8 @@ priv fn reap_mpris(move child: Option<std.sys.IoChild>) -> Option<std.sys.IoChil
 
 pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.IoError needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let s = Server.from_env_paths(env.library_db, env.likes_file, env.incoming_dir, env.blood_bin, env.state_dir, env.music_root, env.music_config)
+    let _ = library.rebuild_fts(s.library_db)
+    let _ = library.checkpoint_wal(s.library_db)
     restore_player(mut s)
     persist_blood(mut s)
     let engine = playback.Engine.idle()
@@ -3533,6 +3536,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
         match failed {
             .Some(value) => {
                 persist_blood(mut s)
+                let _ = library.checkpoint_wal(s.library_db)
                 playback.Engine.close(move engine)
                 jobs.Worker.close(move worker)
                 SlowWorker.close(move slow)
@@ -3577,6 +3581,8 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
                     s.discover_by_path = Map.new()
                 }
                 if was_running && s.job_status == "done" && (s.job_name == "import" || s.job_name == "cache" || s.job_name == "scan" || s.job_name == "download" || s.job_name == "download-url" || s.job_name == "like-link") {
+                    let _ = library.rebuild_fts(s.library_db)
+                    let _ = library.checkpoint_wal(s.library_db)
                     s.enrich()
                     broadcast_state(mut s)
                     if s.job_name != "cache" && s.job_name != "scan" {

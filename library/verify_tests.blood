@@ -197,3 +197,59 @@ test "canonical SQLite waveform store saves and loads peaks" {
         assert loaded[4] == 17
     }
 }
+
+test "property: fts_query_for only emits balanced quoted prefix terms or empty fallback" {
+    verify.property(.{ name: "fts_query_safe", seed: 407u64, trials: 200u64 }) { mut t =>
+        let chunks: Vec<str> = ["dub", "step", "2025", " ", "\t", "Ê", "\"", "*", "-", "bass", "mix"]
+        let n = t.uint_span(0u64, 8u64)
+        let q = ""
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            q.push(chunks[t.uint_span(0u64, chunks.len() - 1u64)])
+            continue(i + 1)
+        }
+        let mode = match t.uint_span(0u64, 5u64) {
+            0u64 => "search",
+            1u64 => "artist",
+            2u64 => "album",
+            3u64 => "label",
+            4u64 => "genre",
+            _ => "year",
+        }
+        let out = fts_query_for(mode, q)
+        if mode == "year" {
+            out.len() == 0
+        } else if out.len() == 0 {
+            true
+        } else {
+            out.ends_with("\"*")
+        }
+    }
+}
+
+test "FTS5 search index and WAL checkpoint work end-to-end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-fts-wal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        ensure_schema(db)?
+        let conn = open_rw(db)?
+        let _ = try {
+            conn.exec("INSERT INTO tracks(path, genre, parent_dir, title, artist, album, year, label, duration, liked, mtime, size) VALUES('/m/1.mp3', 'Dubstep', '/m', 'Left Lung', 'Hypho', 'DUPLOCXX007', '2024', 'DUPLOC', 252.0, 1, 1, 1), ('/m/2.mp3', 'Drum & Bass', '/m', '2025 UNRELEASED MIX', 'DÊTRE', '', '2025', '', 1445.0, 0, 1, 1)")?
+        } catch {
+            err => {
+                bsqlite.Database.close(move conn)
+                fail err
+            },
+        }
+        bsqlite.Database.close(move conn)
+        assert rebuild_fts(db)
+        assert checkpoint_wal(db)
+        let hit_prefix = search(db, "search", "hyph")?
+        assert hit_prefix.len() == 1 && hit_prefix[0].artist == "Hypho"
+        let hit_substr = search(db, "search", "step")?
+        assert hit_substr.len() == 1 && hit_substr[0].genre == "Dubstep"
+        let hit_utf8 = search(db, "artist", "dêtre")?
+        assert hit_utf8.len() == 1 && hit_utf8[0].artist == "DÊTRE"
+    }
+}

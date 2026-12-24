@@ -283,15 +283,155 @@ priv fn search_hit(track: Track, mode: str, query: str) -> bool {
     hay.contains(needle)
 }
 
+priv fn fts_query_for(mode: str, query: str) -> str {
+    let trimmed = query.trim()
+    if trimmed.len() == 0 || mode == "year" {
+        return ""
+    }
+    let col = if mode == "artist" {
+        "artist"
+    } else if mode == "album" {
+        "album"
+    } else if mode == "label" {
+        "label"
+    } else if mode == "genre" {
+        "genre"
+    } else {
+        ""
+    }
+    let out = ""
+    let tok = ""
+    let n_tok: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= trimmed.len() {
+            break
+        }
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if ok {
+            tok.push(trimmed[i..i + 1])
+        } else if b == ' ' || b == '\t' {
+            if tok.len() > 0 {
+                if n_tok > 0 {
+                    out.push(" ")
+                }
+                if col.len() > 0 {
+                    out.push(col)
+                    out.push(":")
+                }
+                out.push("\"")
+                out.push(tok)
+                out.push("\"*")
+                n_tok += 1
+                tok = ""
+            }
+        } else {
+            return ""
+        }
+        continue(i + 1)
+    }
+    if tok.len() > 0 {
+        if n_tok > 0 {
+            out.push(" ")
+        }
+        if col.len() > 0 {
+            out.push(col)
+            out.push(":")
+        }
+        out.push("\"")
+        out.push(tok)
+        out.push("\"*")
+    }
+    out
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break true
+        }
+        if s.byte(i) >= 128u8 {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
 /// Library search matching Go find modes: search, artist, album, label, genre, year.
+/// Uses the native `bsqlite` FTS5 index for fast prefix queries, parameterized SQL `LIKE`
+/// for ASCII substrings, and Unicode-aware `std.text.lower` matching for non-ASCII queries.
 pub fn search(db_path: str, mode: str, query: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = query_tracks(db_path, "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks", [])?
+    let trimmed = query.trim()
+    if trimmed.len() == 0 {
+        return []
+    }
+    if mode == "year" {
+        return query_tracks(
+            db_path,
+            "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks WHERE year = ?1",
+            [bsqlite.OwnedVal.text(trimmed)],
+        )?
+    }
+    if !is_ascii_str(query) {
+        let rows = query_tracks(db_path, "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks", [])?
+        let out: Vec<Track> = []
+        loop (i: u64 = 0) {
+            if i >= rows.len() {
+                break out
+            }
+            if search_hit(rows[i], mode, query) {
+                out.push(rows[i].clone())
+            }
+            continue(i + 1)
+        }
+        return out
+    }
+    let fts_q = fts_query_for(mode, trimmed)
+    if fts_q.len() > 0 {
+        let fts_rows = try {
+            query_tracks(
+                db_path,
+                "SELECT t.path, t.genre, t.title, t.artist, t.album, t.year, t.label, t.duration, t.art, t.waveform, t.liked FROM tracks t JOIN tracks_fts f ON f.rowid = t.rowid WHERE tracks_fts MATCH ?1",
+                [bsqlite.OwnedVal.text(fts_q)],
+            )?
+        } catch {
+            _ => [],
+        }
+        if fts_rows.len() > 0 {
+            let out: Vec<Track> = []
+            loop (i: u64 = 0) {
+                if i >= fts_rows.len() {
+                    break
+                }
+                if search_hit(fts_rows[i], mode, query) {
+                    out.push(fts_rows[i].clone())
+                }
+                continue(i + 1)
+            }
+            if out.len() > 0 {
+                return out
+            }
+        }
+    }
+    let pat = "%${std.text.lower(query)}%"
+    let sql = if mode == "artist" {
+        "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks WHERE lower(artist) LIKE ?1"
+    } else if mode == "album" {
+        "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks WHERE lower(album) LIKE ?1"
+    } else if mode == "label" {
+        "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks WHERE lower(label) LIKE ?1"
+    } else if mode == "genre" {
+        "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks WHERE lower(genre) LIKE ?1"
+    } else {
+        "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks WHERE lower(title || ' ' || artist || ' ' || album || ' ' || genre || ' ' || year || ' ' || label) LIKE ?1"
+    }
+    let rows = query_tracks(db_path, sql, [bsqlite.OwnedVal.text(pat)])?
     let out: Vec<Track> = []
     loop (i: u64 = 0) {
         if i >= rows.len() {
             break out
         }
-        if search_hit(rows[i].clone(), mode, query) {
+        if search_hit(rows[i], mode, query) {
             out.push(rows[i].clone())
         }
         continue(i + 1)
@@ -474,12 +614,63 @@ fn open_rw(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlit
     let db = bsqlite.Database.open_rw(db_path)?
     db.set_busy_timeout(std.time.millis(5000))
     let _ = try {
-        let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
+        let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;")?
         true
     } catch {
         _ => false,
     }
     db
+}
+
+/// Truncates the SQLite WAL back into the main database file so the `-wal` file stays bounded.
+pub fn checkpoint_wal(db_path: str) -> bool needs { std.sys.Fs } {
+    if db_path.len() == 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return false
+    }
+    let opened = try {
+        Option.Some(open_rw(db_path)?)
+    } catch {
+        _ => Option<bsqlite.Database>.None,
+    }
+    match opened {
+        .None => false,
+        .Some(db) => {
+            let ok = try {
+                let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+                true
+            } catch {
+                _ => false,
+            }
+            bsqlite.Database.close(move db)
+            ok
+        },
+    }
+}
+
+/// Rebuilds the `tracks_fts` FTS5 virtual table from `tracks` so search-as-you-type stays fast.
+pub fn rebuild_fts(db_path: str) -> bool needs { std.sys.Fs } {
+    if db_path.len() == 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return false
+    }
+    let opened = try {
+        Option.Some(open_rw(db_path)?)
+    } catch {
+        _ => Option<bsqlite.Database>.None,
+    }
+    match opened {
+        .None => false,
+        .Some(db) => {
+            let ok = try {
+                let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(title, artist, album, genre, year, label);")?
+                let _ = db.exec("BEGIN; DELETE FROM tracks_fts; INSERT INTO tracks_fts(rowid, title, artist, album, genre, year, label) SELECT rowid, COALESCE(title,''), COALESCE(artist,''), COALESCE(album,''), COALESCE(genre,''), COALESCE(year,''), COALESCE(label,'') FROM tracks; COMMIT;")?
+                true
+            } catch {
+                _ => false,
+            }
+            bsqlite.Database.close(move db)
+            ok
+        },
+    }
 }
 
 priv fn query_tracks(db_path: str, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {

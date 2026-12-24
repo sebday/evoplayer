@@ -4089,7 +4089,7 @@ priv fn history_sort_counts(move names: Vec<str>, move counts: Vec<i64>) -> (Vec
 }
 
 priv fn history_named_counts(move names: Vec<str>, move counts: Vec<i64>, limit: i64) -> std.json.Value {
-    let (sorted_names, sorted_counts) = history_sort_counts(names.clone(), counts.clone())
+    let (sorted_names, sorted_counts) = history_sort_counts(names, counts)
     let take = if limit <= 0 { 10 } else { limit.to_u64() }
     let encoded = "["
     loop (i: u64 = 0) {

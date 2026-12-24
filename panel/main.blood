@@ -79,7 +79,7 @@ priv fn last_find(path: str, mark: str) -> i64 {
             break last
         }
         let found = try {
-            path.find_from(mark.clone(), at)?
+            path.find_from(mark, at)?
         } catch {
             NotFound => {
                 break last
@@ -720,7 +720,7 @@ priv fn list_chrome_h(s: Model, vw: f32) -> f64 {
     if s.help {
         h += 30.0
     }
-    if s.open_name.len() > 0 && s.entity_release_names.len() > 0 {
+    if s.open_name.len() > 0 && (s.view == "artists" || s.view == "labels") && s.entity_release_names.len() > 0 {
         h += 42.0
     }
     if s.open_name.len() > 0 && (s.view == "artists" || s.view == "albums" || s.view == "labels" || s.view == "genres" || s.view == "years") {
@@ -982,7 +982,7 @@ priv fn play_page_from(tracks: Vec<TrackRow>, index: i64) needs { std.sys.Unix, 
             break
         }
         let path = tracks[i].path.clone()
-        if path.len() > 0 && !path_in(queued.clone(), path.clone()) && !path_in(add.clone(), path.clone()) {
+        if path.len() > 0 && !path_in(queued, path) && !path_in(add, path) {
             add.push(path)
         }
         continue(i + 1)
@@ -1041,7 +1041,7 @@ priv fn restore_row_folders(old: Vec<TrackRow>, rows: Vec<TrackRow>) -> Vec<Trac
                 if j >= old.len() {
                     break
                 }
-                if old[j].folder.len() > 0 && row_match(old[j].clone(), row.clone()) {
+                if old[j].folder.len() > 0 && row_match(old[j], row) {
                     row.folder = old[j].folder.clone()
                     break
                 }
@@ -1422,7 +1422,7 @@ priv fn add_visible_page(s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.En
         if i >= paths.len() {
             break
         }
-        if !path_in(queued.clone(), paths[i].clone()) && !path_in(add.clone(), paths[i].clone()) {
+        if !path_in(queued, paths[i]) && !path_in(add, paths[i]) {
             add.push(paths[i].clone())
         }
         continue(i + 1)
@@ -1475,7 +1475,7 @@ priv fn add_grid(s: Model, name: str) needs { std.sys.Unix, std.sys.Net, std.sys
         if i >= rows.len() {
             break
         }
-        if rows[i].path.len() > 0 && !path_in(queued.clone(), rows[i].path.clone()) && !path_in(add.clone(), rows[i].path.clone()) {
+        if rows[i].path.len() > 0 && !path_in(queued, rows[i].path) && !path_in(add, rows[i].path) {
             add.push(rows[i].path.clone())
         }
         continue(i + 1)
@@ -3790,15 +3790,32 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
         if s.help {
             v.text("help", "up/down select, enter play, space play/pause, comma prev, period next, l like, e tags, h library, / find, esc back, pgup/pgdn page", muted_style)
         }
-        if s.open_name.len() > 0 && s.entity_release_names.len() > 0 {
-            v.row("releases", ui.Box { gap: 6.0 }) { mut v =>
+        if s.open_name.len() > 0 && (s.view == "artists" || s.view == "labels") && s.entity_release_names.len() > 0 {
+            let max_rel_w = fmax(160.0, vw - 96.0)
+            let rel_font = ui_font(13.0)
+            v.row("releases", ui.Box { gap: 6.0, align: ui.Align.Center }) { mut v =>
+                let used_w: f32 = 0.0
+                let shown_n: u64 = 0
                 loop (i: u64 = 0) {
                     if i >= s.entity_release_names.len() {
                         break
                     }
+                    let name = s.entity_release_names[i].clone()
+                    let chip_w = v.measure_text(name, rel_font) + 24.0
+                    if shown_n > 0 && used_w + chip_w > max_rel_w {
+                        break
+                    }
                     let rel_dir = if i < s.entity_release_dirs.len() { s.entity_release_dirs[i].clone() } else { "" }
-                    v.button_styled("relz-$i", s.entity_release_names[i].clone(), quiet, Msg.OpenRelease { name: s.entity_release_names[i].clone(), dir: rel_dir })
+                    v.button_styled("relz-$i", name.clone(), quiet, Msg.OpenRelease { name: name, dir: rel_dir })
+                    used_w += chip_w + 6.0
+                    shown_n += 1
                     continue(i + 1)
+                }
+                if shown_n < s.entity_release_names.len() {
+                    let rem = (s.entity_release_names.len() - shown_n).to_i64()
+                    let more = "+"
+                    std.text.push_i64(mut more, rem)
+                    v.text("relz-more", more, muted_style)
                 }
             }
         }

@@ -190,3 +190,39 @@ test "property: viz_compute_samples produces 100 finite bars in 0..=1 for arbitr
         }
     }
 }
+
+test "property: virtualized list window and follow math always keep rows in bounds" {
+    verify.property(.{ name: "vlist_window_bounds", seed: 502u64, trials: 300u64 }) { mut t =>
+        let pitch = 65.0
+        let total = t.uint_span(1u64, 5000u64)
+        let view_h = t.int_span(160, 1440).to_f64()
+        let raw_y = t.int_span(-500, 400000).to_f64()
+        let total_h = total.to_f64() * pitch
+        let max_s = if total_h > view_h { total_h - view_h } else { 0.0 }
+        let sy = if raw_y < 0.0 { 0.0 } else if raw_y > max_s { max_s } else { raw_y }
+        let anchor_i = (sy / pitch).to_i64()
+        let max_idx = total.to_i64() - 1
+        let anchor = (if anchor_i < 0 { 0 } else if anchor_i > max_idx { max_idx } else { anchor_i }).to_u64()
+        let within = sy - anchor.to_f64() * pitch
+        let first = if anchor > 2u64 { anchor - 2u64 } else { 0u64 }
+        let vis_rows = ((view_h / pitch).to_i64() + 5).to_u64()
+        let end_raw = anchor + vis_rows
+        let end = if end_raw > total { total } else { end_raw }
+        let ok_bounds = first <= anchor && anchor < end && end <= total
+        let ok_within = within >= -0.001 && within < pitch + 0.001
+        // Verify follow target brings an arbitrary playing track into [sy2, sy2 + view_h].
+        let play_at = t.uint_span(0u64, total - 1u64)
+        let rtop = play_at.to_f64() * pitch
+        let rbot = rtop + pitch
+        let sy2 = if rtop >= sy && rbot <= sy + view_h {
+            sy
+        } else if rtop < sy {
+            if play_at > 1u64 { (play_at - 1u64).to_f64() * pitch } else { 0.0 }
+        } else {
+            rbot - view_h + pitch
+        }
+        let sy2_clamped = if sy2 < 0.0 { 0.0 } else if sy2 > max_s { max_s } else { sy2 }
+        let ok_follow = rtop >= sy2_clamped - 0.001 && rbot <= sy2_clamped + view_h + 0.001
+        ok_bounds && ok_within && ok_follow
+    }
+}
