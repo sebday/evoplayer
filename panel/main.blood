@@ -4138,7 +4138,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                         }
                                         v.row("qright-$i", ui.Box { gap: 7.0, w: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
                                             if show_genre {
-                                                v.row("qgencol-$i", ui.Box { w: ui.Sizing.Fixed { pt: genre_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center }) { mut v =>
+                                                v.row("qgencol-$i", ui.Box { w: ui.Sizing.Fixed { pt: genre_col }, h: ui.Sizing.Fixed { pt: 22.0 }, align: ui.Align.Center, justify: ui.Justify.End }) { mut v =>
                                                     if row.genre.len() > 0 {
                                                         let g = "# "
                                                         g.push(row.genre.clone())
