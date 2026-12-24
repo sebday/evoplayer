@@ -3423,9 +3423,10 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let wave_h = if vw > 900.0 { 88.0 } else { 78.0 }
     let pos_text = if s.position.len() > 0 { s.position.clone() } else { "0:00" }
     let dur_text = if s.duration.len() > 0 { s.duration.clone() } else { "0:00" }
-    let clock_sample = if dur_text.len() > 5 || pos_text.len() > 5 { "000:00" } else { "00:00" }
-    let clock_w = fmax(38.0, v.measure_text(clock_sample, ui_font(12.5)) + 4.0)
-    let wave_w = fmax(80.0, vw - 28.0 - 18.0 - 4.0 - (if show_art && !s.cover.is_none() { cover_side + 12.0 } else { 0.0 }) - clock_w - clock_w - 16.0)
+    let time_font_pt: f32 = 10.5
+    let pos_w = fmax(28.0, v.measure_text(pos_text, ui_font(time_font_pt)) + 2.0)
+    let dur_w = fmax(28.0, v.measure_text(dur_text, ui_font(time_font_pt)) + 2.0)
+    let wave_w = fmax(80.0, vw - 28.0 - 16.0 - 2.0 - (if show_art && !s.cover.is_none() { cover_side + 8.0 } else { 0.0 }) - pos_w - dur_w - 12.0)
     let wave_part = wave_w / 4.0
     let grid_cols: i64 = if vw > 1100.0 { 8 } else if vw > 860.0 { 6 } else if vw > 620.0 { 4 } else { 3 }
     let col_n = grid_cols.to_u64()
@@ -3436,8 +3437,8 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let stats_style = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
     let title_style = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(24.0)))
     let sub_style = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(12.0)))
-    let time_style = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(12.5)))
-    let time_style_r = v.style(ui.Style.plain().with_color(fg).with_font(ui.Font.aligned(12.5, 16u8, ui.TextAlign.Right)))
+    let time_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.80)).with_font(ui_font(time_font_pt)))
+    let time_style_r = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.80)).with_font(ui.Font.aligned(time_font_pt, 16u8, ui.TextAlign.Right)))
     let clock_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.78)).with_font(ui.Font.aligned(12.0, 16u8, ui.TextAlign.Right)))
     let clock_on = v.style(ui.Style.plain().with_color(bg).with_font(ui.Font.aligned(12.0, 16u8, ui.TextAlign.Right)))
     let year_col = v.measure_text("0000", ui_font(11.0)) + 16.0
@@ -3513,8 +3514,8 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
         clip_children: true,
         ..ui.Style.plain().with_bg(theme_mantle()).with_radius(8.0).with_pad(ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true })
     })
-    let banner_inner = v.style(ui.Style.plain().with_pad(ui.Insets { left: 18.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }))
-    let banner_text_pad = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, top: 16.0, right: 4.0, bottom: 12.0, specified: true }))
+    let banner_inner = v.style(ui.Style.plain().with_pad(ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }))
+    let banner_text_pad = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, top: 16.0, right: 2.0, bottom: 12.0, specified: true }))
     let cover_style = v.style(ui.Style.plain().with_radius(0.0))
     let badge = v.style(ui.Style.plain().with_color(fg).with_bg(theme_wash()).with_radius(3.0).with_font(ui_font_bold(11.0)).with_pad_xy(7.0, 2.0))
     let badge_text = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(11.0)))
@@ -3681,7 +3682,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                 if !s.blur.is_none() {
                     v.image_styled("bannerblur", ui.Size { w: banner_w, h: banner_h }, s.blur, cover_style)
                 }
-                v.row("bannerbody", ui.Box { gap: 12.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center, style: banner_inner }) { mut v =>
+                v.row("bannerbody", ui.Box { gap: 8.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center, style: banner_inner }) { mut v =>
                     v.col("bannertext", ui.Box { gap: 6.0, w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: banner_text_pad }) { mut v =>
                         v.row("caption", ui.Box { gap: 10.0, w: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
                             v.row("badgew", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center, style: badge }) { mut v =>
@@ -3777,8 +3778,8 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             }
                         }
                         if on_now && s.path.len() > 0 {
-                            v.row("seekrow", ui.Box { gap: 8.0, w: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
-                                v.text_box("pos", pos_text, ui.Sizing.Fixed { pt: clock_w }, ui.Sizing.Hug, time_style)
+                            v.row("seekrow", ui.Box { gap: 6.0, w: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
+                                v.text_box("pos", pos_text, ui.Sizing.Fixed { pt: pos_w }, ui.Sizing.Hug, time_style)
                                 let samples = s.wave.clone()
                                 let progress = if s.duration_sec > 0.0 { s.position_sec / s.duration_sec } else { 0.0 }
                                 let viz_lvls = s.viz_levels.clone()
@@ -3847,7 +3848,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                         }
                                     }
                                 }
-                                v.text_box("dur", dur_text, ui.Sizing.Fixed { pt: clock_w }, ui.Sizing.Hug, time_style_r)
+                                v.text_box("dur", dur_text, ui.Sizing.Fixed { pt: dur_w }, ui.Sizing.Hug, time_style_r)
                             }
                         }
                     }
