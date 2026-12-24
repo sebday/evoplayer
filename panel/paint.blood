@@ -367,3 +367,68 @@ fn paint_gear(mut ctx: ui.canvas.Ctx, ink: ui.Color) {
     ctx.line(ui.canvas.Pt.new(24.0, 10.0), ui.canvas.Pt.new(21.8, 12.2), st)
     ctx.line(ui.canvas.Pt.new(12.2, 21.8), ui.canvas.Pt.new(10.0, 24.0), st)
 }
+
+fn paint_circle_play(mut ctx: ui.canvas.Ctx, fill: ui.Color, glyph: ui.Color) {
+    paint_disc(mut ctx, 14.0, 14.0, 12.0, fill)
+    ctx.tri_solid(ui.canvas.Pt.new(11.4, 9.2), ui.canvas.Pt.new(11.4, 18.8), ui.canvas.Pt.new(19.0, 14.0), glyph, 0)
+}
+
+fn paint_circle_plus(mut ctx: ui.canvas.Ctx, fill: ui.Color, glyph: ui.Color) {
+    paint_disc(mut ctx, 14.0, 14.0, 12.0, fill)
+    let st = icon_stroke(glyph, 1.8)
+    ctx.line(ui.canvas.Pt.new(9.5, 14.0), ui.canvas.Pt.new(18.5, 14.0), st)
+    ctx.line(ui.canvas.Pt.new(14.0, 9.5), ui.canvas.Pt.new(14.0, 18.5), st)
+}
+
+fn paint_rect_solid(mut ctx: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    ctx.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x0, y1), ink, 0)
+    ctx.tri_solid(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), ink, 0)
+}
+
+/// Paints one vertical EQ / volume fader matching the original Quickshell EqOverlay design.
+fn paint_fader(mut ctx: ui.canvas.Ctx, ratio: f32, is_preamp: bool, dim: bool, width: f32, height: f32) {
+    let cx = width / 2.0
+    let pad_y: f32 = 14.0
+    let top_y = pad_y
+    let bot_y = fmax(top_y + 10.0, height - pad_y)
+    let mid_y = (top_y + bot_y) / 2.0
+    let track_col = ui.Color.srgb(205, 214, 244, 0.22)
+    let tick_col = ui.Color.srgb(205, 214, 244, 0.25)
+    // Vertical groove rail
+    ctx.line(ui.canvas.Pt.new(cx, top_y), ui.canvas.Pt.new(cx, bot_y), icon_stroke(track_col, 3.0))
+    // Subtle top, center, and bottom calibration ticks to the left of the rail
+    ctx.line(ui.canvas.Pt.new(cx - 14.0, top_y), ui.canvas.Pt.new(cx - 7.0, top_y), icon_stroke(tick_col, 1.0))
+    ctx.line(ui.canvas.Pt.new(cx - 14.0, mid_y), ui.canvas.Pt.new(cx - 7.0, mid_y), icon_stroke(tick_col, 1.0))
+    ctx.line(ui.canvas.Pt.new(cx - 14.0, bot_y), ui.canvas.Pt.new(cx - 7.0, bot_y), icon_stroke(tick_col, 1.0))
+    // Fader cap positioned at ratio (0.0 = top / max, 1.0 = bottom / min)
+    let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    let cap_h: f32 = 24.0
+    let cap_w: f32 = 20.0
+    let cy = top_y + r * (bot_y - top_y)
+    let x0 = cx - cap_w / 2.0
+    let x1 = cx + cap_w / 2.0
+    let y0 = cy - cap_h / 2.0
+    let y1 = cy + cap_h / 2.0
+    let cap_fill = if is_preamp {
+        if dim { ui.Color.srgb(166, 227, 161, 0.55) } else { theme_good() }
+    } else {
+        ui.Color.srgb(68, 72, 92, 1.0)
+    }
+    let cap_rim = if is_preamp {
+        theme_good()
+    } else {
+        ui.Color.srgb(205, 214, 244, 0.45)
+    }
+    let notch_col = if is_preamp {
+        theme_bg()
+    } else {
+        ui.Color.srgb(205, 214, 244, 0.55)
+    }
+    paint_rect_solid(mut ctx, x0, y0, x1, y1, cap_fill)
+    let rim_st = icon_stroke(cap_rim, 1.2)
+    ctx.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), rim_st)
+    ctx.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), rim_st)
+    ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), rim_st)
+    ctx.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), rim_st)
+    ctx.line(ui.canvas.Pt.new(x0 + 3.0, cy), ui.canvas.Pt.new(x1 - 3.0, cy), icon_stroke(notch_col, 1.6))
+}

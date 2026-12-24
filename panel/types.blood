@@ -12,6 +12,9 @@ pub enum Msg {
     Repeat
     VolDown
     VolUp
+    SetVolume { volume: i64 }
+    SetEqPre { value: i64 }
+    SetEqBand { band: i64, value: i64 }
     Search { q: str }
     OpenPlaylist { name: str }
     PlayPath { path: str }
