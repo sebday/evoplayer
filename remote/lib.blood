@@ -2950,13 +2950,17 @@ priv fn token_char(ch: str) -> bool {
     false
 }
 
+priv fn is_ascii_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
 priv fn match_oauth(text: str) -> str {
     let jwt = ""
     loop (i: u64 = 0) {
         if i >= text.len() {
             break
         }
-        if token_char(text[i..i + 1]) {
+        if is_ascii_token_byte(text.byte(i)) {
             let start = i
             let dots: i64 = 0
             let end = i
@@ -2965,13 +2969,13 @@ priv fn match_oauth(text: str) -> str {
                     end = j
                     break
                 }
-                let piece = text[j..j + 1]
-                if piece == "." {
+                let b = text.byte(j)
+                if b == '.' {
                     dots = dots + 1
                     end = j + 1
                     continue(j + 1)
                 }
-                if !token_char(piece) {
+                if !is_ascii_token_byte(b) {
                     end = j
                     break
                 }
@@ -2997,8 +3001,8 @@ priv fn match_oauth(text: str) -> str {
         if i >= text.len() {
             break best
         }
-        let digit = text[i..i + 1]
-        if digit >= "0" && digit <= "9" {
+        let d = text.byte(i)
+        if d >= '0' && d <= '9' {
             let start = i
             let dashes: i64 = 0
             let end = i
@@ -3007,13 +3011,13 @@ priv fn match_oauth(text: str) -> str {
                     end = j
                     break
                 }
-                let piece = text[j..j + 1]
-                if piece == "-" {
+                let b = text.byte(j)
+                if b == '-' {
                     dashes = dashes + 1
                     end = j + 1
                     continue(j + 1)
                 }
-                if !token_char(piece) || piece == "-" || piece == "_" {
+                if !is_ascii_token_byte(b) || b == '-' || b == '_' {
                     end = j
                     break
                 }

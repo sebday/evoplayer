@@ -3668,6 +3668,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, env: paths.Env) -> std.sys.I
 
 /// Listens on the Blood socket and serves until the poll wait fails.
 pub fn serve(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
     std.sys.Fs.make_dir_all(env.state_dir)?
     let lock = std.path.join(env.state_dir, "evoplayer-blood.lock")
     let lock_fd = std.sys.Fs.open(lock, .ReadWriteCreate)?

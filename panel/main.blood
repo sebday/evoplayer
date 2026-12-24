@@ -118,8 +118,8 @@ priv fn discover_preview_id(path: str) -> i64 {
         if i >= id_text.len() {
             break
         }
-        let ch = id_text[i..i + 1]
-        if ch < "0" || ch > "9" {
+        let ch = id_text.byte(i)
+        if ch < '0' || ch > '9' {
             return 0
         }
         continue(i + 1)
@@ -216,7 +216,7 @@ priv fn track_dir(path: str) -> str {
         if i >= path.len() {
             break
         }
-        if path[i..i + 1] == "/" {
+        if path.byte(i) == '/' {
             last = i.to_i64()
         }
         continue(i + 1)
@@ -4192,6 +4192,7 @@ priv fn send_eq(s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sy
 
 pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Process.ignore_sigpipe()
         let s = load_state()
         let sock_path = paths.load().socket_path
         let stream = ipc.Stream.connect(sock_path.clone(), s.state == "playing")
