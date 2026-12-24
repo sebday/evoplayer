@@ -76,7 +76,7 @@ fn draw_settings_page(s: Model, mut v: ui.View<Msg>, vw: f32) {
     let faint = theme_faint()
     let wash = theme_wash()
 
-    let divider = v.style(ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.09)))
+    let divider = v.style(ui.Style.plain().with_bg(ui.Color.srgb(205, 214, 244, 0.04)))
     let row_title = v.style(ui.Style.plain().with_color(fg).with_font(ui_font_bold(13.0)))
     let row_detail = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
     let sec_label = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(12.0)))
