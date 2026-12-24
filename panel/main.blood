@@ -3455,6 +3455,7 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let row_title = v.style(ui.Style.plain().with_color(fg).with_font(ui_font(15.0)))
     let row_title_on = v.style(ui.Style.plain().with_color(bg).with_font(ui_font_bold(15.0)))
     let row_meta = v.style(ui.Style.plain().with_color(muted).with_font(ui_font(11.0)))
+    let row_meta_sel = v.style(ui.Style.plain().with_color(ui.Color.srgb(205, 214, 244, 0.78)).with_font(ui_font(11.0)))
     let row_meta_on = v.style(ui.Style.plain().with_color(ui.Color.srgb(30, 30, 46, 0.72)).with_font(ui_font(11.0)))
     let tab_off = v.style(ui.Style {
         animate: true,
@@ -4131,7 +4132,8 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                                                     upper.push(row.album.clone())
                                                 }
                                                 let meta_font = ui_font(11.0)
-                                                v.text_box("qart-$i", elide_line(mut v, upper, meta_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 15.0 }, if filled { row_meta_on } else { row_meta })
+                                                let meta_st = if filled { row_meta_on } else if selected || picked { row_meta_sel } else { row_meta }
+                                                v.text_box("qart-$i", elide_line(mut v, upper, meta_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 15.0 }, meta_st)
                                             }
                                             let title_font = if filled { ui_font_bold(15.0) } else { ui_font(15.0) }
                                             v.text_box("qtit-$i", elide_line(mut v, row.title.clone(), title_font, text_w), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 20.0 }, if filled { row_title_on } else { row_title })
