@@ -2,15 +2,11 @@ namespace ipc
 
 priv fn clean_ascii_line(raw: str) -> str {
     let out: Vec<u8> = []
-    loop (i: u64 = 0) {
-        if i >= raw.len() {
-            break
-        }
+    for i in 0..raw.len() {
         let b = raw.byte(i)
         if b >= 32u8 && b <= 126u8 && b != '\n' && b != '\r' {
             out.push(b)
         }
-        continue(i + 1)
     }
     std.text.from_utf8(out) ?? ""
 }
@@ -20,13 +16,11 @@ test "property: take_line reassembles exact lines across arbitrary chunk splits"
         let count = t.uint_span(1u64, 8u64)
         let expected: Vec<str> = []
         let wire = std.bytes.Bytes.new()
-        loop (i: u64 = 0) {
-            if i >= count { break }
+        for _i in 0..count {
             let body = clean_ascii_line(t.ascii(24u64))
             expected.push(body.clone())
             wire.push_str(body)
             wire.push_str("\n")
-            continue(i + 1)
         }
         let buf = std.bytes.Bytes.new()
         let got: Vec<str> = []
@@ -56,11 +50,14 @@ test "property: take_line reassembles exact lines across arbitrary chunk splits"
         if !ok || buf.len() != 0u64 || got.len() != expected.len() {
             false
         } else {
-            loop (i: u64 = 0) {
-                if i >= expected.len() { break true }
-                if got[i] != expected[i] { break false }
-                continue(i + 1)
+            let same = true
+            for i in 0..expected.len() {
+                if got[i] != expected[i] {
+                    same = false
+                    break
+                }
             }
+            same
         }
     }
 }
@@ -73,7 +70,7 @@ test "property: encode_request and parse_request round-trip arbitrary ids and me
         let msg = clean_ascii_line(t.ascii(24u64))
         let params = std.json.object()
         params.push("k", std.json.Value.Str(msg.clone()))
-        let line = encode_request(id, method.clone(), params.finish())
+        let line = encode_request(id, method, params.finish())
         let parsed: Option<Request> = try {
             .Some(parse_request(line)?)
         } catch {
@@ -101,7 +98,7 @@ test "property: encode_response produces valid single-line JSON preserving ok, i
         let outcome = if ok_flag {
             Outcome.ok(std.json.Value.from_i64(id))
         } else {
-            Outcome.fail(code.clone(), err.clone())
+            Outcome.fail(code, err)
         }
         let encoded = encode_response(response_from(id, outcome))
         if encoded.contains("\n") {
@@ -136,8 +133,7 @@ test "property: coalesce_events keeps latest viz, state, and job frames while ig
         let want_viz: i64 = -1
         let want_job: i64 = -1
         let want_count: u64 = 0
-        loop (i: u64 = 0) {
-            if i >= n { break }
+        for i in 0..n {
             let kind = t.pick(5u64)
             let seq = i.to_i64() + 1
             if kind == 0u64 {
@@ -158,7 +154,6 @@ test "property: coalesce_events keeps latest viz, state, and job frames while ig
             } else {
                 lines.push("not json at all")
             }
-            continue(i + 1)
         }
         let batch = coalesce_events(lines)
         let st_ok = match batch.state {

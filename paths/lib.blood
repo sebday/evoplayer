@@ -94,39 +94,43 @@ priv fn music_root(music_config: str) -> str needs { std.sys.Env, std.sys.Fs } {
     lower
 }
 
-priv fn default_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
-    let self_exe = try {
-        std.sys.Fs.read_link("/proc/self/exe")?
+priv fn read_link_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_link(path)?)
     } catch {
-        std.sys.IoError { .. } => "",
+        std.sys.IoError { .. } => .None,
     }
+}
+
+priv fn default_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let self_exe = read_link_opt("/proc/self/exe") ?? ""
     let clean_exe = if self_exe.ends_with(" (deleted)") {
         self_exe[0..self_exe.len() - 10].clone()
     } else {
         self_exe
     }
-    if clean_exe.ends_with("/evoplayer-blood") || clean_exe == "evoplayer-blood" {
+    if clean_exe.ends_with("/evoplayer") || clean_exe == "evoplayer" {
         return clean_exe
     }
-    if clean_exe.ends_with("/evoplayer-blood-panel") {
+    if clean_exe.ends_with("/evoplayer-panel") {
         let sibling = clean_exe[0..clean_exe.len() - 6].clone()
         if std.sys.Fs.exists(sibling) ?? false {
             return sibling
         }
     }
     let home = home_dir()
-    let local_bin = std.path.join(home, ".local/bin/evoplayer-blood")
+    let local_bin = std.path.join(home, ".local/bin/evoplayer")
     if std.sys.Fs.exists(local_bin) ?? false {
         return local_bin
     }
-    let repo_bin = std.path.join(home, "Projects/evoplayer/.build/evoplayer-blood")
+    let repo_bin = std.path.join(home, "Projects/evoplayer/.build/evoplayer")
     if std.sys.Fs.exists(repo_bin) ?? false {
         return repo_bin
     }
-    "evoplayer-blood"
+    "evoplayer"
 }
 
-/// Loads evoplayer paths. Override the socket with `EVOPLAYER_SOCKET` or `EVOPLAYER_BLOOD_SOCKET`.
+/// Loads evoplayer paths. Override the socket with `EVOPLAYER_SOCKET`.
 pub fn load() -> Env needs { std.sys.Env, std.sys.Fs } {
     let music_config = std.sys.Env.var("EVOPLAYER_MUSIC_CONFIG") ?? std.path.join(xdg_config(), "evoplayer/music.toml")
     let root = music_root(music_config)
@@ -135,7 +139,9 @@ pub fn load() -> Env needs { std.sys.Env, std.sys.Fs } {
     let socket = std.sys.Env.var("EVOPLAYER_SOCKET")
         ?? std.sys.Env.var("EVOPLAYER_BLOOD_SOCKET")
         ?? std.path.join(xdg_runtime(), "evoplayer.sock")
-    let blood_bin = std.sys.Env.var("EVOPLAYER_BLOOD_BIN") ?? default_blood_bin()
+    let blood_bin = std.sys.Env.var("EVOPLAYER_BIN")
+        ?? std.sys.Env.var("EVOPLAYER_BLOOD_BIN")
+        ?? default_blood_bin()
     Env {
         music_root: root,
         state_dir: state.clone(),

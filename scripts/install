@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build Blood evoplayer (daemon, panel, MPRIS bridge) and link binaries + desktop entry.
+# Build headless Blood evoplayer (daemon/CLI + MPRIS bridge) and link binaries + desktop entry.
+# The native GPU desktop panel (evoplayer-panel) lives in sebday/evoshell (evoplayer/).
 set -euo pipefail
 
 EVOPLAYER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD_ROOT="${EVOPLAYER_ROOT}"
-BLOOD_BUILD="${BLOOD_ROOT}/.build"
+BUILD_DIR="${EVOPLAYER_ROOT}/.build"
 LOCAL_BIN="${HOME}/.local/bin"
 EVOPLAYER_LIB="${HOME}/.local/lib/evoplayer"
 DESKTOP_DST="${XDG_DATA_HOME:-$HOME/.local/share}/applications/evoplayer.desktop"
@@ -25,21 +25,21 @@ link_path() {
   ln -sfn -- "$source" "$target"
 }
 
-mkdir -p "$BLOOD_BUILD" "$EVOPLAYER_LIB"
+mkdir -p "$BUILD_DIR" "$EVOPLAYER_LIB"
 
 (
-  cd "$BLOOD_ROOT"
-  blood build --release --lto thin player.main -o "${BLOOD_BUILD}/evoplayer-blood"
-  BLOOD_CC="${BLOOD_CC:-${HOME}/.local/libexec/blood-cc}" \
-    blood build --release --lto thin panel.main -o "${BLOOD_BUILD}/evoplayer-blood-panel"
-  clang -O2 -Wall -Wextra mpris/bridge.c -o "${BLOOD_BUILD}/evoplayer-blood-mpris" $(pkg-config --cflags --libs dbus-1)
+  cd "$EVOPLAYER_ROOT"
+  blood build --release --lto thin player.main -o "${BUILD_DIR}/evoplayer.tmp"
+  mv -f "${BUILD_DIR}/evoplayer.tmp" "${BUILD_DIR}/evoplayer"
+  clang -O2 -Wall -Wextra mpris/bridge.c -o "${BUILD_DIR}/evoplayer-mpris.tmp" $(pkg-config --cflags --libs dbus-1)
+  mv -f "${BUILD_DIR}/evoplayer-mpris.tmp" "${BUILD_DIR}/evoplayer-mpris"
 )
 
-link_path "${EVOPLAYER_LIB}/evoplayer" "${BLOOD_BUILD}/evoplayer-blood"
-link_path "${EVOPLAYER_LIB}/evoplayer-mpris" "${BLOOD_BUILD}/evoplayer-blood-mpris"
-link_path "${EVOPLAYER_LIB}/evoplayer-panel" "${BLOOD_BUILD}/evoplayer-blood-panel"
+rm -f "${BUILD_DIR}/evoplayer-blood" "${BUILD_DIR}/evoplayer-blood-mpris"
+
+link_path "${EVOPLAYER_LIB}/evoplayer" "${BUILD_DIR}/evoplayer"
+link_path "${EVOPLAYER_LIB}/evoplayer-mpris" "${BUILD_DIR}/evoplayer-mpris"
 link_path "${LOCAL_BIN}/evoplayer" "${EVOPLAYER_LIB}/evoplayer"
-link_path "${LOCAL_BIN}/evoplayer-panel" "${EVOPLAYER_LIB}/evoplayer-panel"
 
 # Shadow any stale Go install on PATH if present.
 if command -v go >/dev/null 2>&1; then
@@ -50,7 +50,7 @@ if command -v go >/dev/null 2>&1; then
   if [[ -n "$go_bin" && "$go_bin" != "$LOCAL_BIN" ]]; then
     stale="${go_bin}/evoplayer"
     if [[ -e "$stale" || -L "$stale" ]]; then
-      link_path "$stale" "${BLOOD_BUILD}/evoplayer-blood"
+      link_path "$stale" "${BUILD_DIR}/evoplayer"
     fi
   fi
 fi
@@ -59,6 +59,5 @@ if [[ -f "${EVOPLAYER_ROOT}/share/evoplayer.desktop" ]]; then
   link_path "$DESKTOP_DST" "${EVOPLAYER_ROOT}/share/evoplayer.desktop"
 fi
 
-echo "binary: ${LOCAL_BIN}/evoplayer -> ${EVOPLAYER_LIB}/evoplayer -> ${BLOOD_BUILD}/evoplayer-blood"
-echo "panel:  ${LOCAL_BIN}/evoplayer-panel -> ${EVOPLAYER_LIB}/evoplayer-panel -> ${BLOOD_BUILD}/evoplayer-blood-panel"
-echo "mpris:  ${EVOPLAYER_LIB}/evoplayer-mpris -> ${BLOOD_BUILD}/evoplayer-blood-mpris"
+echo "binary: ${LOCAL_BIN}/evoplayer -> ${EVOPLAYER_LIB}/evoplayer -> ${BUILD_DIR}/evoplayer"
+echo "mpris:  ${EVOPLAYER_LIB}/evoplayer-mpris -> ${BUILD_DIR}/evoplayer-mpris"

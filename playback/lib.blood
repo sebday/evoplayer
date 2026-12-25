@@ -1,6 +1,7 @@
 namespace playback
 
 /// Snapshot published on `state.get` and `state` events.
+@derive(std.Json)
 pub struct Status {
     state: str,
     path: str,
@@ -54,7 +55,9 @@ pub struct Player {
 }
 
 /// Go playback duration is ffprobe seconds truncated to 48 kHz sample frames.
-pub fn quantize_duration(seconds: f64) -> f64 {
+pub fn quantize_duration(seconds: f64) -> f64
+    ensures { r => r >= 0.0 }
+{
     if seconds <= 0.0 {
         0.0
     } else {
@@ -112,12 +115,8 @@ priv fn next_rand(seed: u64) -> u64 {
 
 priv fn shuffled_order(n: u64, current: i64, seed: u64) -> Vec<i64> {
     let ord: Vec<i64> = []
-    loop (i: u64 = 0) {
-        if i >= n {
-            break
-        }
+    for i in 0..n {
         ord.push(i.to_i64())
-        continue(i + 1)
     }
     if n <= 1 {
         return ord
@@ -134,14 +133,12 @@ priv fn shuffled_order(n: u64, current: i64, seed: u64) -> Vec<i64> {
         }
         continue(i - 1)
     }
-    let at: Option<u64> = loop (i: u64 = 0) {
-        if i >= ord.len() {
-            break .None
-        }
+    let at: Option<u64> = for i in 0..ord.len() {
         if ord[i] == current {
             break .Some(i)
         }
-        continue(i + 1)
+    } else {
+        .None
     }
     match at {
         .Some(i) => {
@@ -173,14 +170,12 @@ priv fn Player.next_index(mut p: Player, step: i64) -> i64 {
         if p.shuffle_ord.len() != p.queue.len() {
             p.rebuild_shuffle()
         }
-        let pos: i64 = loop (i: u64 = 0) {
-            if i >= p.shuffle_ord.len() {
-                break 0
-            }
+        let pos: i64 = for i in 0..p.shuffle_ord.len() {
             if p.shuffle_ord[i] == p.index {
                 break i.to_i64()
             }
-            continue(i + 1)
+        } else {
+            0
         }
         let next = pos + step
         let wrapped = if next < 0 {
@@ -255,6 +250,10 @@ pub fn Player.snapshot(p: Player) -> Status {
     }
 }
 
+pub fn Status.encode_json(s: Status) -> str {
+    std.json.encode(s)
+}
+
 pub fn Status.to_json(s: Status) -> std.json.Value {
     let o = std.json.object()
     o.push("state", std.json.Value.Str(s.state.clone()))
@@ -313,19 +312,32 @@ priv fn Player.load_index(mut p: Player, index: i64) {
     p.last_tick_ns = 0
 }
 
-pub fn Player.apply_meta(mut p: Player, title: str, artist: str, genre: str, album: str, year: str, label: str, art: str, waveform: str, duration: f64, liked: bool) {
-    if title.len() > 0 {
-        p.title = title.clone()
+pub struct TrackMeta {
+    pub title: str = "",
+    pub artist: str = "",
+    pub genre: str = "",
+    pub album: str = "",
+    pub year: str = "",
+    pub label: str = "",
+    pub art: str = "",
+    pub waveform: str = "",
+    pub duration: f64 = 0.0,
+    pub liked: bool = false,
+}
+
+pub fn Player.apply_meta(mut p: Player, meta: TrackMeta) {
+    if meta.title.len() > 0 {
+        p.title = meta.title.clone()
     }
-    p.artist = artist.clone()
-    p.genre = genre.clone()
-    p.album = album.clone()
-    p.year = year.clone()
-    p.label = label.clone()
-    p.art = art.clone()
-    p.waveform = waveform.clone()
-    p.duration = quantize_duration(duration)
-    p.liked = liked
+    p.artist = meta.artist.clone()
+    p.genre = meta.genre.clone()
+    p.album = meta.album.clone()
+    p.year = meta.year.clone()
+    p.label = meta.label.clone()
+    p.art = meta.art.clone()
+    p.waveform = meta.waveform.clone()
+    p.duration = quantize_duration(meta.duration)
+    p.liked = meta.liked
 }
 
 pub fn Player.seek_gen(p: Player) -> u64 {
@@ -439,14 +451,12 @@ pub fn Player.replace_queue(mut p: Player, move paths: Vec<str>, start_path: str
     p.queue = paths
     p.queue_revision += 1
     let start = start_path.clone()
-    let found: i64 = loop (i: u64 = 0) {
-        if i >= p.queue.len() {
-            break 0
-        }
+    let found: i64 = for i in 0..p.queue.len() {
         if p.queue[i] == start {
             break i.to_i64()
         }
-        continue(i + 1)
+    } else {
+        0
     }
     load_index(mut p, found)
     p.rebuild_shuffle()
@@ -468,14 +478,12 @@ pub fn Player.play_detached(mut p: Player, path: str) {
 }
 
 pub fn Player.play_path(mut p: Player, path: str) -> bool {
-    let found: Option<i64> = loop (i: u64 = 0) {
-        if i >= p.queue.len() {
-            break .None
-        }
+    let found: Option<i64> = for i in 0..p.queue.len() {
         if p.queue[i] == path {
             break .Some(i.to_i64())
         }
-        continue(i + 1)
+    } else {
+        .None
     }
     match found {
         .Some(i) => {
@@ -494,6 +502,26 @@ pub fn Player.append(mut p: Player, move paths: Vec<str>) {
     p.rebuild_shuffle()
 }
 
+/// Appends only paths not already present in the queue, returning how many were added.
+pub fn Player.append_unique(mut p: Player, move paths: Vec<str>) -> u64 {
+    let seen: Set<str> = Set.new()
+    for existing in p.queue {
+        let _ = seen.insert(existing.clone())
+    }
+    let added: u64 = 0
+    for path in paths {
+        if path.len() > 0 && seen.insert(path.clone()) {
+            p.queue.push(path.clone())
+            added += 1
+        }
+    }
+    if added > 0 {
+        p.queue_revision += 1
+        p.rebuild_shuffle()
+    }
+    added
+}
+
 /// Drops every queue row for `path` and reloads if the current track was removed.
 pub fn Player.drop_path(mut p: Player, path: str) {
     if path.len() == 0 {
@@ -501,10 +529,7 @@ pub fn Player.drop_path(mut p: Player, path: str) {
     }
     let next: Vec<str> = []
     let removed_before: i64 = 0
-    loop (i: u64 = 0) {
-        if i >= p.queue.len() {
-            break
-        }
+    for i in 0..p.queue.len() {
         if p.queue[i] == path {
             if i.to_i64() < p.index {
                 removed_before += 1
@@ -512,7 +537,6 @@ pub fn Player.drop_path(mut p: Player, path: str) {
         } else {
             next.push(p.queue[i].clone())
         }
-        continue(i + 1)
     }
     let removed = p.queue.len() - next.len()
     let current = p.path == path
@@ -553,12 +577,8 @@ pub fn Player.move_index(mut p: Player, index: i64, delta: i64) -> bool {
     let item = p.queue[from].clone()
     // Shift into the hole, then write the moved path.
     if from < to {
-        loop (i: u64 = from) {
-            if i >= to {
-                break
-            }
+        for i in from..to {
             p.queue[i] = p.queue[i + 1].clone()
-            continue(i + 1)
         }
     } else {
         loop (i: u64 = from) {
@@ -584,13 +604,10 @@ pub fn Player.move_index(mut p: Player, index: i64, delta: i64) -> bool {
 
 pub fn Player.queue_paths(p: Player) -> Vec<str> {
     let out: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= p.queue.len() {
-            break out
-        }
-        out.push(p.queue[i].clone())
-        continue(i + 1)
+    for path in p.queue {
+        out.push(path.clone())
     }
+    out
 }
 
 pub fn Player.up_next(p: Player, limit: i64) -> Vec<str> {
@@ -599,34 +616,36 @@ pub fn Player.up_next(p: Player, limit: i64) -> Vec<str> {
         return out
     }
     if p.shuffle && p.shuffle_ord.len() == p.queue.len() {
-        let pos: i64 = loop (i: u64 = 0) {
-            if i >= p.shuffle_ord.len() {
-                break 0
-            }
+        let pos: i64 = for i in 0..p.shuffle_ord.len() {
             if p.shuffle_ord[i] == p.index {
                 break i.to_i64()
             }
-            continue(i + 1)
+        } else {
+            0
         }
-        loop (i: i64 = pos + 1, n: i64 = 0) {
-            if i >= p.shuffle_ord.len().to_i64() || n >= limit {
-                break out
+        let n: i64 = 0
+        for i in (pos + 1)..p.shuffle_ord.len().to_i64() {
+            if n >= limit {
+                break
             }
             let idx = p.shuffle_ord[i.to_u64()]
             if idx >= 0 && idx < p.queue.len().to_i64() {
                 out.push(p.queue[idx.to_u64()].clone())
             }
-            continue(i + 1, n + 1)
+            n += 1
         }
+        return out
     }
     let start = if p.index < 0 { 0 } else { p.index + 1 }
-    loop (i: i64 = start, n: i64 = 0) {
-        if i >= p.queue.len().to_i64() || n >= limit {
-            break out
+    let n: i64 = 0
+    for i in start..p.queue.len().to_i64() {
+        if n >= limit {
+            break
         }
         out.push(p.queue[i.to_u64()].clone())
-        continue(i + 1, n + 1)
+        n += 1
     }
+    out
 }
 
 test "formats whole seconds" {

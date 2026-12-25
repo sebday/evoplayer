@@ -64,14 +64,14 @@ priv fn q_set(s: QueueState, i: u8, v: u8) -> QueueState {
 
 priv fn pack_shuf(ord: Vec<i64>) -> u16 {
     let out: u16 = 0u16
-    loop (i: u64 = 0) {
-        if i >= ord.len() || i >= 3u64 {
-            break out
+    for i in 0..ord.len() {
+        if i >= 3u64 {
+            break
         }
         let v = (ord[i].to_u64() & 0xfu64).to_u16()
         out = out | (v << (i.to_u16() * 4u16))
-        continue(i + 1)
     }
+    out
 }
 
 priv fn shuf_at(packed: u16, i: u8) -> u8 {
@@ -87,10 +87,7 @@ priv fn model_rebuild_shuf(s: QueueState) -> u16 {
 
 priv fn shuf_is_perm(packed: u16, len: u8) -> bool {
     let seen: u8 = 0u8
-    loop (i: u8 = 0u8) {
-        if i >= len {
-            break true
-        }
+    for i in 0u8..len {
         let v = shuf_at(packed, i)
         if v >= len {
             break false
@@ -100,7 +97,8 @@ priv fn shuf_is_perm(packed: u16, len: u8) -> bool {
             break false
         }
         seen = seen | bit
-        continue(i + 1u8)
+    } else {
+        true
     }
 }
 
@@ -110,14 +108,12 @@ priv fn model_next_index(s: QueueState, delta: i64) -> u8 {
         return 0u8
     }
     if s.shuffle {
-        let pos: i64 = loop (i: u8 = 0u8) {
-            if i >= s.len {
-                break 0
-            }
+        let pos: i64 = for i in 0u8..s.len {
             if shuf_at(s.shuf_packed, i) == s.index {
                 break i.to_i64()
             }
-            continue(i + 1u8)
+        } else {
+            0
         }
         let next = pos + delta
         let wrapped = if next < 0 {
@@ -272,10 +268,7 @@ impl verify.Model<QueueState, QueueAct> for PlayerModel {
                 let next_items: Vec<u8> = []
                 let removed_before: i64 = 0
                 let cur_removed = s.phase != 0u8 && q_get(s, s.index) == track
-                loop (i: u8 = 0u8) {
-                    if i >= s.len {
-                        break
-                    }
+                for i in 0u8..s.len {
                     let item = q_get(s, i)
                     if item == track {
                         if i < s.index {
@@ -284,7 +277,6 @@ impl verify.Model<QueueState, QueueAct> for PlayerModel {
                     } else {
                         next_items.push(item)
                     }
-                    continue(i + 1u8)
                 }
                 if next_items.len() == s.len.to_u64() && !cur_removed {
                     return .Some(s)
@@ -328,21 +320,13 @@ impl verify.Model<QueueState, QueueAct> for PlayerModel {
                     return .None
                 }
                 let items: Vec<u8> = []
-                loop (i: u8 = 0u8) {
-                    if i >= s.len {
-                        break
-                    }
+                for i in 0u8..s.len {
                     items.push(q_get(s, i))
-                    continue(i + 1u8)
                 }
                 let item = items[from.to_u64()]
                 if from < to {
-                    loop (i: u64 = from.to_u64()) {
-                        if i >= to.to_u64() {
-                            break
-                        }
+                    for i in from.to_u64()..to.to_u64() {
                         items[i] = items[i + 1]
-                        continue(i + 1)
                     }
                 } else {
                     loop (i: u64 = from.to_u64()) {
@@ -415,12 +399,8 @@ impl verify.Sut<QueueState, QueueAct> for PlayerSut {
                     fail verify.Refused {}
                 }
                 let paths: Vec<str> = []
-                loop (i: u8 = 0u8) {
-                    if i >= count {
-                        break
-                    }
+                for i in 0u8..count {
                     paths.push(track_path(i))
-                    continue(i + 1u8)
                 }
                 sut.p.replace_queue(move paths, track_path(start))
             },
@@ -496,19 +476,16 @@ test "property: shuffled_order is always a bijection starting at current" {
             false
         } else {
             let seen: Vec<bool> = []
-            loop (i: u64 = 0) {
-                if i >= n { break }
+            for _ in 0..n {
                 seen.push(false)
-                continue(i + 1)
             }
-            loop (i: u64 = 0) {
-                if i >= n { break true }
-                let v = ord[i]
+            for v in ord {
                 if v < 0 || v >= n.to_i64() { break false }
                 let vu = v.to_u64()
                 if seen[vu] { break false }
                 seen[vu] = true
-                continue(i + 1)
+            } else {
+                true
             }
         }
     }
@@ -521,15 +498,15 @@ test "property: volume set and delta sequences stay clamped in 0..100" {
         p.set_volume(start)
         let ok = p.volume >= 0 && p.volume <= 100
         let steps = t.uint_span(1u64, 16u64)
-        loop (i: u64 = 0) {
-            if !ok || i >= steps { break ok }
+        for _ in 0..steps {
+            if !ok { break }
             let delta = t.int_span(-200, 200)
             p.adjust_volume(delta)
             if p.volume < 0 || p.volume > 100 {
                 ok = false
             }
-            continue(i + 1)
         }
+        ok
     }
 }
 
@@ -537,10 +514,8 @@ test "property: move_index preserves track multiset and playing track identity" 
     verify.property(.{ name: "move_index_invariants", seed: 103u64, trials: 150u64 }) { mut t =>
         let n = t.uint_span(1u64, 10u64)
         let paths: Vec<str> = []
-        loop (i: u64 = 0) {
-            if i >= n { break }
+        for i in 0..n {
             paths.push("/t/$i.mp3")
-            continue(i + 1)
         }
         let start = t.uint_span(0u64, n - 1u64)
         let p = Player.new()
@@ -548,8 +523,8 @@ test "property: move_index preserves track multiset and playing track identity" 
         let playing_path = p.path.clone()
         let steps = t.uint_span(1u64, 12u64)
         let ok = true
-        loop (s: u64 = 0) {
-            if !ok || s >= steps { break }
+        for _ in 0..steps {
+            if !ok { break }
             let from = t.uint_span(0u64, n - 1u64).to_i64()
             let to = t.uint_span(0u64, n - 1u64).to_i64()
             let _ = p.move_index(from, to - from)
@@ -558,23 +533,20 @@ test "property: move_index preserves track multiset and playing track identity" 
             } else if p.queue[p.index.to_u64()] != playing_path || p.path != playing_path {
                 ok = false
             }
-            continue(s + 1)
         }
         if !ok {
             false
         } else {
             // Every original track appears exactly once.
-            loop (i: u64 = 0) {
-                if i >= n { break true }
+            for i in 0..n {
                 let want = "/t/$i.mp3"
                 let count: u64 = 0
-                loop (j: u64 = 0) {
-                    if j >= p.queue.len() { break }
-                    if p.queue[j] == want { count += 1 }
-                    continue(j + 1)
+                for item in p.queue {
+                    if item == want { count += 1 }
                 }
                 if count != 1u64 { break false }
-                continue(i + 1)
+            } else {
+                true
             }
         }
     }

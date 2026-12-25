@@ -23,23 +23,22 @@ test "property: clean_path eliminates dotdot segments and under_dir blocks root 
         let raw = root.clone()
         let level: i64 = 2 // "/music/library" has depth 2
         let escaped = false
-        loop (i: u64 = 0) {
-            if i >= depth { break }
+        for _ in 0..depth {
             let seg = seg_from_choice(t.pick(6u64))
             raw.push("/")
-            raw.push(seg.clone())
+            raw.push(seg)
             if seg == ".." {
                 if level > 0 { level -= 1 }
             } else if seg.len() > 0 && seg != "." {
                 level += 1
             }
-            continue(i + 1)
         }
-        let cleaned = clean_path(raw.clone())
-        let no_dotdot = loop (parts = cleaned.split("/"), i: u64 = 0) {
-            if i >= parts.len() { break true }
-            if parts[i] == ".." || parts[i] == "." { break false }
-            continue(parts, i + 1)
+        let cleaned = clean_path(raw)
+        let parts = cleaned.split("/")
+        let no_dotdot = for part in parts {
+            if part == ".." || part == "." { break false }
+        } else {
+            true
         }
         let inside = under_dir(raw, root)
         let prefix_ok = !inside || cleaned == root || cleaned.starts_with("${root}/")
@@ -51,7 +50,7 @@ test "property: clean_path eliminates dotdot segments and under_dir blocks root 
 test "property: safe_playlist_name rejects separators, dotdot, and leading dots" {
     verify.property(.{ name: "safe_playlist_name_guards", seed: 402u64, trials: 200u64 }) { mut t =>
         let name = t.ascii(24u64)
-        let ok = safe_playlist_name(name.clone())
+        let ok = safe_playlist_name(name)
         if !ok {
             true
         } else {
@@ -69,16 +68,16 @@ test "property: slugify is idempotent and outputs only safe lowercase ASCII slug
     verify.property(.{ name: "slugify_invariants", seed: 403u64, trials: 200u64 }) { mut t =>
         let raw = t.ascii(48u64)
         let once = slugify(raw)
-        let twice = slugify(once.clone())
+        let twice = slugify(once)
         if once != twice {
             false
         } else {
-            loop (i: u64 = 0) {
-                if i >= once.len() { break true }
+            for i in 0..once.len() {
                 let b = once.byte(i)
                 let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '$'
                 if !ok { break false }
-                continue(i + 1)
+            } else {
+                true
             }
         }
     }
@@ -89,8 +88,7 @@ test "property: parse_tag_list drops blanks, deduplicates case-insensitively, an
         let count = t.uint_span(0u64, 10u64)
         let with_comma = ""
         let with_semi = ""
-        loop (i: u64 = 0) {
-            if i >= count { break }
+        for i in 0..count {
             let pick = t.pick(6u64)
             let tok = if pick == 0u64 {
                 "  "
@@ -109,25 +107,24 @@ test "property: parse_tag_list drops blanks, deduplicates case-insensitively, an
                 with_comma.push(", ")
                 with_semi.push("; ")
             }
-            with_comma.push(tok.clone())
+            with_comma.push(tok)
             with_semi.push(tok)
-            continue(i + 1)
         }
         let a = parse_tag_list(with_comma)
         let b = parse_tag_list(with_semi)
         if a.len() != b.len() {
             false
         } else {
-            loop (i: u64 = 0) {
-                if i >= a.len() { break true }
+            for i in 0..a.len() {
                 if a[i] != b[i] || a[i].trim().len() == 0 { break false }
-                let dup = loop (j: u64 = i + 1) {
-                    if j >= a.len() { break false }
+                let dup = for j in (i + 1)..a.len() {
                     if tag_key(a[j]) == tag_key(a[i]) { break true }
-                    continue(j + 1)
+                } else {
+                    false
                 }
                 if dup { break false }
-                continue(i + 1)
+            } else {
+                true
             }
         }
     }
@@ -138,20 +135,18 @@ test "property: downsample_peaks preserves requested bucket count and stays in 0
         let src_len = t.uint_span(1u64, 80u64)
         let dst_len = t.uint_span(1u64, 40u64)
         let data: Vec<i64> = []
-        loop (i: u64 = 0) {
-            if i >= src_len { break }
+        for _ in 0..src_len {
             data.push(t.int_span(0, 255))
-            continue(i + 1)
         }
         let peaks = downsample_peaks(data, dst_len)
         let want_len = if src_len <= dst_len { src_len } else { dst_len }
         if peaks.len() != want_len {
             false
         } else {
-            loop (i: u64 = 0) {
-                if i >= peaks.len() { break true }
-                if peaks[i] < 0 || peaks[i] > 255 { break false }
-                continue(i + 1)
+            for p in peaks {
+                if p < 0 || p > 255 { break false }
+            } else {
+                true
             }
         }
     }
@@ -161,20 +156,18 @@ test "property: canonical waveform CSV codec round-trips any 0..=255 peak vector
     verify.property(.{ name: "waveform_csv_roundtrip", seed: 406u64, trials: 150u64 }) { mut t =>
         let n = t.uint_span(0u64, 128u64)
         let peaks: Vec<i64> = []
-        loop (i: u64 = 0) {
-            if i >= n { break }
+        for _ in 0..n {
             peaks.push(t.int_span(0, 255))
-            continue(i + 1)
         }
-        let csv = encode_peaks_csv(peaks.clone())
+        let csv = encode_peaks_csv(peaks)
         let decoded = decode_peaks_csv(csv)
         if decoded.len() != peaks.len() {
             false
         } else {
-            loop (i: u64 = 0) {
-                if i >= peaks.len() { break true }
+            for i in 0..peaks.len() {
                 if decoded[i] != peaks[i] { break false }
-                continue(i + 1)
+            } else {
+                true
             }
         }
     }
@@ -186,8 +179,8 @@ test "canonical SQLite waveform store saves and loads peaks" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = std.path.join(dir.path(), "library.sqlite3")
         let track = std.path.join(dir.path(), "song.mp3")
-        std.sys.write_text(track.clone(), "dummy")?
-        store_waveform_peaks(db.clone(), track.clone(), [0, 42, 128, 255, 17])
+        std.sys.write_text(track, "dummy")?
+        store_waveform_peaks(db, track, [0, 42, 128, 255, 17])
         let loaded = load_waveform_peaks(db, track, "")
         assert loaded.len() == 5
         assert loaded[0] == 0
@@ -203,10 +196,8 @@ test "property: fts_query_for only emits balanced quoted prefix terms or empty f
         let chunks: Vec<str> = ["dub", "step", "2025", " ", "\t", "Ê", "\"", "*", "-", "bass", "mix"]
         let n = t.uint_span(0u64, 8u64)
         let q = ""
-        loop (i: u64 = 0) {
-            if i >= n { break }
+        for _ in 0..n {
             q.push(chunks[t.uint_span(0u64, chunks.len() - 1u64)])
-            continue(i + 1)
         }
         let mode = match t.uint_span(0u64, 5u64) {
             0u64 => "search",

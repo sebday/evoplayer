@@ -1,5 +1,5 @@
 Workspace {
-    members: ["ipc", "paths", "config", "proc", "playback", "library", "jobs", "remote", "daemon", "player", "panel"]
+    members: ["ipc", "paths", "config", "proc", "playback", "library", "jobs", "remote", "daemon", "player"]
     grants: [
         Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
     ]

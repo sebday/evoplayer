@@ -3,24 +3,38 @@ namespace config
 pub const EQ_FREQS: [f64; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
 pub const EQ_KEYS: [str; 10] = ["b31", "b62", "b125", "b250", "b500", "b1k", "b2k", "b4k", "b8k", "b16k"]
 
+pub struct Key {
+    pub section: str,
+    pub key: str,
+}
+
 pub struct Eq {
     pub enabled: bool,
     pub preamp: f64,
     pub gains: Vec<f64>,
 }
 
+priv struct KeyQuery {
+    section: str,
+    key: str,
+    fallback: str,
+}
+
+priv struct KeyEntry {
+    section: str,
+    key: str,
+    value: str,
+}
+
 priv fn strip_comment(raw: str) -> str {
     let in_double = false
     let in_single = false
     let escaped = false
-    loop (i: u64 = 0) {
-        if i >= raw.len() {
-            break raw.trim()
-        }
+    for i in 0..raw.len() {
         let b = raw.byte(i)
         if escaped {
             escaped = false
-            continue(i + 1)
+            continue
         }
         if in_double {
             if b == '\\' {
@@ -28,23 +42,23 @@ priv fn strip_comment(raw: str) -> str {
             } else if b == '"' {
                 in_double = false
             }
-            continue(i + 1)
+            continue
         }
         if in_single {
             if b == '\'' {
                 in_single = false
             }
-            continue(i + 1)
+            continue
         }
         if b == '"' {
             in_double = true
         } else if b == '\'' {
             in_single = true
         } else if b == '#' {
-            break raw[0..i].trim()
+            return raw[0..i].trim()
         }
-        continue(i + 1)
     }
+    raw.trim()
 }
 
 priv fn unescape_toml(raw: str) -> str {
@@ -91,10 +105,7 @@ priv fn unquote(raw: str) -> str {
 
 priv fn escape_toml(raw: str) -> str {
     let bytes: Vec<u8> = []
-    loop (i: u64 = 0) {
-        if i >= raw.len() {
-            break
-        }
+    for i in 0..raw.len() {
         let b = raw.byte(i)
         if b == '\\' {
             bytes.push('\\')
@@ -114,19 +125,23 @@ priv fn escape_toml(raw: str) -> str {
         } else {
             bytes.push(b)
         }
-        continue(i + 1)
     }
     std.text.from_utf8(bytes) ?? ""
 }
 
-priv fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = try {
-        std.path.parent(path)?
+priv fn parent_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent(path)?)
     } catch {
-        std.NotFound {} => "",
+        std.NotFound {} => .None,
     }
-    if parent.len() > 0 {
-        std.sys.Fs.make_dir_all(parent)?
+}
+
+priv fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_opt(path) is .Some(parent) {
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent)?
+        }
     }
     let buf = std.bytes.Bytes.new()
     buf.push_str(text)
@@ -141,8 +156,8 @@ priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
     }
 }
 
-priv fn get_in_text(text: str, section: str, key: str, fallback: str) -> str {
-    let want = "[$section]"
+priv fn get_in_text(text: str, query: KeyQuery) -> str {
+    let want = "[${query.section}]"
     let in_section = false
     for line in text.lines() {
         let trimmed = line.trim()
@@ -160,23 +175,23 @@ priv fn get_in_text(text: str, section: str, key: str, fallback: str) -> str {
         if parts.len() < 2 {
             continue
         }
-        if parts[0].trim() == key {
+        if parts[0].trim() == query.key {
             let value = trimmed[parts[0].len() + 1..]
             return unquote(value)
         }
     }
-    fallback.clone()
+    query.fallback.clone()
 }
 
 /// Reads one `music.toml` key. Missing files and keys return `fallback`.
-pub fn get(path: str, section: str, key: str, fallback: str) -> str needs { std.sys.Fs } {
+pub fn get(path: str, entry: Key, fallback: str) -> str needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) ?? ""
-    get_in_text(text, section, key, fallback)
+    get_in_text(text, KeyQuery { section: entry.section.clone(), key: entry.key.clone(), fallback: fallback.clone() })
 }
 
-priv fn rewrite_key(text: str, section: str, key: str, value: str) -> str {
-    let want = "[$section]"
-    let encoded = escape_toml(value)
+priv fn rewrite_key(text: str, entry: KeyEntry) -> str {
+    let want = "[${entry.section}]"
+    let encoded = escape_toml(entry.value)
     let out = ""
     let in_section = false
     let seen_section = false
@@ -185,7 +200,7 @@ priv fn rewrite_key(text: str, section: str, key: str, value: str) -> str {
         let trimmed = line.trim()
         if trimmed.starts_with("[") {
             if in_section && !wrote {
-                out.push("$key = \"$encoded\"\n")
+                out.push("${entry.key} = \"$encoded\"\n")
                 wrote = true
             }
             in_section = strip_comment(trimmed) == want
@@ -197,8 +212,8 @@ priv fn rewrite_key(text: str, section: str, key: str, value: str) -> str {
         }
         if in_section && !trimmed.starts_with("#") {
             let parts = trimmed.split("=")
-            if parts.len() >= 2 && parts[0].trim() == key {
-                out.push("$key = \"$encoded\"\n")
+            if parts.len() >= 2 && parts[0].trim() == entry.key {
+                out.push("${entry.key} = \"$encoded\"\n")
                 wrote = true
                 continue
             }
@@ -209,12 +224,12 @@ priv fn rewrite_key(text: str, section: str, key: str, value: str) -> str {
         if out.len() > 0 && !out.ends_with("\n") {
             out.push("\n")
         }
-        out.push("\n[$section]\n")
-        out.push("$key = \"$encoded\"\n")
+        out.push("\n[${entry.section}]\n")
+        out.push("${entry.key} = \"$encoded\"\n")
         return out
     }
     if in_section && !wrote {
-        out.push("$key = \"$encoded\"\n")
+        out.push("${entry.key} = \"$encoded\"\n")
     }
     out
 }
@@ -246,9 +261,9 @@ priv fn prune_derived_text(text: str) -> str {
 }
 
 /// Writes one `music.toml` key atomically, rejecting `soundcloud.oauth_token`.
-pub fn set(path: str, section: str, key: str, value: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn set(path: str, entry: Key, value: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.sys.Fs.read_text(path) ?? ""
-    if section == "soundcloud" && key == "oauth_token" {
+    if entry.section == "soundcloud" && entry.key == "oauth_token" {
         let cleaned = drop_key_line(text, "soundcloud", "oauth_token")
         let _ = try {
             write_atomic_text(path, cleaned)?
@@ -258,7 +273,7 @@ pub fn set(path: str, section: str, key: str, value: str) -> str needs { std.sys
         }
         fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud oauth is not stored in music.toml")
     }
-    let next = prune_derived_text(rewrite_key(text, section, key, value))
+    let next = prune_derived_text(rewrite_key(text, KeyEntry { section: entry.section.clone(), key: entry.key.clone(), value: value.clone() }))
     write_atomic_text(path, next)?
     next
 }
@@ -267,14 +282,11 @@ pub fn set(path: str, section: str, key: str, value: str) -> str needs { std.sys
 pub fn set_all(path: str, section: str, keys: Vec<str>, values: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.sys.Fs.read_text(path) ?? ""
     let next = text
-    loop (i: u64 = 0) {
-        if i >= keys.len() || i >= values.len() {
-            break
-        }
+    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+    for i in 0..n {
         if !(section == "soundcloud" && keys[i] == "oauth_token") {
-            next = rewrite_key(next, section, keys[i], values[i])
+            next = rewrite_key(next, KeyEntry { section: section.clone(), key: keys[i].clone(), value: values[i].clone() })
         }
-        continue(i + 1)
     }
     next = prune_derived_text(next)
     write_atomic_text(path, next)?
@@ -293,19 +305,15 @@ priv fn clamp_db(v: f64) -> f64 {
 
 pub fn load_eq(path: str) -> Eq needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) ?? ""
-    let enabled_raw = get_in_text(text, "eq", "enabled", "true")
+    let enabled_raw = get_in_text(text, KeyQuery { section: "eq", key: "enabled", fallback: "true" })
     let enabled = enabled_raw != "false" && enabled_raw != "0"
     let gains: Vec<f64> = []
-    loop (i: u64 = 0) {
-        if i >= 10 {
-            break
-        }
-        gains.push(clamp_db(parse_f64_or(get_in_text(text, "eq", EQ_KEYS[i], "0"), 0.0)))
-        continue(i + 1)
+    for key in EQ_KEYS {
+        gains.push(clamp_db(parse_f64_or(get_in_text(text, KeyQuery { section: "eq", key: key.clone(), fallback: "0" }), 0.0)))
     }
     Eq {
         enabled: enabled,
-        preamp: clamp_db(parse_f64_or(get_in_text(text, "eq", "preamp", "0"), 0.0)),
+        preamp: clamp_db(parse_f64_or(get_in_text(text, KeyQuery { section: "eq", key: "preamp", fallback: "0" }), 0.0)),
         gains: gains,
     }
 }
@@ -334,47 +342,36 @@ priv fn db_text(v: f64) -> str {
 pub fn save_eq(path: str, eq: Eq) needs { std.sys.Fs } fails { std.sys.IoError } {
     let keys: Vec<str> = ["enabled", "preamp"]
     let values: Vec<str> = [if eq.enabled { "true" } else { "false" }, db_text(eq.preamp)]
-    loop (i: u64 = 0) {
-        if i >= 10 {
-            break
-        }
+    for i in 0..10 {
         keys.push(EQ_KEYS[i].clone())
         let gain = if i < eq.gains.len() { eq.gains[i] } else { 0.0 }
         values.push(db_text(gain))
-        continue(i + 1)
     }
     let _ = set_all(path, "eq", keys, values)?
 }
 
 pub fn preset_line(eq: Eq) -> str {
     let out = db_text(eq.preamp)
-    loop (i: u64 = 0) {
-        if i >= 10 {
-            break out
-        }
+    for i in 0..10 {
         out.push(",")
         let gain = if i < eq.gains.len() { eq.gains[i] } else { 0.0 }
         out.push(db_text(gain))
-        continue(i + 1)
     }
+    out
 }
 
 pub fn load_preset(path: str, slot: i64) -> Option<Eq> needs { std.sys.Fs } {
     if slot < 1 || slot > 3 {
         return .None
     }
-    let raw = get(path, "eq", "p$slot", "")
+    let raw = get(path, Key { section: "eq", key: "p$slot" }, "")
     let parts = raw.split(",")
     if parts.len() != 11 {
         return .None
     }
     let gains: Vec<f64> = []
-    loop (i: u64 = 1) {
-        if i >= parts.len() {
-            break
-        }
+    for i in 1..parts.len() {
         gains.push(clamp_db(parse_f64_or(parts[i], 0.0)))
-        continue(i + 1)
     }
     .Some(Eq { enabled: true, preamp: clamp_db(parse_f64_or(parts[0], 0.0)), gains: gains })
 }
@@ -383,7 +380,7 @@ pub fn save_preset(path: str, slot: i64, eq: Eq) needs { std.sys.Fs } fails { st
     if slot < 1 || slot > 3 {
         fail std.sys.io(std.sys.IoKind.Invalid, "eq preset slot")
     }
-    let _ = set(path, "eq", "p$slot", preset_line(eq))?
+    let _ = set(path, Key { section: "eq", key: "p$slot" }, preset_line(eq))?
 }
 
 priv fn json_num(v: f64) -> std.json.Value {
@@ -394,67 +391,43 @@ priv fn json_num(v: f64) -> std.json.Value {
     }
 }
 
-priv fn preset_json(raw: str) -> str {
+priv fn preset_json(raw: str) -> std.json.Value {
     let parts = raw.split(",")
     if parts.len() != 11 {
-        return "null"
+        return std.json.Value.Null
     }
-    let encoded = "["
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break
-        }
-        if i > 0 {
-            encoded.push(",")
-        }
-        encoded.push(json_num(parse_f64_or(parts[i], 0.0)).encode())
-        continue(i + 1)
+    let items: Vec<std.json.Value> = []
+    for part in parts {
+        items.push(json_num(parse_f64_or(part, 0.0)))
     }
-    encoded.push("]")
-    encoded
+    std.json.Value.List { items: items.items }
 }
 
 pub fn eq_json(path: str, eq: Eq) -> std.json.Value needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) ?? ""
-    let bands = "["
-    loop (i: u64 = 0) {
-        if i >= 10 {
-            break
-        }
-        if i > 0 {
-            bands.push(",")
-        }
+    let bands: Vec<std.json.Value> = []
+    for i in 0..10 {
         let item = std.json.object()
         item.push("hz", json_num(EQ_FREQS[i]))
         let gain = if i < eq.gains.len() { eq.gains[i] } else { 0.0 }
         item.push("gain", json_num(gain))
-        bands.push(item.finish().encode())
-        continue(i + 1)
+        bands.push(item.finish())
     }
-    bands.push("]")
-    let presets = "["
-    loop (slot: u64 = 1) {
-        if slot > 3 {
-            break
-        }
-        if slot > 1 {
-            presets.push(",")
-        }
+    let presets: Vec<std.json.Value> = []
+    for slot in 1..=3 {
         let key = "p$slot"
-        let raw = get_in_text(text, "eq", key, "")
+        let raw = get_in_text(text, KeyQuery { section: "eq", key: key, fallback: "" })
         if raw.len() == 0 {
-            presets.push("null")
+            presets.push(std.json.Value.Null)
         } else {
             presets.push(preset_json(raw))
         }
-        continue(slot + 1)
     }
-    presets.push("]")
     let o = std.json.object()
     o.push("enabled", std.json.Value.Bool(eq.enabled))
     o.push("preamp", json_num(eq.preamp))
-    o.push("bands", std.json.Value.parse(bands) ?? std.json.Value.Null)
-    o.push("presets", std.json.Value.parse(presets) ?? std.json.Value.Null)
+    o.push("bands", std.json.Value.List { items: bands.items })
+    o.push("presets", std.json.Value.List { items: presets.items })
     o.finish()
 }
 
@@ -467,10 +440,7 @@ pub fn eq_filter(eq: Eq) -> str {
     if eq.preamp != 0.0 {
         out.push("volume=${db_text(eq.preamp)}dB")
     }
-    loop (i: u64 = 0) {
-        if i >= 10 {
-            break out
-        }
+    for i in 0..10 {
         let gain = if i < eq.gains.len() { eq.gains[i] } else { 0.0 }
         if gain != 0.0 {
             if out.len() > 0 {
@@ -480,8 +450,8 @@ pub fn eq_filter(eq: Eq) -> str {
             std.text.push_i64(mut out, EQ_FREQS[i].to_i64())
             out.push(":t=q:w=1.1:g=${db_text(gain)}")
         }
-        continue(i + 1)
     }
+    out
 }
 
 /// Removes derived SoundCloud keys from music.toml.
@@ -506,6 +476,15 @@ pub fn pass_prefix() -> str needs { std.sys.Env } {
     }
 }
 
+priv fn capture_opt(program: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(proc.capture(program, args, limit)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
 /// Brave, Chromium, env, pass, or missing, matching the Go oauth source label.
 pub fn oauth_source() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -523,20 +502,15 @@ pub fn oauth_source() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
         return "env"
     }
     let entry = "${pass_prefix()}soundcloud/oauth-token"
-    let tok = try {
-        proc.capture("pass", ["show", entry], 4096)?
-    } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
+    let tok = capture_opt("pass", ["show", entry], 4096) ?? ""
     if tok.trim().len() > 0 { "pass" } else { "missing" }
 }
 
 pub fn json_view(path: str, music_root: str, oauth: str) -> std.json.Value needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) ?? ""
-    let user = get_in_text(text, "soundcloud", "user", "seb-day")
-    let client_id = get_in_text(text, "soundcloud", "client_id", "")
-    let root = if music_root.len() > 0 { music_root.clone() } else { get_in_text(text, "paths", "root", "") }
+    let user = get_in_text(text, KeyQuery { section: "soundcloud", key: "user", fallback: "seb-day" })
+    let client_id = get_in_text(text, KeyQuery { section: "soundcloud", key: "client_id", fallback: "" })
+    let root = if music_root.len() > 0 { music_root.clone() } else { get_in_text(text, KeyQuery { section: "paths", key: "root", fallback: "" }) }
     let sc = std.json.object()
     sc.push("user", std.json.Value.Str(user))
     if oauth.len() > 0 {
@@ -554,18 +528,15 @@ pub fn json_view(path: str, music_root: str, oauth: str) -> std.json.Value needs
 
 /// Music root stored in the first readable config path.
 pub fn read_root(paths: Vec<str>) -> str needs { std.sys.Fs } {
-    loop (i: u64 = 0) {
-        if i >= paths.len() {
-            break ""
-        }
-        if paths[i].len() > 0 {
-            let root = get(paths[i], "paths", "root", "")
+    for p in paths {
+        if p.len() > 0 {
+            let root = get(p, Key { section: "paths", key: "root" }, "")
             if root.len() > 0 {
-                break root
+                return root
             }
         }
-        continue(i + 1)
     }
+    ""
 }
 
 /// Folder mapped from a SoundCloud playlist title in `[playlist_folders]`.
@@ -575,7 +546,7 @@ pub fn playlist_folder(path: str, title: str) -> str needs { std.sys.Fs } {
         return ""
     }
     let text = std.sys.Fs.read_text(path) ?? ""
-    let direct = get_in_text(text, "playlist_folders", title.trim(), "")
+    let direct = get_in_text(text, KeyQuery { section: "playlist_folders", key: title.trim(), fallback: "" })
     if direct.len() > 0 {
         return direct
     }
@@ -615,16 +586,13 @@ priv fn parse_toml_strings(raw: str) -> Vec<str> {
         text
     }
     let parts = body.split(",")
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break out
-        }
-        let name = unquote(parts[i].trim())
+    for part in parts {
+        let name = unquote(part.trim())
         if name.len() > 0 {
             out.push(name)
         }
-        continue(i + 1)
     }
+    out
 }
 
 /// Skip directory names from the top-level `skip` list in music.toml.
@@ -675,16 +643,13 @@ pub fn genre_key(raw: str) -> str {
     let lower = std.text.lower(raw.trim())
     let spaced = lower.replace("&", " and ")
     let out = ""
-    loop (i: u64 = 0) {
-        if i >= spaced.len() {
-            break out
-        }
+    for i in 0..spaced.len() {
         let b = spaced.byte(i)
         if b < 128 && ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
             std.text.push_byte(mut out, b)
         }
-        continue(i + 1)
     }
+    out
 }
 
 /// Key/value pairs from one `music.toml` section.
@@ -718,13 +683,14 @@ pub fn section_pairs(path: str, section: str) -> (Vec<str>, Vec<str>) needs { st
 
 priv fn viz_json_from_text(text: str) -> std.json.Value {
     let o = std.json.object()
-    o.push("sensitivity", std.json.Value.from_i64(parse_i64_or(get_in_text(text, "viz", "sensitivity", "145"), 145)))
-    o.push("autosens", std.json.Value.from_i64(parse_i64_or(get_in_text(text, "viz", "autosens", "2"), 2)))
-    o.push("noise_reduction", std.json.Value.from_i64(parse_i64_or(get_in_text(text, "viz", "noise_reduction", "34"), 34)))
-    o.push("monstercat", std.json.Value.from_f64(parse_f64_or(get_in_text(text, "viz", "monstercat", "1"), 1.0)))
-    o.push("frame_rate", std.json.Value.from_i64(parse_i64_or(get_in_text(text, "viz", "frame_rate", "30"), 30)))
-    o.push("low_cutoff", std.json.Value.from_i64(parse_i64_or(get_in_text(text, "viz", "low_cutoff", "50"), 50)))
-    o.push("high_cutoff", std.json.Value.from_i64(parse_i64_or(get_in_text(text, "viz", "high_cutoff", "10000"), 10000)))
+    o.push("sensitivity", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "sensitivity", fallback: "145" }), 145)))
+    o.push("autosens", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "autosens", fallback: "2" }), 2)))
+    o.push("noise_reduction", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "noise_reduction", fallback: "34" }), 34)))
+    o.push("monstercat", std.json.Value.from_f64(parse_f64_or(get_in_text(text, KeyQuery { section: "viz", key: "monstercat", fallback: "1" }), 1.0)))
+    o.push("frame_rate", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "frame_rate", fallback: "30" }), 30)))
+    o.push("low_cutoff", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "low_cutoff", fallback: "50" }), 50)))
+    o.push("high_cutoff", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "high_cutoff", fallback: "10000" }), 10000)))
+    o.push("offset_ms", std.json.Value.from_i64(parse_i64_or(get_in_text(text, KeyQuery { section: "viz", key: "offset_ms", fallback: "0" }), 0)))
     o.finish()
 }
 
@@ -762,10 +728,10 @@ test "set escapes special characters and rejects oauth_token" {
         let dir = std.r#test.TempDir.with_prefix("evo-blood-toml")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "sub/music.toml")
-        let _ = set(path, "paths", "root", "/music/a\"b\\c")?
-        assert get(path, "paths", "root", "") == "/music/a\"b\\c"
+        let _ = set(path, Key { section: "paths", key: "root" }, "/music/a\"b\\c")?
+        assert get(path, Key { section: "paths", key: "root" }, "") == "/music/a\"b\\c"
         let rejected = try {
-            let _ = set(path, "soundcloud", "oauth_token", "secret")?
+            let _ = set(path, Key { section: "soundcloud", key: "oauth_token" }, "secret")?
             false
         } catch {
             std.sys.IoError { .. } => true,

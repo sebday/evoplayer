@@ -1,5 +1,158 @@
 namespace remote
 
+priv struct LastfmQuery {
+    method: str,
+    api_key: str,
+    user: str,
+    extra: str,
+}
+
+priv struct ScrobbleRequest {
+    method: str,
+    artist: str,
+    title: str,
+    album: str,
+    duration: f64,
+    timestamp: i64,
+}
+
+priv fn capture_opt(program: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(proc.capture(program, args, limit)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn curl_get_opt(url: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(curl_get(url)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn curl_auth_opt(url: str, token: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(curl_auth(url, token)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn api_get_opt(url: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    try {
+        .Some(api_get(url)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn utf8_opt(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn hex_md5_opt(text: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(hex_md5(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn pipe_text_opt(program: str, args: Vec<str>, input: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(pipe_text(program, args, input)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn parent_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn local_time_or_utc(stamp: std.time.Timestamp) -> std.time.DateTime needs { std.sys.Clock } {
+    try {
+        std.time.local(stamp)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(stamp),
+    }
+}
+
+priv fn load_json_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        .Some(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn meta_opt(db_path: str, path: str) -> Option<library.Track> needs { std.sys.Fs } {
+    try {
+        .Some(library.meta(db_path, path)?)
+    } catch {
+        library.Missing { .. } => .None,
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => .None,
+    }
+}
+
+priv fn discover_list_opt(music_config: str, state_dir: str, seed_id: i64) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    try {
+        .Some(discover_list(music_config, state_dir, seed_id, "", "")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn empty_json_list() -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    std.json.Value.List { items: items.items }
+}
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
 priv fn json_str(data: std.json.Value, key: str) -> str {
     match data.get_view(key) {
         .Some(v) => v.as_str() ?? "",
@@ -36,17 +189,15 @@ priv fn api_get(url: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.F
 
 priv fn take_alnum(text: str, start: u64) -> str {
     let out = ""
-    loop (i: u64 = start) {
-        if i >= text.len() {
-            break out
-        }
+    for i in start..text.len() {
         let b = text.byte(i)
         if b < 128 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
             std.text.push_byte(mut out, b)
-            continue(i + 1)
+        } else {
+            break
         }
-        break out
     }
+    out
 }
 
 priv fn extract_after(text: str, marker: str, from: u64) -> (str, u64) {
@@ -99,15 +250,13 @@ priv fn script_urls(page: str) -> Vec<str> {
         if at >= page.len() {
             break out
         }
-        let end = loop (j: u64 = at) {
-            if j >= page.len() {
-                break j
-            }
+        let end = for j in at..page.len() {
             let b = page.byte(j)
             if b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '<' || b == '>' {
                 break j
             }
-            continue(j + 1)
+        } else {
+            page.len()
         }
         let url = page[at..end].clone()
         if url.ends_with(".js") {
@@ -120,36 +269,25 @@ priv fn script_urls(page: str) -> Vec<str> {
 
 /// SoundCloud client id from music.toml, or scraped from the public site.
 pub fn client_id(music_config: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let saved = config.get(music_config, "soundcloud", "client_id", "")
+    let saved = config.get(music_config, config.Key { section: "soundcloud", key: "client_id" }, "")
     if saved.len() > 0 {
         return saved
     }
-    let page = try {
-        curl_get("https://soundcloud.com/")?
-    } catch {
-        _ => "",
-    }
+    let page = curl_get_opt("https://soundcloud.com/") ?? ""
     let found = extract_client_id(page)
     if found.len() > 0 {
         return found
     }
     let scripts = script_urls(page)
-    loop (i: u64 = 0) {
-        if i >= scripts.len() {
-            break ""
-        }
+    for i in 0..scripts.len() {
         let idx = scripts.len() - 1 - i
-        let js = try {
-            curl_get(scripts[idx])?
-        } catch {
-            _ => "",
-        }
+        let js = curl_get_opt(scripts[idx]) ?? ""
         let id = extract_client_id(js)
         if id.len() > 0 {
-            break id
+            return id
         }
-        continue(i + 1)
     }
+    ""
 }
 
 /// SoundCloud track search results as JSON `{tracks:[...]}`.
@@ -157,26 +295,19 @@ pub fn search_tracks(music_config: str, query: str, limit: i64) -> std.json.Valu
     let cid = client_id(music_config)
     if cid.len() == 0 || query.trim().len() == 0 {
         let empty = std.json.object()
-        empty.push("tracks", std.json.Value.parse("[]") ?? std.json.Value.Null)
+        empty.push("tracks", empty_json_list())
         return empty.finish()
     }
     let cap = if limit <= 0 { 12 } else { limit }
     let cap_text = ""
     std.text.push_i64(mut cap_text, cap)
-    let body = try {
-        proc.capture("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/tracks"], 1000000)?
-    } catch {
-        _ => "",
-    }
+    let body = capture_opt("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/tracks"], 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     let tracks: Vec<std.json.Value> = []
     let seen: Map<i64, bool> = Map.new()
     match parsed.get_view("collection") {
         .Some(list) => {
-            loop (i: u64 = 0) {
-                if i >= list.len() {
-                    break
-                }
+            for i in 0..list.len() {
                 match list.at_view(i) {
                     .Some(item) => {
                         let owned = item.to_owned()
@@ -189,13 +320,12 @@ pub fn search_tracks(music_config: str, query: str, limit: i64) -> std.json.Valu
                     },
                     .None => {},
                 }
-                continue(i + 1)
             }
         },
         .None => {},
     }
     let out = std.json.object()
-    out.push("tracks", encode_list(tracks))
+    out.push("tracks", json_list(move tracks))
     out.finish()
 }
 
@@ -206,16 +336,13 @@ pub fn search_track_id(music_config: str, artist: str, title: str) -> i64 needs 
 
 priv fn first_artist_token(artist: str) -> str {
     let parts = library.slugify(artist).split("_")
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break ""
-        }
-        let tok = parts[i].clone()
+    for part in parts {
+        let tok = part.clone()
         if tok.len() >= 3 && tok != "and" && tok != "the" && tok != "feat" && tok != "featuring" && tok != "with" {
-            break tok
+            return tok
         }
-        continue(i + 1)
     }
+    ""
 }
 
 priv fn dotted_artist(artist: str) -> str {
@@ -225,19 +352,16 @@ priv fn dotted_artist(artist: str) -> str {
     let plain = artist.replace(".", " ")
     let parts = plain.trim().split(" ")
     let out = ""
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break out
-        }
-        let piece = parts[i].trim()
+    for part in parts {
+        let piece = part.trim()
         if piece.len() > 0 {
             if out.len() > 0 {
                 out.push(" ")
             }
             out.push(piece)
         }
-        continue(i + 1)
     }
+    out
 }
 
 priv fn push_query(mut queries: Vec<str>, query: str) {
@@ -246,7 +370,7 @@ priv fn push_query(mut queries: Vec<str>, query: str) {
     if text.len() == 0 {
         return
     }
-    if key_seen(queries, text.clone()) {
+    if key_seen(queries, text) {
         return
     }
     queries.push(text)
@@ -297,24 +421,17 @@ priv fn search_collection(cid: str, query: str, limit: i64) -> Vec<std.json.Valu
     }
     let cap_text = ""
     std.text.push_i64(mut cap_text, limit)
-    let body = try {
-        proc.capture("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/tracks"], 1000000)?
-    } catch {
-        _ => "",
-    }
+    let body = capture_opt("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/tracks"], 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     match parsed.get_view("collection") {
         .Some(list) => {
-            loop (i: u64 = 0) {
-                if i >= list.len() {
-                    break tracks
-                }
+            for i in 0..list.len() {
                 match list.at_view(i) {
                     .Some(item) => tracks.push(item.to_owned()),
                     .None => {},
                 }
-                continue(i + 1)
             }
+            tracks
         },
         .None => tracks,
     }
@@ -324,13 +441,7 @@ priv fn strip_mix(title: str) -> str {
     let out = ""
     let skip = false
     let start: u64 = 0
-    loop (i: u64 = 0) {
-        if i >= title.len() {
-            if !skip && start < title.len() {
-                out.push(title[start..title.len()].clone())
-            }
-            break out.trim().clone()
-        }
+    for i in 0..title.len() {
         let b = title.byte(i)
         if !skip && (b == '(' || b == '[') {
             if start < i {
@@ -341,8 +452,11 @@ priv fn strip_mix(title: str) -> str {
             skip = false
             start = i + 1
         }
-        continue(i + 1)
     }
+    if !skip && start < title.len() {
+        out.push(title[start..title.len()].clone())
+    }
+    out.trim().clone()
 }
 
 priv fn overlap_text(want: str, got: str) -> i64 {
@@ -405,16 +519,13 @@ priv fn artist_stopword(tok: str) -> bool {
 priv fn artist_tokens(artist: str) -> Vec<str> {
     let parts = library.slugify(artist).split("_")
     let out: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break out
-        }
-        let tok = parts[i].clone()
-        if tok.len() >= 3 && !artist_stopword(tok.clone()) && !key_seen(out, tok.clone()) {
+    for part in parts {
+        let tok = part.clone()
+        if tok.len() >= 3 && !artist_stopword(tok) && !key_seen(out, tok) {
             out.push(tok)
         }
-        continue(i + 1)
     }
+    out
 }
 
 priv fn duration_delta(item: std.json.Value, duration_sec: f64) -> f64 {
@@ -460,32 +571,25 @@ priv fn pick_match(tracks: Vec<std.json.Value>, artist: str, title: str, duratio
     }
     let best_id = 0
     let best_score = 0
-    loop (i: u64 = 0) {
-        if i >= tracks.len() {
-            break best_id
-        }
-        let item = tracks[i].clone()
+    for item in tracks {
         if listable(item) {
-            let (score, ok) = score_match(item, want_artist.clone(), want_title.clone(), duration_sec)
+            let (score, ok) = score_match(item, want_artist, want_title, duration_sec)
             if ok && score > best_score {
                 best_score = score
-                best_id = json_i64(tracks[i], "id")
+                best_id = json_i64(item, "id")
             }
         }
-        continue(i + 1)
     }
+    best_id
 }
 
 priv fn credited_tokens(tokens: Vec<str>, uploader: str, got_title: str) -> bool {
-    loop (i: u64 = 0) {
-        if i >= tokens.len() {
-            break false
+    for tok in tokens {
+        if token_in_slug(uploader, tok) || token_in_slug(got_title, tok) {
+            return true
         }
-        if token_in_slug(uploader, tokens[i].clone()) || token_in_slug(got_title, tokens[i].clone()) {
-            break true
-        }
-        continue(i + 1)
     }
+    false
 }
 
 priv fn score_loose_match(item: std.json.Value, tokens: Vec<str>, want_title: str, duration_sec: f64) -> (i64, bool) {
@@ -498,7 +602,7 @@ priv fn score_loose_match(item: std.json.Value, tokens: Vec<str>, want_title: st
         score = 4
     } else {
         let wrapped = "_"
-        wrapped.push(got_title.clone())
+        wrapped.push(got_title)
         wrapped.push("_")
         let needle = "_"
         needle.push(want_title)
@@ -512,18 +616,14 @@ priv fn score_loose_match(item: std.json.Value, tokens: Vec<str>, want_title: st
     let user = item.get("user") ?? std.json.Value.Null
     let uploader = library.slugify(json_str(user, "username"))
     let credited = false
-    loop (i: u64 = 0) {
-        if i >= tokens.len() {
-            break
-        }
-        if token_in_slug(uploader.clone(), tokens[i].clone()) {
+    for tok in tokens {
+        if token_in_slug(uploader, tok) {
             score += 2
             credited = true
-        } else if token_in_slug(got_title.clone(), tokens[i].clone()) {
+        } else if token_in_slug(got_title, tok) {
             score += 1
             credited = true
         }
-        continue(i + 1)
     }
     if !credited {
         return (0, false)
@@ -538,43 +638,35 @@ priv fn pick_loose_match(tracks: Vec<std.json.Value>, tokens: Vec<str>, title: s
     }
     let best_id = 0
     let best_score = 0
-    loop (i: u64 = 0) {
-        if i >= tracks.len() {
-            break best_id
-        }
-        let item = tracks[i].clone()
+    for item in tracks {
         if listable(item) {
-            let (score, ok) = score_loose_match(item, tokens.clone(), want_title.clone(), duration_sec)
+            let (score, ok) = score_loose_match(item, tokens, want_title, duration_sec)
             if ok && score > best_score {
                 best_score = score
-                best_id = json_i64(tracks[i], "id")
+                best_id = json_i64(item, "id")
             }
         }
-        continue(i + 1)
     }
+    best_id
 }
 
 priv fn extra_title_parts(got_title: str, want_title: str, tokens: Vec<str>) -> i64 {
     let parts = got_title.split("_")
     let extra: i64 = 0
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break extra
-        }
-        let part = parts[i].clone()
+    for part in parts {
         if part.len() >= 3 {
             let wrapped_want = "_"
             wrapped_want.push(want_title)
             wrapped_want.push("_")
             let needle = "_"
-            needle.push(part.clone())
+            needle.push(part)
             needle.push("_")
             if !wrapped_want.contains(needle) && !key_seen(tokens, part) {
                 extra += 1
             }
         }
-        continue(i + 1)
     }
+    extra
 }
 
 priv fn pick_fallback_match(tracks: Vec<std.json.Value>, tokens: Vec<str>, title: str, duration_sec: f64) -> i64 {
@@ -585,24 +677,20 @@ priv fn pick_fallback_match(tracks: Vec<std.json.Value>, tokens: Vec<str>, title
     let best_id = 0
     let best_score: i64 = -1
     let best_delta = 1000000000.0
-    loop (i: u64 = 0) {
-        if i >= tracks.len() {
-            break best_id
-        }
-        let item = tracks[i].clone()
+    for item in tracks {
         if listable(item) {
             let got_title = library.slugify(strip_mix(json_str(item, "title")))
             let wrapped = "_"
-            wrapped.push(got_title.clone())
+            wrapped.push(got_title)
             wrapped.push("_")
             let needle = "_"
-            needle.push(want_title.clone())
+            needle.push(want_title)
             needle.push("_")
             if wrapped.contains(needle) {
                 let user = item.get("user") ?? std.json.Value.Null
                 let uploader = library.slugify(json_str(user, "username"))
-                if credited_tokens(tokens.clone(), uploader, got_title.clone()) {
-                    let score = 20 - extra_title_parts(got_title, want_title.clone(), tokens.clone())
+                if credited_tokens(tokens, uploader, got_title) {
+                    let score = 20 - extra_title_parts(got_title, want_title, tokens)
                     let delta = if duration_sec > 1.0 && json_f64(item, "duration") > 0.0 {
                         duration_delta(item, duration_sec)
                     } else {
@@ -611,22 +699,18 @@ priv fn pick_fallback_match(tracks: Vec<std.json.Value>, tokens: Vec<str>, title
                     if score > best_score || (score == best_score && delta < best_delta) {
                         best_score = score
                         best_delta = delta
-                        best_id = json_i64(tracks[i], "id")
+                        best_id = json_i64(item, "id")
                     }
                 }
             }
         }
-        continue(i + 1)
     }
+    best_id
 }
 
 priv fn append_tracks(mut pool: Vec<std.json.Value>, tracks: Vec<std.json.Value>) {
-    loop (i: u64 = 0) {
-        if i >= tracks.len() {
-            break
-        }
-        pool.push(tracks[i].clone())
-        continue(i + 1)
+    for track in tracks {
+        pool.push(track.clone())
     }
 }
 
@@ -639,25 +723,21 @@ pub fn search_track_id_for(music_config: str, artist: str, title: str, duration_
     let queries = match_queries(artist, title)
     let tokens = artist_tokens(artist)
     let pool: Vec<std.json.Value> = []
-    loop (q: u64 = 0) {
-        if q >= queries.len() {
-            break
-        }
+    for q in 0..queries.len() {
         let tracks = search_collection(cid, queries[q], 20)
         if q == 0 {
-            let matched = pick_match(tracks.clone(), artist, title, duration_sec)
+            let matched = pick_match(tracks, artist, title, duration_sec)
             if matched != 0 {
                 return matched
             }
         }
         append_tracks(mut pool, tracks)
-        let loose = pick_loose_match(pool.clone(), tokens.clone(), title, duration_sec)
+        let loose = pick_loose_match(pool, tokens, title, duration_sec)
         if loose != 0 {
             return loose
         }
-        continue(q + 1)
     }
-    let fallback = pick_fallback_match(pool, tokens.clone(), title, duration_sec)
+    let fallback = pick_fallback_match(pool, tokens, title, duration_sec)
     if fallback != 0 {
         return fallback
     }
@@ -684,14 +764,10 @@ priv fn name_overlap(want: str, got: str) -> i64 {
 
 priv fn pick_artist_user(users: Vec<std.json.Value>, artist: str) -> i64 {
     let want = library.slugify(artist)
-    let best_id = 0
-    let best_score = 0
-    let best_followers = 0
-    loop (i: u64 = 0) {
-        if i >= users.len() {
-            break best_id
-        }
-        let user = users[i].clone()
+    let best_id: i64 = 0
+    let best_score: i64 = 0
+    let best_followers: i64 = 0
+    for user in users {
         let score = name_overlap(want, library.slugify(json_str(user, "username")))
         if score >= 4 {
             let followers = json_i64(user, "followers_count")
@@ -701,8 +777,8 @@ priv fn pick_artist_user(users: Vec<std.json.Value>, artist: str) -> i64 {
                 best_id = json_i64(user, "id")
             }
         }
-        continue(i + 1)
     }
+    best_id
 }
 
 priv fn search_users(cid: str, query: str, limit: i64) -> Vec<std.json.Value> needs { std.sys.Process } {
@@ -713,24 +789,17 @@ priv fn search_users(cid: str, query: str, limit: i64) -> Vec<std.json.Value> ne
     let cap = if limit <= 0 || limit > 10 { 8 } else { limit }
     let cap_text = ""
     std.text.push_i64(mut cap_text, cap)
-    let body = try {
-        proc.capture("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/users"], 1000000)?
-    } catch {
-        _ => "",
-    }
+    let body = capture_opt("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/users"], 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     match parsed.get_view("collection") {
         .Some(list) => {
-            loop (i: u64 = 0) {
-                if i >= list.len() {
-                    break users
-                }
+            for i in 0..list.len() {
                 match list.at_view(i) {
                     .Some(item) => users.push(item.to_owned()),
                     .None => {},
                 }
-                continue(i + 1)
             }
+            users
         },
         .None => users,
     }
@@ -763,36 +832,25 @@ priv fn user_tracks(cid: str, user_id: i64, query: str, limit: i64) -> Vec<std.j
     limit_pair.push(cap_text)
     args.push(limit_pair)
     args.push(url)
-    let body = try {
-        proc.capture("curl", args, 1000000)?
-    } catch {
-        _ => "",
-    }
+    let body = capture_opt("curl", args, 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     match parsed.get_view("collection") {
         .Some(list) => {
-            loop (i: u64 = 0) {
-                if i >= list.len() {
-                    break tracks
-                }
+            for i in 0..list.len() {
                 match list.at_view(i) {
                     .Some(item) => tracks.push(unwrap_track(item.to_owned())),
                     .None => {},
                 }
-                continue(i + 1)
             }
+            tracks
         },
         .None => {
             if parsed.is_array() {
-                loop (i: u64 = 0) {
-                    if i >= parsed.len() {
-                        break tracks
-                    }
+                for i in 0..parsed.len() {
                     match parsed.at_view(i) {
                         .Some(item) => tracks.push(unwrap_track(item.to_owned())),
                         .None => {},
                     }
-                    continue(i + 1)
                 }
             }
             tracks
@@ -817,12 +875,12 @@ priv fn match_artist_uploads(cid: str, artist: str, title: str, duration_sec: f6
         return 0
     }
     let tracks = user_tracks(cid, user_id, title, 20)
-    let matched = pick_match(tracks.clone(), artist, title, duration_sec)
+    let matched = pick_match(tracks, artist, title, duration_sec)
     if matched != 0 {
         return matched
     }
     let tokens = artist_tokens(artist)
-    let loose = pick_loose_match(tracks.clone(), tokens.clone(), title, duration_sec)
+    let loose = pick_loose_match(tracks, tokens, title, duration_sec)
     if loose != 0 {
         return loose
     }
@@ -876,11 +934,7 @@ priv fn created_year(item: std.json.Value) -> i64 {
     if created.len() < 4 {
         return 0
     }
-    try {
-        std.num.parse_i64(created[0..4].clone())?
-    } catch {
-        _ => 0,
-    }
+    parse_i64_opt(created[0..4].clone()) ?? 0
 }
 
 priv fn listable(item: std.json.Value) -> bool {
@@ -906,10 +960,7 @@ priv fn listable(item: std.json.Value) -> bool {
             match media.get_view("transcodings") {
                 .Some(list) => {
                     if list.is_array() && list.len() > 0 {
-                        loop (i: u64 = 0) {
-                            if i >= list.len() {
-                                break false
-                            }
+                        for i in 0..list.len() {
                             match list.at_view(i) {
                                 .Some(tc) => {
                                     match tc.get_view("format") {
@@ -923,8 +974,8 @@ priv fn listable(item: std.json.Value) -> bool {
                                 },
                                 .None => {},
                             }
-                            continue(i + 1)
                         }
+                        false
                     } else {
                         true
                     }
@@ -1002,7 +1053,7 @@ priv fn link_track(item: std.json.Value, source: str) -> std.json.Value {
     if year == 0 {
         let upload = json_str(item, "upload_date")
         if upload.len() >= 4 {
-            year = try { std.num.parse_i64(upload[0..4].clone())? } catch { _ => 0 }
+            year = parse_i64_opt(upload[0..4].clone()) ?? 0
         }
     }
     if year == 0 {
@@ -1017,22 +1068,6 @@ priv fn link_track(item: std.json.Value, source: str) -> std.json.Value {
         o.push("year", std.json.Value.Str(text))
     }
     o.finish()
-}
-
-priv fn encode_list(items: Vec<std.json.Value>) -> std.json.Value {
-    let encoded = "["
-    loop (i: u64 = 0) {
-        if i >= items.len() {
-            break
-        }
-        if i > 0 {
-            encoded.push(",")
-        }
-        encoded.push(items[i].encode())
-        continue(i + 1)
-    }
-    encoded.push("]")
-    std.json.Value.parse(encoded) ?? std.json.Value.Null
 }
 
 priv fn dismissed(state_dir: str, id: i64) -> bool needs { std.sys.Fs } {
@@ -1050,27 +1085,24 @@ priv fn dismissed(state_dir: str, id: i64) -> bool needs { std.sys.Fs } {
             if !list.is_array() {
                 return false
             }
-            loop (i: u64 = 0) {
-                if i >= list.len() {
-                    break false
-                }
+            for i in 0..list.len() {
                 match list.at_view(i) {
                     .Some(item) => {
                         if (item.as_i64() ?? 0) == id {
-                            break true
+                            return true
                         }
                     },
                     .None => {},
                 }
-                continue(i + 1)
             }
+            false
         },
         .None => false,
     }
 }
 
 /// Related SoundCloud tracks for a seed id, skipping dismissed ids.
-pub fn discover_list(music_config: str, state_dir: str, seed_id: i64, seed_title: str, seed_artist: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn discover_list(music_config: str, state_dir: str, seed_id: i64, seed_title: str, seed_artist: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let cid = client_id(music_config)
     if cid.len() == 0 || seed_id == 0 {
         fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud seed")
@@ -1078,11 +1110,7 @@ pub fn discover_list(music_config: str, state_dir: str, seed_id: i64, seed_title
     let path = "/tracks/"
     std.text.push_i64(mut path, seed_id)
     path.push("/related?limit=50&linked_partitioning=1")
-    let related_body = try {
-        api_get(api_url(path, cid))?
-    } catch {
-        _ => "",
-    }
+    let related_body = api_get_opt(api_url(path, cid)) ?? ""
     let tracks = similar_from_body(related_body, state_dir, seed_id, false)
     if collection_ids(related_body) == 0 {
         let station = "/stations/soundcloud:track-stations:"
@@ -1095,7 +1123,7 @@ pub fn discover_list(music_config: str, state_dir: str, seed_id: i64, seed_title
     o.push("seed_id", std.json.Value.from_i64(seed_id))
     o.push("seed_title", std.json.Value.Str(seed_title.clone()))
     o.push("seed_artist", std.json.Value.Str(seed_artist.clone()))
-    o.push("tracks", encode_list(tracks))
+    o.push("tracks", json_list(move tracks))
     o.finish()
 }
 
@@ -1116,10 +1144,7 @@ priv fn collection_ids(body: str) -> u64 {
         return 0
     }
     let count: u64 = 0
-    loop (i: u64 = 0) {
-        if i >= list.len() {
-            break count
-        }
+    for i in 0..list.len() {
         match list.at_view(i) {
             .Some(item) => {
                 if json_i64(unwrap_track(item.to_owned()), "id") != 0 {
@@ -1128,19 +1153,18 @@ priv fn collection_ids(body: str) -> u64 {
             },
             .None => {},
         }
-        continue(i + 1)
     }
+    count
 }
 
-priv fn similar_from_body(body: str, state_dir: str, seed_id: i64, catalog: bool) -> Vec<std.json.Value> needs { std.sys.Fs } {
+priv fn similar_from_list(list: std.json.Value, state_dir: str, seed_id: i64, catalog: bool) -> Vec<std.json.Value> needs { std.sys.Fs } {
     let tracks: Vec<std.json.Value> = []
-    let list = body_list(body)
     if !list.is_array() {
         return tracks
     }
-    loop (i: u64 = 0) {
-        if i >= list.len() || tracks.len() >= 50 {
-            break tracks
+    for i in 0..list.len() {
+        if tracks.len() >= 50 {
+            break
         }
         match list.at_view(i) {
             .Some(item) => {
@@ -1154,8 +1178,12 @@ priv fn similar_from_body(body: str, state_dir: str, seed_id: i64, catalog: bool
             },
             .None => {},
         }
-        continue(i + 1)
     }
+    tracks
+}
+
+priv fn similar_from_body(body: str, state_dir: str, seed_id: i64, catalog: bool) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    similar_from_list(body_list(body), state_dir, seed_id, catalog)
 }
 
 priv fn empty_similar(title: str, artist: str) -> std.json.Value {
@@ -1163,108 +1191,86 @@ priv fn empty_similar(title: str, artist: str) -> std.json.Value {
     o.push("seed_id", std.json.Value.from_i64(0))
     o.push("seed_title", std.json.Value.Str(title.trim()))
     o.push("seed_artist", std.json.Value.Str(artist.trim()))
-    o.push("tracks", std.json.Value.parse("[]") ?? std.json.Value.Null)
+    o.push("tracks", empty_json_list())
     o.finish()
 }
 
+/// Artist and title identifying a SoundCloud catalog seed.
+pub struct SeedQuery {
+    pub artist: str,
+    pub title: str,
+}
+
 /// Artist catalog fallback when SoundCloud has no matching seed track.
-pub fn catalog_similar(music_config: str, state_dir: str, artist: str, title: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+pub fn catalog_similar(music_config: str, state_dir: str, seed: SeedQuery) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
     let cid = client_id(music_config)
-    if cid.len() == 0 || artist.trim().len() == 0 {
-        return empty_similar(title, artist)
+    if cid.len() == 0 || seed.artist.trim().len() == 0 {
+        return empty_similar(seed.title, seed.artist)
     }
-    let users = search_users(cid, artist, 8)
-    let user_id = pick_artist_user(users, artist)
+    let users = search_users(cid, seed.artist, 8)
+    let user_id = pick_artist_user(users, seed.artist)
     if user_id == 0 {
-        return empty_similar(title, artist)
+        return empty_similar(seed.title, seed.artist)
     }
     let raw = user_tracks(cid, user_id, "", 50)
-    let encoded = "["
-    loop (i: u64 = 0) {
-        if i >= raw.len() {
-            break
-        }
-        if i > 0 {
-            encoded.push(",")
-        }
-        encoded.push(raw[i].encode())
-        continue(i + 1)
-    }
-    encoded.push("]")
-    let tracks = similar_from_body(encoded, state_dir, 0, true)
+    let tracks = similar_from_list(json_list(move raw), state_dir, 0, true)
     if tracks.len() == 0 {
-        return empty_similar(title, artist)
+        return empty_similar(seed.title, seed.artist)
     }
     let o = std.json.object()
     o.push("seed_id", std.json.Value.from_i64(0))
-    o.push("seed_title", std.json.Value.Str(title.trim()))
-    o.push("seed_artist", std.json.Value.Str(artist.trim()))
-    o.push("tracks", encode_list(tracks))
+    o.push("seed_title", std.json.Value.Str(seed.title.trim()))
+    o.push("seed_artist", std.json.Value.Str(seed.artist.trim()))
+    o.push("tracks", json_list(move tracks))
     o.finish()
 }
 
 priv fn path_seen(seen: Vec<str>, path: str) -> bool {
-    loop (i: u64 = 0) {
-        if i >= seen.len() {
-            break false
+    for item in seen {
+        if item == path {
+            return true
         }
-        if seen[i] == path {
-            break true
-        }
-        continue(i + 1)
     }
+    false
 }
 
 priv fn queue_seeds(paths: Vec<str>, limit: u64) -> Vec<str> {
     let clean: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= paths.len() {
-            break
-        }
-        let path = paths[i].trim()
+    for raw in paths {
+        let path = raw.trim()
         if path.len() > 0 && !path.contains("/discover/") && !path_seen(clean, path) {
             clean.push(path)
         }
-        continue(i + 1)
     }
     if clean.len() <= limit {
         return clean
     }
     let out: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= limit {
-            break out
-        }
+    for i in 0..limit {
         let idx = i * clean.len() / limit
         if !path_seen(out, clean[idx]) {
             out.push(clean[idx].clone())
         }
-        continue(i + 1)
     }
+    out
 }
 
 priv fn id_seen(ids: Vec<i64>, id: i64) -> bool {
-    loop (i: u64 = 0) {
-        if i >= ids.len() {
-            break false
+    for item in ids {
+        if item == id {
+            return true
         }
-        if ids[i] == id {
-            break true
-        }
-        continue(i + 1)
     }
+    false
 }
 
 priv fn key_seen(keys: Vec<str>, key: str) -> bool {
-    loop (i: u64 = 0) {
-        if i >= keys.len() {
-            break false
+    for item in keys {
+        if item == key {
+            return true
         }
-        if keys[i] == key {
-            break true
-        }
-        continue(i + 1)
     }
+    false
 }
 
 priv fn seed_id_for_path(music_config: str, db_path: str, path: str) -> i64 needs { std.sys.Fs, std.sys.Process } {
@@ -1272,19 +1278,14 @@ priv fn seed_id_for_path(music_config: str, db_path: str, path: str) -> i64 need
     if raw != 0 {
         return raw
     }
-    let got = try {
-        Option.Some(library.meta(db_path, path)?)
-    } catch {
-        _ => Option<library.Track>.None,
-    }
-    match got {
+    match meta_opt(db_path, path) {
         .Some(track) => search_track_id_for(music_config, track.artist, track.title, track.duration),
         .None => 0,
     }
 }
 
 /// Related tracks mixed from seeds spread across the queue.
-pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let seeds = queue_seeds(paths, 8)
     if seeds.len() == 0 {
         fail std.sys.io(std.sys.IoKind.Invalid, "path or id required")
@@ -1292,32 +1293,20 @@ pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: 
     let owned = library.owned_title_keys(db_path)
     let lists: Vec<Vec<std.json.Value>> = []
     let failed = false
-    loop (s: u64 = 0) {
-        if s >= seeds.len() {
-            break
-        }
-        let seed_id = seed_id_for_path(music_config, db_path, seeds[s])
+    for seed in seeds {
+        let seed_id = seed_id_for_path(music_config, db_path, seed)
         if seed_id == 0 {
-            let got = try {
-                Option.Some(library.meta(db_path, seeds[s])?)
-            } catch {
-                _ => Option<library.Track>.None,
-            }
-            match got {
+            match meta_opt(db_path, seed) {
                 .Some(track) => {
-                    let catalog = catalog_similar(music_config, state_dir, track.artist, track.title)
+                    let catalog = catalog_similar(music_config, state_dir, SeedQuery { artist: track.artist.clone(), title: track.title.clone() })
                     let rows: Vec<std.json.Value> = []
                     match catalog.get_view("tracks") {
                         .Some(list) => {
-                            loop (i: u64 = 0) {
-                                if i >= list.len() {
-                                    break
-                                }
+                            for i in 0..list.len() {
                                 match list.at_view(i) {
                                     .Some(item) => rows.push(item.to_owned()),
                                     .None => {},
                                 }
-                                continue(i + 1)
                             }
                         },
                         .None => {},
@@ -1330,28 +1319,19 @@ pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: 
                 },
                 .None => failed = true,
             }
-            continue(s + 1)
+            continue
         }
-        let listed = try {
-            Option.Some(discover_list(music_config, state_dir, seed_id, "", "")?)
-        } catch {
-            _ => Option<std.json.Value>.None,
-        }
-        match listed {
+        match discover_list_opt(music_config, state_dir, seed_id) {
             .None => failed = true,
             .Some(data) => {
                 let rows: Vec<std.json.Value> = []
                 match data.get_view("tracks") {
                     .Some(list) => {
-                        loop (i: u64 = 0) {
-                            if i >= list.len() {
-                                break
-                            }
+                        for i in 0..list.len() {
                             match list.at_view(i) {
                                 .Some(item) => rows.push(item.to_owned()),
                                 .None => {},
                             }
-                            continue(i + 1)
                         }
                     },
                     .None => {},
@@ -1359,7 +1339,6 @@ pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: 
                 lists.push(rows)
             },
         }
-        continue(s + 1)
     }
     let merged: Vec<std.json.Value> = []
     let ids: Vec<i64> = []
@@ -1368,8 +1347,8 @@ pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: 
             break
         }
         let added = false
-        loop (s: u64 = 0) {
-            if s >= lists.len() || merged.len() >= 50 {
+        for s in 0..lists.len() {
+            if merged.len() >= 50 {
                 break
             }
             if n < lists[s].len() {
@@ -1381,7 +1360,6 @@ pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: 
                     added = true
                 }
             }
-            continue(s + 1)
         }
         if !added {
             break
@@ -1389,33 +1367,27 @@ pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: 
         continue(n + 1)
     }
     let tracks: Vec<std.json.Value> = []
-    loop (i: u64 = 0) {
-        if i >= merged.len() || tracks.len() >= 20 {
+    for item in merged {
+        if tracks.len() >= 20 {
             break
         }
-        let item = merged[i].clone()
         let id = json_i64(item, "id")
         let key = library.owned_title_key(json_str(item, "artist"), json_str(item, "title"))
         if id != 0 && !archive_has(state_dir, id) && (key.len() == 0 || !key_seen(owned, key)) {
-            tracks.push(item)
+            tracks.push(item.clone())
         }
-        continue(i + 1)
     }
     if tracks.len() == 0 && failed {
         fail std.sys.io(std.sys.IoKind.Other(1), "discover related failed")
     }
     let o = std.json.object()
-    o.push("tracks", encode_list(tracks))
+    o.push("tracks", json_list(move tracks))
     o.finish()
 }
 
 /// SoundCloud track id stored on a local file, or 0.
 pub fn file_soundcloud_id(path: str) -> i64 needs { std.sys.Process } {
-    let body = try {
-        proc.capture("ffprobe", ["-v", "error", "-show_entries", "format_tags=soundcloud_id,SOUNDCLOUD_ID", "-of", "json", path.clone()], 65536)?
-    } catch {
-        _ => "",
-    }
+    let body = capture_opt("ffprobe", ["-v", "error", "-show_entries", "format_tags=soundcloud_id,SOUNDCLOUD_ID", "-of", "json", path.clone()], 65536) ?? ""
     if body.len() == 0 {
         return 0
     }
@@ -1427,11 +1399,7 @@ pub fn file_soundcloud_id(path: str) -> i64 needs { std.sys.Process } {
                     let a = json_str(tags, "soundcloud_id")
                     let b = json_str(tags, "SOUNDCLOUD_ID")
                     let raw = if a.len() > 0 { a } else { b }
-                    try {
-                        std.num.parse_i64(raw)?
-                    } catch {
-                        _ => 0,
-                    }
+                    parse_i64_opt(raw) ?? 0
                 },
                 .None => 0,
             }
@@ -1453,17 +1421,14 @@ priv fn url_rest(url: str) -> str {
 
 priv fn cut_at(text: str, marks: str) -> u64 {
     let at = text.len()
-    loop (i: u64 = 0) {
-        if i >= marks.len() {
-            break at
-        }
+    for i in 0..marks.len() {
         let mark = marks[i..i + 1]
         let found = std.text.find(text, mark) ?? text.len()
         if found < at {
             at = found
         }
-        continue(i + 1)
     }
+    at
 }
 
 priv fn url_host(url: str) -> str {
@@ -1511,18 +1476,14 @@ priv fn url_query(url: str) -> str {
 priv fn query_param(url: str, key: str) -> str {
     let query = url_query(url)
     let parts = query.split("&")
-    loop (i: u64 = 0) {
-        if i >= parts.len() {
-            break ""
-        }
-        let part = parts[i].clone()
-        let prefix = key.clone()
-        prefix.push("=")
+    let prefix = key.clone()
+    prefix.push("=")
+    for part in parts {
         if part.starts_with(prefix) {
-            break part[prefix.len()..part.len()].clone()
+            return part[prefix.len()..part.len()].clone()
         }
-        continue(i + 1)
     }
+    ""
 }
 
 priv fn youtube_playlist_id(url: str) -> str {
@@ -1539,16 +1500,13 @@ priv fn youtube_playlist_id(url: str) -> str {
 priv fn path_parts(path: str) -> Vec<str> {
     let raw = path.split("/")
     let out: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= raw.len() {
-            break out
-        }
-        let part = raw[i].trim()
+    for item in raw {
+        let part = item.trim()
         if part.len() > 0 {
             out.push(part)
         }
-        continue(i + 1)
     }
+    out
 }
 
 priv fn classify_soundcloud_path(path: str) -> str {
@@ -1605,11 +1563,7 @@ priv fn strip_query(url: str) -> str {
 }
 
 priv fn expand_short_link(url: str) -> str needs { std.sys.Process } {
-    let got = try {
-        proc.capture("curl", ["-fsSL", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "20", url.clone()], 4096)?
-    } catch {
-        _ => "",
-    }
+    let got = capture_opt("curl", ["-fsSL", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "20", url.clone()], 4096) ?? ""
     strip_query(got)
 }
 
@@ -1653,7 +1607,7 @@ priv fn default_music_root() -> str needs { std.sys.Env, std.sys.Fs } {
         return configured
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let lower = std.path.join(home.clone(), "music")
+    let lower = std.path.join(home, "music")
     if std.sys.Fs.exists(lower) ?? false {
         return lower
     }
@@ -1697,14 +1651,14 @@ priv fn browser_has_cookies(name: str) -> bool needs { std.sys.Env, std.sys.Fs }
     if root.len() == 0 {
         return false
     }
-    let direct = std.path.join(root.clone(), "Default/Cookies")
+    let direct = std.path.join(root, "Default/Cookies")
     if std.sys.Fs.exists(direct) ?? false {
         return true
     }
     let entries = std.sys.Fs.list(root) ?? []
     for entry in entries {
         if entry.kind is .Dir {
-            let cookies = std.path.join(std.path.join(root.clone(), entry.name), "Cookies")
+            let cookies = std.path.join(std.path.join(root, entry.name), "Cookies")
             if std.sys.Fs.exists(cookies) ?? false {
                 return true
             }
@@ -1723,10 +1677,10 @@ priv fn browser_seen(names: Vec<str>, name: str) -> bool {
 }
 
 priv fn push_browser(mut names: Vec<str>, name: str) needs { std.sys.Env, std.sys.Fs } {
-    if browser_seen(names.clone(), name.clone()) {
+    if browser_seen(names, name) {
         return
     }
-    if name.len() > 0 && !browser_has_cookies(name.clone()) {
+    if name.len() > 0 && !browser_has_cookies(name) {
         return
     }
     names.push(name.clone())
@@ -1758,7 +1712,7 @@ priv fn soundcloud_host(url: str) -> bool {
 }
 
 priv fn sc_client_id_config() -> str needs { std.sys.Env, std.sys.Fs } {
-    config.get(music_config_path(), "soundcloud", "client_id", "").trim()
+    config.get(music_config_path(), config.Key { section: "soundcloud", key: "client_id" }, "").trim()
 }
 
 priv fn sc_extractor_args(client_id_value: str) -> str {
@@ -1774,8 +1728,8 @@ priv fn sc_extractor_args(client_id_value: str) -> str {
 
 priv fn write_sc_netrc(token: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let (pid, seq) = std.sys.Fs.temp_seed("evoplayer-blood-netrc")
-    let path = std.os.temp_name(runtime, "evoplayer-blood-netrc", pid, seq)
+    let (pid, seq) = std.sys.Fs.temp_seed("evoplayer-netrc")
+    let path = std.os.temp_name(runtime, "evoplayer-netrc", pid, seq)
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNew, 384)?
     defer std.sys.Fs.close_quiet(move fd)
     let body = "machine soundcloud login oauth password "
@@ -1795,7 +1749,7 @@ priv fn remove_quiet(path: str) needs { std.sys.Fs } {
         std.sys.Fs.remove(path)?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -1836,10 +1790,10 @@ priv fn archive_has_yt(state_dir: str, id: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn archive_add_yt(state_dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if state_dir.len() == 0 || id.len() == 0 || archive_has_yt(state_dir, id.clone()) {
+    if state_dir.len() == 0 || id.len() == 0 || archive_has_yt(state_dir, id) {
         return
     }
-    std.sys.Fs.make_dir_all(state_dir.clone())?
+    std.sys.Fs.make_dir_all(state_dir)?
     let path = std.path.join(state_dir, "sync-archive.txt")
     let prev = std.sys.Fs.read_text(path) ?? ""
     let line = prev.clone()
@@ -1870,29 +1824,26 @@ priv fn fetch_youtube_thumb(id: str, dest: str) -> bool needs { std.sys.Fs, std.
     }
     let urls: Vec<str> = []
     let maxres = "https://i.ytimg.com/vi/"
-    maxres.push(id.clone())
+    maxres.push(id)
     maxres.push("/maxresdefault.jpg")
     urls.push(maxres)
     let hq = "https://i.ytimg.com/vi/"
     hq.push(id)
     hq.push("/hqdefault.jpg")
     urls.push(hq)
-    loop (i: u64 = 0) {
-        if i >= urls.len() {
-            break false
-        }
+    for url in urls {
         let got = try {
-            proc.run("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-o", dest.clone(), urls[i].clone()])?
+            proc.run("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-o", dest.clone(), url.clone()])?
             true
         } catch {
             std.sys.IoError { kind: _, path: _ } => false,
         }
-        if got && file_len(dest.clone()) >= 1024 {
-            break true
+        if got && file_len(dest) >= 1024 {
+            return true
         }
-        remove_quiet(dest.clone())
-        continue(i + 1)
+        remove_quiet(dest)
     }
+    false
 }
 
 priv fn embed_youtube_thumb(path: str, id: str) needs { std.sys.Fs, std.sys.Process } {
@@ -1901,7 +1852,7 @@ priv fn embed_youtube_thumb(path: str, id: str) needs { std.sys.Fs, std.sys.Proc
     }
     let art = path.clone()
     art.push(".evo-yt-thumb.jpg")
-    if !fetch_youtube_thumb(id, art.clone()) {
+    if !fetch_youtube_thumb(id, art) {
         return
     }
     let tmp = path.clone()
@@ -1916,10 +1867,10 @@ priv fn embed_youtube_thumb(path: str, id: str) needs { std.sys.Fs, std.sys.Proc
     remove_quiet(art)
     if wrote {
         let _ = try {
-            std.sys.Fs.rename(tmp.clone(), path.clone())?
+            std.sys.Fs.rename(tmp, path)?
             true
         } catch {
-            _ => false,
+            std.sys.IoError { .. } => false,
         }
     } else {
         remove_quiet(tmp)
@@ -1948,9 +1899,9 @@ priv fn link_from_sc_item(item: std.json.Value) -> std.json.Value {
     o.finish()
 }
 
-priv fn link_page(tracks: Vec<std.json.Value>, source: str, truncated: bool) -> std.json.Value {
+priv fn link_page(move tracks: Vec<std.json.Value>, source: str, truncated: bool) -> std.json.Value {
     let o = std.json.object()
-    o.push("tracks", encode_list(tracks))
+    o.push("tracks", json_list(move tracks))
     o.push("source", std.json.Value.Str(source.clone()))
     o.push("truncated", std.json.Value.Bool(truncated))
     o.finish()
@@ -1958,20 +1909,12 @@ priv fn link_page(tracks: Vec<std.json.Value>, source: str, truncated: bool) -> 
 
 priv fn sc_api_body(url: str, token: str) -> str needs { std.sys.Process } {
     if token.len() > 0 {
-        let got = try {
-            curl_auth(url.clone(), token.clone())?
-        } catch {
-            _ => "",
-        }
+        let got = curl_auth_opt(url, token) ?? ""
         if got.len() > 0 {
             return got
         }
     }
-    try {
-        curl_get(url)?
-    } catch {
-        _ => "",
-    }
+    curl_get_opt(url) ?? ""
 }
 
 priv fn sc_resolve_body(page_url: str, cid: str, token: str) -> str needs { std.sys.Process } {
@@ -1984,11 +1927,7 @@ priv fn sc_resolve_body(page_url: str, cid: str, token: str) -> str needs { std.
         header.push(token)
         args = ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-H", header, "-G", "--data-urlencode", "url=${page_url}", "--data-urlencode", "client_id=$cid", "https://api-v2.soundcloud.com/resolve"]
     }
-    try {
-        proc.capture("curl", args, 4000000)?
-    } catch {
-        _ => "",
-    }
+    capture_opt("curl", args, 4000000) ?? ""
 }
 
 priv fn sc_next_url(href: str, cid: str) -> str {
@@ -2028,15 +1967,12 @@ priv fn sc_collect_tracks(first: str, cid: str, token: str, limit: i64) -> (Vec<
         if next.len() == 0 || tracks.len() >= limit.to_u64() || pages >= 6 {
             break
         }
-        let body = sc_api_body(next.clone(), token.clone())
+        let body = sc_api_body(next, token)
         let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
         match parsed.get_view("collection") {
             .Some(list) => {
                 if list.is_array() {
-                    loop (i: u64 = 0) {
-                        if i >= list.len() {
-                            break
-                        }
+                    for i in 0..list.len() {
                         match list.at_view(i) {
                             .Some(item) => {
                                 if sc_push_titled(mut tracks, item.to_owned(), limit) {
@@ -2046,7 +1982,6 @@ priv fn sc_collect_tracks(first: str, cid: str, token: str, limit: i64) -> (Vec<
                             },
                             .None => {},
                         }
-                        continue(i + 1)
                     }
                 }
             },
@@ -2057,7 +1992,7 @@ priv fn sc_collect_tracks(first: str, cid: str, token: str, limit: i64) -> (Vec<
             truncated = true
             next = ""
         } else {
-            next = sc_next_url(href, cid.clone())
+            next = sc_next_url(href, cid)
         }
         continue(pages + 1)
     }
@@ -2070,10 +2005,7 @@ priv fn sc_playlist_tracks(parsed: std.json.Value, limit: i64) -> (Vec<std.json.
     match parsed.get_view("tracks") {
         .Some(list) => {
             if list.is_array() {
-                loop (i: u64 = 0) {
-                    if i >= list.len() {
-                        break
-                    }
+                for i in 0..list.len() {
                     match list.at_view(i) {
                         .Some(item) => {
                             if sc_push_titled(mut tracks, item.to_owned(), limit) {
@@ -2083,7 +2015,6 @@ priv fn sc_playlist_tracks(parsed: std.json.Value, limit: i64) -> (Vec<std.json.
                         },
                         .None => {},
                     }
-                    continue(i + 1)
                 }
             }
         },
@@ -2107,7 +2038,7 @@ priv fn sc_api_list(kind: str, page_url: str) -> Option<std.json.Value> needs { 
         if token.len() == 0 {
             return .None
         }
-        let me = sc_api_body(api_url("/me", cid.clone()), token.clone())
+        let me = sc_api_body(api_url("/me", cid), token)
         let parsed_me = std.json.Value.parse(me) ?? std.json.Value.Null
         let user_id = json_i64(parsed_me, "id")
         if user_id == 0 {
@@ -2120,9 +2051,9 @@ priv fn sc_api_list(kind: str, page_url: str) -> Option<std.json.Value> needs { 
         if tracks.len() == 0 {
             return .None
         }
-        return .Some(link_page(tracks, "soundcloud", truncated))
+        return .Some(link_page(move tracks, "soundcloud", truncated))
     }
-    let body = sc_resolve_body(page_url.clone(), cid.clone(), token.clone())
+    let body = sc_resolve_body(page_url, cid, token)
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     let resolved_kind = json_str(parsed, "kind")
     if kind == "sc-track" || resolved_kind == "track" {
@@ -2130,7 +2061,7 @@ priv fn sc_api_list(kind: str, page_url: str) -> Option<std.json.Value> needs { 
             return .None
         }
         let tracks: Vec<std.json.Value> = [link_from_sc_item(parsed)]
-        return .Some(link_page(tracks, "soundcloud", false))
+        return .Some(link_page(move tracks, "soundcloud", false))
     }
     if resolved_kind == "user" {
         let user_id = json_i64(parsed, "id")
@@ -2144,14 +2075,14 @@ priv fn sc_api_list(kind: str, page_url: str) -> Option<std.json.Value> needs { 
         if tracks.len() == 0 {
             return .None
         }
-        return .Some(link_page(tracks, "soundcloud", truncated))
+        return .Some(link_page(move tracks, "soundcloud", truncated))
     }
     if resolved_kind == "playlist" || resolved_kind == "system-playlist" || kind == "sc-playlist" || kind == "sc-artist" {
         let (tracks, truncated) = sc_playlist_tracks(parsed, limit)
         if tracks.len() == 0 {
             return .None
         }
-        return .Some(link_page(tracks, "soundcloud", truncated))
+        return .Some(link_page(move tracks, "soundcloud", truncated))
     }
     .None
 }
@@ -2161,34 +2092,26 @@ priv fn ytdlp_list_body(url: str, kind: str) -> str needs { std.sys.Env, std.sys
     let token = if sc { oauth_token() } else { "" }
     let cid = if sc { sc_client_id_config() } else { "" }
     let netrc = if sc && token.len() > 0 {
-        write_sc_netrc(token.clone())?
+        write_sc_netrc(token)?
     } else {
         ""
     }
     defer remove_quiet(netrc)
     let browsers = if sc { sc_cookie_browsers(token) } else { yt_cookie_browsers() }
     let last = ""
-    loop (i: u64 = 0) {
-        if i >= browsers.len() {
-            break
-        }
+    for browser in browsers {
         let args: Vec<str> = ["-J", "--flat-playlist", "--no-warnings", "--playlist-end", "81"]
         if sc {
-            push_sc_auth(mut args, cid.clone(), netrc.clone())
+            push_sc_auth(mut args, cid, netrc)
         }
-        push_browser_cookies(mut args, browsers[i].clone())
+        push_browser_cookies(mut args, browser)
         args.push("--")
         args.push(url.clone())
-        let body = try {
-            proc.capture("yt-dlp", args, 8000000)?
-        } catch {
-            _ => "",
-        }
+        let body = capture_opt("yt-dlp", args, 8000000) ?? ""
         if body.trim().len() > 0 {
             last = body
             break
         }
-        continue(i + 1)
     }
     if last.len() == 0 {
         fail std.sys.io(std.sys.IoKind.Other(1), "yt-dlp")
@@ -2197,7 +2120,7 @@ priv fn ytdlp_list_body(url: str, kind: str) -> str needs { std.sys.Env, std.sys
 }
 
 /// Lists tracks behind a YouTube or SoundCloud URL through yt-dlp.
-pub fn resolve_link(url: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn resolve_link(url: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.json.Bad } {
     let page = url.trim()
     let kind = classify_url(page)
     if kind == "sc-short" {
@@ -2208,28 +2131,27 @@ pub fn resolve_link(url: str) -> std.json.Value needs { std.sys.Process, std.sys
         fail std.sys.io(std.sys.IoKind.Invalid, "unsupported download url (youtube or soundcloud only)")
     }
     if kind.starts_with("sc-") {
-        match sc_api_list(kind.clone(), page.clone()) {
+        match sc_api_list(kind, page) {
             .Some(listed) => return listed,
             .None => {},
         }
     }
-    let listed = listing_url(page, kind.clone())
-    let body = ytdlp_list_body(listed, kind.clone())?
+    let listed = listing_url(page, kind)
+    let body = ytdlp_list_body(listed, kind)?
     let parsed = std.json.Value.parse(body)?
     let source = link_source(kind)
     let tracks: Vec<std.json.Value> = []
     match parsed.get_view("entries") {
         .Some(list) => {
             if list.is_array() {
-                loop (i: u64 = 0) {
-                    if i >= list.len() || i >= 80 {
+                for i in 0..list.len() {
+                    if i >= 80 {
                         break
                     }
                     match list.at_view(i) {
                         .Some(item) => tracks.push(link_track(item, source)),
                         .None => {},
                     }
-                    continue(i + 1)
                 }
             }
         },
@@ -2239,7 +2161,7 @@ pub fn resolve_link(url: str) -> std.json.Value needs { std.sys.Process, std.sys
         .Some(list) => list.is_array() && list.len() > 80,
         .None => false,
     }
-    link_page(tracks, source, truncated)
+    link_page(move tracks, source, truncated)
 }
 
 fn first_line(text: str) -> str {
@@ -2309,17 +2231,14 @@ priv fn lastfm_ignored(body: str) -> bool {
             match scrobbles.get_view("scrobble") {
                 .Some(row) => {
                     if row.is_array() {
-                        loop (i: u64 = 0) {
-                            if i >= row.len() {
-                                break false
-                            }
+                        for i in 0..row.len() {
                             match row.at_view(i) {
                                 .Some(item) => {
                                     match item.get_view("ignoredMessage") {
                                         .Some(msg) => {
                                             let code = json_code(msg.to_owned(), "code")
                                             if code.len() > 0 && code != "0" {
-                                                break true
+                                                return true
                                             }
                                         },
                                         .None => {},
@@ -2327,8 +2246,8 @@ priv fn lastfm_ignored(body: str) -> bool {
                                 },
                                 .None => {},
                             }
-                            continue(i + 1)
                         }
+                        false
                     } else {
                         match row.get_view("ignoredMessage") {
                             .Some(msg) => {
@@ -2347,8 +2266,8 @@ priv fn lastfm_ignored(body: str) -> bool {
 }
 
 /// 1 success, 0 failure, -1 ignored scrobble. Missing Last.fm creds are a no-op success.
-priv fn lastfm_call(method: str, artist: str, title: str, album: str, duration: f64, timestamp: i64) -> i64 needs { std.sys.Env, std.sys.Process } {
-    if artist.len() == 0 || title.len() == 0 {
+priv fn lastfm_call(req: ScrobbleRequest) -> i64 needs { std.sys.Env, std.sys.Process } {
+    if req.artist.len() == 0 || req.title.len() == 0 {
         return 0
     }
     let api_key = secret("LASTFM_API_KEY", "evoshell/lastfm/api-key")
@@ -2357,51 +2276,40 @@ priv fn lastfm_call(method: str, artist: str, title: str, album: str, duration: 
     if api_key.len() == 0 || secret_key.len() == 0 || session.len() == 0 {
         return 1
     }
-    let scrobble = method == "track.scrobble"
+    let scrobble = req.method == "track.scrobble"
     let keys: Vec<str> = if scrobble {
         ["album", "api_key", "artist", "chosenByUser", "duration", "method", "sk", "timestamp", "track"]
     } else {
         ["album", "api_key", "artist", "duration", "method", "sk", "timestamp", "track"]
     }
-    let album_v = album.clone()
+    let album_v = req.album.clone()
     let duration_v = ""
-    if duration > 0.0 {
-        std.text.push_i64(mut duration_v, duration.to_i64())
+    if req.duration > 0.0 {
+        std.text.push_i64(mut duration_v, req.duration.to_i64())
     }
     let ts_v = ""
-    if timestamp > 0 {
-        std.text.push_i64(mut ts_v, timestamp)
+    if req.timestamp > 0 {
+        std.text.push_i64(mut ts_v, req.timestamp)
     }
     let values: Vec<str> = if scrobble {
-        [album_v, api_key.clone(), artist.clone(), "1", duration_v, method.clone(), session.clone(), ts_v, title.clone()]
+        [album_v, api_key.clone(), req.artist.clone(), "1", duration_v, req.method.clone(), session.clone(), ts_v, req.title.clone()]
     } else {
-        [album_v, api_key.clone(), artist.clone(), duration_v, method.clone(), session.clone(), ts_v, title.clone()]
+        [album_v, api_key.clone(), req.artist.clone(), duration_v, req.method.clone(), session.clone(), ts_v, req.title.clone()]
     }
     let sig_src = ""
-    loop (i: u64 = 0) {
-        if i >= keys.len() {
-            break
-        }
+    for i in 0..keys.len() {
         if values[i].len() > 0 || keys[i] == "api_key" || keys[i] == "artist" || keys[i] == "method" || keys[i] == "sk" || keys[i] == "track" || keys[i] == "chosenByUser" {
             sig_src.push(keys[i])
             sig_src.push(values[i])
         }
-        continue(i + 1)
     }
     sig_src.push(secret_key)
-    let sig = try {
-        hex_md5(sig_src)?
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => "",
-    }
+    let sig = hex_md5_opt(sig_src) ?? ""
     if sig.len() == 0 {
         return 0
     }
     let cfg = ""
-    loop (i: u64 = 0) {
-        if i >= keys.len() {
-            break
-        }
+    for i in 0..keys.len() {
         if values[i].len() > 0 || keys[i] == "api_key" || keys[i] == "artist" || keys[i] == "method" || keys[i] == "sk" || keys[i] == "track" || keys[i] == "chosenByUser" {
             let pair = keys[i].clone()
             pair.push("=")
@@ -2410,7 +2318,6 @@ priv fn lastfm_call(method: str, artist: str, title: str, album: str, duration: 
             cfg.push(curl_config_escape(pair))
             cfg.push("\"\n")
         }
-        continue(i + 1)
     }
     cfg.push("data-urlencode = \"api_sig=")
     cfg.push(curl_config_escape(sig))
@@ -2429,7 +2336,7 @@ priv fn lastfm_call(method: str, artist: str, title: str, album: str, duration: 
     if !parsed_resp.is_object() || parsed_resp.get_view("error") is .Some(_) {
         return 0
     }
-    if method == "track.scrobble" && lastfm_ignored(body) {
+    if req.method == "track.scrobble" && lastfm_ignored(body) {
         return -1
     }
     1
@@ -2454,17 +2361,14 @@ priv fn yt_safe_id(id: str) -> bool {
     if id.len() < 6 || id.len() > 64 {
         return false
     }
-    loop (i: u64 = 0) {
-        if i >= id.len() {
-            break true
-        }
+    for i in 0..id.len() {
         let b = id.byte(i)
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
         if !ok {
-            break false
+            return false
         }
-        continue(i + 1)
     }
+    true
 }
 
 priv fn is_youtube_host(url: str) -> bool {
@@ -2476,15 +2380,13 @@ priv fn is_youtube_host(url: str) -> bool {
     } else {
         return false
     }
-    let end = loop (i: u64 = 0) {
-        if i >= rest.len() {
-            break i
-        }
+    let end = for i in 0..rest.len() {
         let b = rest.byte(i)
         if b == '/' || b == '?' || b == '#' || b == ':' {
             break i
         }
-        continue(i + 1)
+    } else {
+        rest.len()
     }
     let host = rest[0..end].clone()
     host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
@@ -2492,17 +2394,15 @@ priv fn is_youtube_host(url: str) -> bool {
 
 priv fn take_yt_id(url: str, start: u64) -> str {
     let id = ""
-    loop (j: u64 = start) {
-        if j >= url.len() {
-            break id
-        }
+    for j in start..url.len() {
         let b = url.byte(j)
         if b < 128 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
             std.text.push_byte(mut id, b)
-            continue(j + 1)
+        } else {
+            break
         }
-        break id
     }
+    id
 }
 
 /// YouTube video id from a watch or share URL.
@@ -2511,33 +2411,26 @@ pub fn youtube_id(url: str) -> str {
         return ""
     }
     let path_markers: Vec<str> = ["youtu.be/", "/shorts/", "/embed/", "/live/", "/v/"]
-    loop (i: u64 = 0) {
-        if i >= path_markers.len() {
-            break
-        }
-        let at = std.text.find_from(url, path_markers[i], 0) ?? url.len()
+    for marker in path_markers {
+        let at = std.text.find_from(url, marker, 0) ?? url.len()
         if at < url.len() {
-            let id = take_yt_id(url, at + path_markers[i].len())
+            let id = take_yt_id(url, at + marker.len())
             if yt_safe_id(id) {
                 return id
             }
         }
-        continue(i + 1)
     }
     let q_markers: Vec<str> = ["?v=", "&v="]
-    loop (i: u64 = 0) {
-        if i >= q_markers.len() {
-            break ""
-        }
-        let at = std.text.find_from(url, q_markers[i], 0) ?? url.len()
+    for marker in q_markers {
+        let at = std.text.find_from(url, marker, 0) ?? url.len()
         if at < url.len() {
-            let id = take_yt_id(url, at + q_markers[i].len())
+            let id = take_yt_id(url, at + marker.len())
             if yt_safe_id(id) {
-                break id
+                return id
             }
         }
-        continue(i + 1)
     }
+    ""
 }
 
 priv fn ytdlp_audio(url: str, out_tmpl: str, playlist: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
@@ -2545,25 +2438,21 @@ priv fn ytdlp_audio(url: str, out_tmpl: str, playlist: bool) needs { std.sys.Pro
     let token = if sc { oauth_token() } else { "" }
     let cid = if sc { sc_client_id_config() } else { "" }
     let netrc = if sc && token.len() > 0 {
-        write_sc_netrc(token.clone())?
+        write_sc_netrc(token)?
     } else {
         ""
     }
     defer remove_quiet(netrc)
     let browsers = if sc { sc_cookie_browsers(token) } else { yt_cookie_browsers() }
-    let ok = false
-    loop (i: u64 = 0) {
-        if i >= browsers.len() {
-            break
-        }
+    let ok = for browser in browsers {
         let args: Vec<str> = ["-x", "--audio-format", "mp3", "--audio-quality", "0", "--no-warnings"]
         if !playlist {
             args.push("--no-playlist")
         }
         if sc {
-            push_sc_auth(mut args, cid.clone(), netrc.clone())
+            push_sc_auth(mut args, cid, netrc)
         }
-        push_browser_cookies(mut args, browsers[i].clone())
+        push_browser_cookies(mut args, browser)
         args.push("-o")
         args.push(out_tmpl.clone())
         args.push("--")
@@ -2575,10 +2464,10 @@ priv fn ytdlp_audio(url: str, out_tmpl: str, playlist: bool) needs { std.sys.Pro
             std.sys.IoError { kind: _, path: _ } => false,
         }
         if ran {
-            ok = true
-            break
+            break true
         }
-        continue(i + 1)
+    } else {
+        false
     }
     if !ok {
         fail std.sys.io(std.sys.IoKind.Other(1), "yt-dlp")
@@ -2587,13 +2476,10 @@ priv fn ytdlp_audio(url: str, out_tmpl: str, playlist: bool) needs { std.sys.Pro
 
 /// Downloads one URL to an mp3 path.
 pub fn download_mp3(url: str, dest: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let parent = try {
-        std.path.parent(dest)?
-    } catch {
-        std.NotFound {} => "",
-    }
-    if parent.len() > 0 {
-        std.sys.Fs.make_dir_all(parent)?
+    if parent_opt(dest) is .Some(parent) {
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent)?
+        }
     }
     if dest.ends_with(".mp3") {
         let stem = dest[0..dest.len() - 4].clone()
@@ -2616,11 +2502,7 @@ pub fn track_info(music_config: str, id: i64) -> (str, str, str) needs { std.sys
     }
     let path = "/tracks/"
     std.text.push_i64(mut path, id)
-    let body = try {
-        curl_get(api_url(path, cid))?
-    } catch {
-        _ => "",
-    }
+    let body = curl_get_opt(api_url(path, cid)) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     let user = parsed.get("user") ?? std.json.Value.Null
     (json_str(parsed, "permalink_url"), json_str(user, "username"), json_str(parsed, "title"))
@@ -2646,21 +2528,14 @@ priv fn prune_preview_dir(dir: str, keep: u64) needs { std.sys.Fs } {
     // Remove oldest files until <= keep remain.
     let drop_n = files.len() - keep
     let removed: Vec<str> = []
-    loop (k: u64 = 0) {
-        if k >= drop_n {
-            break
-        }
+    for _ in 0..drop_n {
         let oldest_idx: u64 = files.len()
         let oldest_t: i64 = 9223372036854775807
-        loop (i: u64 = 0) {
-            if i >= files.len() {
-                break
-            }
+        for i in 0..files.len() {
             if !removed.contains(files[i].1) && files[i].0 < oldest_t {
                 oldest_t = files[i].0
                 oldest_idx = i
             }
-            continue(i + 1)
         }
         if oldest_idx >= files.len() {
             break
@@ -2668,7 +2543,6 @@ priv fn prune_preview_dir(dir: str, keep: u64) needs { std.sys.Fs } {
         let target = files[oldest_idx].1.clone()
         removed.push(target.clone())
         remove_quiet(target)
-        continue(k + 1)
     }
 }
 
@@ -2700,10 +2574,10 @@ priv fn library_ready(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn year_from_text_remote(text: str) -> i64 {
-    loop (i: u64 = 0) {
-        if i + 3 >= text.len() {
-            break 0
-        }
+    if text.len() < 4 {
+        return 0
+    }
+    for i in 0..(text.len() - 3) {
         let a = text.byte(i)
         let b = text.byte(i + 1)
         let c = text.byte(i + 2)
@@ -2715,46 +2589,38 @@ priv fn year_from_text_remote(text: str) -> i64 {
                 return year
             }
         }
-        continue(i + 1)
     }
+    0
 }
 
 /// Title year, else the first four digits of yt-dlp `upload_date`.
 pub fn youtube_download_year(title: str, upload_date: str) -> i64 {
     let year = year_from_text_remote(title)
     if year == 0 && upload_date.len() >= 4 {
-        year = try { std.num.parse_i64(upload_date[0..4].clone())? } catch { _ => 0 }
+        year = parse_i64_opt(upload_date[0..4].clone()) ?? 0
     }
     year
 }
 
 /// `download.youtube_genre` from music.toml, or empty.
 pub fn youtube_download_genre() -> str needs { std.sys.Fs, std.sys.Env } {
-    config.get(music_config_path(), "download", "youtube_genre", "").trim()
+    config.get(music_config_path(), config.Key { section: "download", key: "youtube_genre" }, "").trim()
 }
 
 /// yt-dlp JSON metadata for one YouTube URL.
 pub fn youtube_dump(url: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let browsers = yt_cookie_browsers()
     let last = ""
-    loop (i: u64 = 0) {
-        if i >= browsers.len() {
-            break
-        }
+    for browser in browsers {
         let args: Vec<str> = ["-J", "--skip-download", "--no-playlist", "--no-warnings"]
-        push_browser_cookies(mut args, browsers[i].clone())
+        push_browser_cookies(mut args, browser)
         args.push("--")
         args.push(url.clone())
-        let body = try {
-            proc.capture("yt-dlp", args, 8000000)?
-        } catch {
-            _ => "",
-        }
+        let body = capture_opt("yt-dlp", args, 8000000) ?? ""
         if body.trim().len() > 0 {
             last = body
             break
         }
-        continue(i + 1)
     }
     if last.len() == 0 {
         fail std.sys.io(std.sys.IoKind.Other(1), "yt-dlp")
@@ -2772,7 +2638,7 @@ priv fn apply_youtube_incoming_meta(path: str, title: str, upload_date: str) nee
     if year_n == 0 && genre.len() == 0 {
         return
     }
-    let tags = library.probe_tags(path.clone())
+    let tags = library.probe_tags(path)
     let cur_year = json_str(tags, "year")
     let cur_genre = json_str(tags, "genre")
     let year = cur_year.clone()
@@ -2786,12 +2652,14 @@ priv fn apply_youtube_incoming_meta(path: str, title: str, upload_date: str) nee
     let _ = try {
         library.write_file_tags(
             path,
-            json_str(tags, "title"),
-            json_str(tags, "artist"),
-            json_str(tags, "album"),
-            year,
-            use_genre,
-            json_str(tags, "label"),
+            library.TrackTags {
+                title: json_str(tags, "title"),
+                artist: json_str(tags, "artist"),
+                album: json_str(tags, "album"),
+                year: year,
+                genre: use_genre,
+                label: json_str(tags, "label"),
+            },
         )?
         true
     } catch {
@@ -2810,8 +2678,8 @@ pub fn download_yt_preview(cache_dir: str, page_url: str) -> str needs { std.sys
         return dest
     }
     download_mp3(page_url, dest)?
-    library.tag_youtube_download(dest.clone())
-    embed_youtube_thumb(dest.clone(), id)
+    library.tag_youtube_download(dest)
+    embed_youtube_thumb(dest, id)
     prune_preview_dir(std.path.join(cache_dir, "play"), 8)
     dest
 }
@@ -2880,19 +2748,19 @@ pub fn download_incoming_state(incoming_dir: str, url: str, state_dir: str) -> s
     if kind == "youtube-playlist" || kind.len() == 0 {
         fail std.sys.io(std.sys.IoKind.Invalid, "unsupported download url (youtube or soundcloud only)")
     }
-    let yt_id = if kind == "youtube" { youtube_id(page.clone()) } else { "" }
-    if kind == "youtube" && archive_has_yt(state_dir.clone(), yt_id.clone()) {
+    let yt_id = if kind == "youtube" { youtube_id(page) } else { "" }
+    if kind == "youtube" && archive_has_yt(state_dir, yt_id) {
         return ""
     }
     let yt_title = ""
     let yt_upload = ""
     let music_config = music_config_path()
     if kind == "youtube" {
-        let info = youtube_dump(page.clone())?
+        let info = youtube_dump(page)?
         yt_title = json_str(info, "title")
         yt_upload = json_str(info, "upload_date")
         let dumped = json_str(info, "id")
-        if yt_safe_id(dumped.clone()) {
+        if yt_safe_id(dumped) {
             yt_id = dumped
         }
     }
@@ -2914,9 +2782,9 @@ pub fn download_incoming_state(incoming_dir: str, url: str, state_dir: str) -> s
             if !seen {
                 let path = std.path.join(incoming_dir, entry.name)
                 if kind == "youtube" {
-                    library.tag_youtube_download_with(path.clone(), music_config.clone(), yt_upload.clone())
-                    embed_youtube_thumb(path.clone(), yt_id.clone())
-                    apply_youtube_incoming_meta(path.clone(), yt_title.clone(), yt_upload.clone())
+                    library.tag_youtube_download_with(path, music_config, yt_upload)
+                    embed_youtube_thumb(path, yt_id)
+                    apply_youtube_incoming_meta(path, yt_title, yt_upload)
                 }
                 if first.len() == 0 {
                     first = path
@@ -3039,12 +2907,8 @@ priv fn match_oauth(text: str) -> str {
 
 priv fn pipe_text(program: str, args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
-    loop (i: u64 = 0) {
-        if i >= args.len() {
-            break
-        }
-        std.sys.arg(mut cmd, args[i].clone())
-        continue(i + 1)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
     }
     let child = std.sys.spawn_stdin(cmd)?
     let wrote = try {
@@ -3067,28 +2931,17 @@ priv fn keyring_password(app: str) -> str needs { std.sys.Process } {
         ["lookup", "application", app.clone()],
         ["lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", app.clone()],
     ]
-    loop (i: u64 = 0) {
-        if i >= lookups.len() {
-            break ""
-        }
-        let got = try {
-            proc.capture("secret-tool", lookups[i].clone(), 4096)?
-        } catch {
-            _ => "",
-        }
+    for lookup in lookups {
+        let got = capture_opt("secret-tool", lookup, 4096) ?? ""
         if got.trim().len() > 0 {
-            break got.trim()
+            return got.trim()
         }
-        continue(i + 1)
     }
+    ""
 }
 
 priv fn pbkdf2_key(password: str) -> str needs { std.sys.Process } {
-    let raw = try {
-        pipe_text("python3", ["-c", "import hashlib,sys; print(hashlib.pbkdf2_hmac('sha1', sys.stdin.buffer.read().rstrip(b'\\n'), b'saltysalt', 1, 16).hex())"], password)?
-    } catch {
-        _ => "",
-    }
+    let raw = pipe_text_opt("python3", ["-c", "import hashlib,sys; print(hashlib.pbkdf2_hmac('sha1', sys.stdin.buffer.read().rstrip(b'\\n'), b'saltysalt', 1, 16).hex())"], password) ?? ""
     raw.trim()
 }
 
@@ -3100,39 +2953,29 @@ priv fn pkcs7_unpad(raw: Vec<u8>) -> Vec<u8> {
     if pad == 0 || pad > raw.len() || pad > 16 {
         return []
     }
-    loop (i: u64 = 0) {
-        if i >= pad {
-            break
-        }
+    for i in 0..pad {
         if raw[raw.len() - 1 - i].to_u64() != pad {
             return []
         }
-        continue(i + 1)
     }
     let out: Vec<u8> = []
-    loop (i: u64 = 0) {
-        if i >= raw.len() - pad {
-            break out
-        }
+    for i in 0..(raw.len() - pad) {
         out.push(raw[i])
-        continue(i + 1)
     }
+    out
 }
 
 priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str needs { std.sys.Fs, std.sys.Process } {
     if encrypted.len() < 3 || password.len() == 0 {
         return ""
     }
-    let prefix = try { std.bytes.to_str(encrypted[0..3])? } catch { _ => "" }
+    let prefix = utf8_opt(encrypted[0..3]) ?? ""
     let payload = if prefix == "v10" || prefix == "v11" {
         let cut: Vec<u8> = []
-        loop (i: u64 = 3) {
-            if i >= encrypted.len() {
-                break cut
-            }
+        for i in 3..encrypted.len() {
             cut.push(encrypted[i])
-            continue(i + 1)
         }
+        cut
     } else {
         encrypted.clone()
     }
@@ -3143,13 +2986,13 @@ priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str need
     if key.len() != 32 {
         return ""
     }
-    let src = std.path.join(work.clone(), "cookie.bin")
+    let src = std.path.join(work, "cookie.bin")
     let dest = std.path.join(work, "cookie.plain")
     let wrote = try {
-        std.sys.Fs.write(src.clone(), payload)?
+        std.sys.Fs.write(src, payload)?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
     if !wrote {
         return ""
@@ -3158,7 +3001,7 @@ priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str need
         proc.run("openssl", ["enc", "-aes-128-cbc", "-d", "-K", key, "-iv", "20202020202020202020202020202020", "-nopad", "-in", src, "-out", dest.clone()])?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
     if !ran {
         return ""
@@ -3167,21 +3010,77 @@ priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str need
     let unpadded = pkcs7_unpad(plain)
     if unpadded.len() > 32 {
         let skipped_bytes: Vec<u8> = []
-        loop (i: u64 = 32) {
-            if i >= unpadded.len() {
-                break
-            }
+        for i in 32..unpadded.len() {
             skipped_bytes.push(unpadded[i])
-            continue(i + 1)
         }
-        let skipped = try { std.bytes.to_str(skipped_bytes)? } catch { _ => "" }
+        let skipped = utf8_opt(skipped_bytes) ?? ""
         let tok = match_oauth(skipped)
         if tok.len() > 0 {
             return tok
         }
     }
-    let whole = try { std.bytes.to_str(unpadded)? } catch { _ => "" }
+    let whole = utf8_opt(unpadded) ?? ""
     match_oauth(whole)
+}
+
+priv fn query_cookie_rows(copy: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(copy)?
+    let out: Vec<(str, Vec<u8>)> = try {
+        let res = db.query("SELECT ifnull(value,''), encrypted_value FROM cookies WHERE name='oauth_token' AND (host_key='soundcloud.com' OR host_key='.soundcloud.com') ORDER BY CASE WHEN host_key='soundcloud.com' THEN 0 ELSE 1 END")?
+        let pairs: Vec<(str, Vec<u8>)> = []
+        for i in 0..res.len() {
+            match res.get(i) {
+                .Some(row) => {
+                    let plain_val = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
+                    let enc_bytes: Vec<u8> = []
+                    if row.vals.len() > 1 {
+                        match row.vals[1].as_blob() {
+                            .Some(raw) => {
+                                for b in raw {
+                                    enc_bytes.push(b)
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    pairs.push((plain_val, enc_bytes))
+                },
+                .None => {},
+            }
+        }
+        pairs
+    } catch {
+        err => {
+            bsqlite.Database.close(move db)
+            fail err
+        },
+    }
+    bsqlite.Database.close(move db)
+    out
+}
+
+priv fn query_cookie_rows_opt(copy: str) -> Option<Vec<(str, Vec<u8>)>> needs { std.sys.Fs } {
+    try {
+        .Some(query_cookie_rows(copy)?)
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => .None,
+    }
 }
 
 priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -3189,8 +3088,8 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
         return ""
     }
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let (pid, seq) = std.sys.Fs.temp_seed("evoplayer-blood-cookies")
-    let dir = std.os.temp_name(runtime, "evoplayer-blood-cookies", pid, seq)
+    let (pid, seq) = std.sys.Fs.temp_seed("evoplayer-cookies")
+    let dir = std.os.temp_name(runtime, "evoplayer-cookies", pid, seq)
     let created = try {
         std.sys.Fs.create_dir_mode(dir, 448)?
         true
@@ -3208,12 +3107,12 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
             std.sys.IoError { .. } => false,
         }
     }
-    let copy = std.path.join(dir.clone(), "Cookies")
+    let copy = std.path.join(dir, "Cookies")
     let copied = try {
-        std.sys.Fs.copy_file(store.clone(), copy.clone())?
+        std.sys.Fs.copy_file(store, copy)?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
     if !copied {
         return ""
@@ -3227,7 +3126,7 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
             std.sys.Fs.copy_file(wal, dest)?
             true
         } catch {
-            _ => false,
+            std.sys.IoError { .. } => false,
         }
     }
     let shm = store.clone()
@@ -3239,84 +3138,41 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
             std.sys.Fs.copy_file(shm, dest)?
             true
         } catch {
-            _ => false,
+            std.sys.IoError { .. } => false,
         }
     }
-    let rows: Vec<(str, Vec<u8>)> = try {
-        let db = bsqlite.Database.open(copy.clone())?
-        let out: Vec<(str, Vec<u8>)> = try {
-            let res = db.query("SELECT ifnull(value,''), encrypted_value FROM cookies WHERE name='oauth_token' AND (host_key='soundcloud.com' OR host_key='.soundcloud.com') ORDER BY CASE WHEN host_key='soundcloud.com' THEN 0 ELSE 1 END")?
-            let pairs: Vec<(str, Vec<u8>)> = []
-            loop (i: u64 = 0) {
-                if i >= res.len() {
-                    break pairs
-                }
-                match res.get(i) {
-                    .Some(row) => {
-                        let plain_val = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
-                        let enc_bytes: Vec<u8> = []
-                        if row.vals.len() > 1 {
-                            match row.vals[1].as_blob() {
-                                .Some(raw) => {
-                                    loop (b: u64 = 0) {
-                                        if b >= raw.len() { break }
-                                        enc_bytes.push(raw[b])
-                                        continue(b + 1)
-                                    }
-                                },
-                                .None => {},
-                            }
-                        }
-                        pairs.push((plain_val, enc_bytes))
-                    },
-                    .None => {},
-                }
-                continue(i + 1)
-            }
-        } catch {
-            _ => [],
-        }
-        bsqlite.Database.close(move db)
-        out
-    } catch {
-        _ => [],
-    }
-    let passwords: Vec<str> = [keyring_password(app.clone()), keyring_password(std.text.lower(app)), "peanuts"]
+    let rows: Vec<(str, Vec<u8>)> = query_cookie_rows_opt(copy) ?? []
+    let passwords: Vec<str> = [keyring_password(app), keyring_password(std.text.lower(app)), "peanuts"]
     let found = ""
-    loop (i: u64 = 0) {
-        if found.len() > 0 || i >= rows.len() {
+    for row in rows {
+        if found.len() > 0 {
             break
         }
-        let plain = match_oauth(rows[i].0.trim())
+        let plain = match_oauth(row.0.trim())
         if plain.len() > 0 {
             found = plain
             break
         }
-        let blob = rows[i].1.clone()
+        let blob = row.1.clone()
         if blob.len() == 0 {
-            continue(i + 1)
+            continue
         }
-        loop (p: u64 = 0) {
-            if p >= passwords.len() {
-                break
+        for pw in passwords {
+            if pw.len() == 0 {
+                continue
             }
-            if passwords[p].len() == 0 {
-                continue(p + 1)
-            }
-            let tok = decrypt_cookie(blob.clone(), passwords[p].clone(), dir.clone())
+            let tok = decrypt_cookie(blob, pw, dir)
             if tok.len() > 0 {
                 found = tok
                 break
             }
-            continue(p + 1)
         }
-        continue(i + 1)
     }
     let _ = try {
-        std.sys.Fs.remove(copy.clone())?
+        std.sys.Fs.remove(copy)?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
     found
 }
@@ -3374,7 +3230,7 @@ priv fn archive_add(state_dir: str, id: i64) needs { std.sys.Fs } fails { std.sy
 }
 
 /// Downloads SoundCloud likes that are not already in the sync archive.
-pub fn sync_likes(music_config: str, state_dir: str, incoming_dir: str) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+pub fn sync_likes(music_config: str, state_dir: str, incoming_dir: str) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cid = client_id(music_config)
     let token = oauth_token()
     if cid.len() == 0 || token.len() == 0 {
@@ -3399,10 +3255,7 @@ pub fn sync_likes(music_config: str, state_dir: str, incoming_dir: str) -> i64 n
         match parsed.get_view("collection") {
             .Some(list) => {
                 if list.is_array() {
-                    loop (i: u64 = 0) {
-                        if i >= list.len() {
-                            break
-                        }
+                    for i in 0..list.len() {
                         match list.at_view(i) {
                             .Some(item) => {
                                 let owned = item.to_owned()
@@ -3424,7 +3277,6 @@ pub fn sync_likes(music_config: str, state_dir: str, incoming_dir: str) -> i64 n
                             },
                             .None => {},
                         }
-                        continue(i + 1)
                     }
                 }
             },
@@ -3446,12 +3298,12 @@ pub fn sync_likes(music_config: str, state_dir: str, incoming_dir: str) -> i64 n
 }
 
 pub fn scrobble_now_playing(artist: str, title: str, album: str, duration: f64) -> bool needs { std.sys.Env, std.sys.Process } {
-    lastfm_call("track.updateNowPlaying", artist, title, album, duration, 0) == 1
+    lastfm_call(ScrobbleRequest { method: "track.updateNowPlaying", artist: artist.clone(), title: title.clone(), album: album.clone(), duration: duration, timestamp: 0 }) == 1
 }
 
 /// 1 success, 0 failure, -1 ignored. Missing creds return 1.
 pub fn scrobble_submit(artist: str, title: str, album: str, duration: f64, timestamp: i64) -> i64 needs { std.sys.Env, std.sys.Process } {
-    lastfm_call("track.scrobble", artist, title, album, duration, timestamp)
+    lastfm_call(ScrobbleRequest { method: "track.scrobble", artist: artist.clone(), title: title.clone(), album: album.clone(), duration: duration, timestamp: timestamp })
 }
 
 /// True when Last.fm API key, secret, and session key are all present.
@@ -3466,13 +3318,13 @@ pub fn scrobble_ready() -> bool needs { std.sys.Env, std.sys.Process } {
 pub fn scrobble_pending_load(path: str) -> std.json.Value needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) ?? ""
     if text.trim().len() == 0 {
-        return std.json.Value.parse("[]") ?? std.json.Value.Null
+        return empty_json_list()
     }
     let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
     if parsed.is_array() {
         parsed
     } else {
-        std.json.Value.parse("[]") ?? std.json.Value.Null
+        empty_json_list()
     }
 }
 
@@ -3511,11 +3363,7 @@ pub fn lastfm_session(token: str) -> str needs { std.sys.Env, std.sys.Process } 
     sig_src.push("methodauth.getSessiontoken")
     sig_src.push(token)
     sig_src.push(secret_key)
-    let sig = try {
-        hex_md5(sig_src)?
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => "",
-    }
+    let sig = hex_md5_opt(sig_src) ?? ""
     if sig.len() == 0 {
         return ""
     }
@@ -3546,16 +3394,16 @@ pub fn lastfm_session(token: str) -> str needs { std.sys.Env, std.sys.Process } 
     }
 }
 
-priv fn lastfm_get(method: str, api_key: str, user: str, extra: str) -> std.json.Value needs { std.sys.Process } {
+priv fn lastfm_get(query: LastfmQuery) -> std.json.Value needs { std.sys.Process } {
     let cfg = "data-urlencode = \"method="
-    cfg.push(curl_config_escape(method))
+    cfg.push(curl_config_escape(query.method))
     cfg.push("\"\ndata-urlencode = \"api_key=")
-    cfg.push(curl_config_escape(api_key))
+    cfg.push(curl_config_escape(query.api_key))
     cfg.push("\"\ndata-urlencode = \"user=")
-    cfg.push(curl_config_escape(user))
+    cfg.push(curl_config_escape(query.user))
     cfg.push("\"\ndata-urlencode = \"format=json\"\n")
-    if extra.len() > 0 {
-        for pair in extra.split("&") {
+    if query.extra.len() > 0 {
+        for pair in query.extra.split("&") {
             if pair.len() > 0 {
                 cfg.push("data-urlencode = \"")
                 cfg.push(curl_config_escape(pair))
@@ -3577,21 +3425,18 @@ priv fn lastfm_get(method: str, api_key: str, user: str, extra: str) -> std.json
 }
 
 priv fn lastfm_named(list: std.json.Value, key: str, limit: i64) -> std.json.Value {
-    let encoded = "["
+    let rows: Vec<std.json.Value> = []
     let take = if limit <= 0 { 12 } else { limit.to_u64() }
     if list.is_array() {
-        loop (i: u64 = 0) {
-            if i >= list.len() || i >= take {
+        for i in 0..list.len() {
+            if i >= take {
                 break
             }
             match list.at_view(i) {
                 .Some(item) => {
-                    if i > 0 {
-                        encoded.push(",")
-                    }
                     let owned = item.to_owned()
-                    let name = lastfm_field(owned.clone(), "name")
-                    let count = json_count(owned.clone(), "playcount")
+                    let name = lastfm_field(owned, "name")
+                    let count = json_count(owned, "playcount")
                     let row = std.json.object()
                     row.push("name", std.json.Value.Str(name.clone()))
                     row.push("count", std.json.Value.from_i64(count))
@@ -3600,20 +3445,18 @@ priv fn lastfm_named(list: std.json.Value, key: str, limit: i64) -> std.json.Val
                         row.push("artist", std.json.Value.Str(artist))
                         row.push("title", std.json.Value.Str(name))
                     }
-                    encoded.push(row.finish().encode())
+                    rows.push(row.finish())
                 },
                 .None => {},
             }
-            continue(i + 1)
         }
     }
-    encoded.push("]")
-    std.json.Value.parse(encoded) ?? std.json.Value.Null
+    json_list(move rows)
 }
 
 priv fn json_count(data: std.json.Value, key: str) -> i64 {
     match data.get_view(key) {
-        .Some(v) => v.as_i64() ?? (try { std.num.parse_i64(v.as_str() ?? "0")? } catch { _ => (v.as_f64() ?? 0.0).to_i64() }),
+        .Some(v) => v.as_i64() ?? (parse_i64_opt(v.as_str() ?? "0") ?? (v.as_f64() ?? 0.0).to_i64()),
         .None => 0,
     }
 }
@@ -3627,12 +3470,10 @@ priv fn lastfm_rows(list: std.json.Value) -> std.json.Value {
         return list.clone()
     }
     if list.is_object() {
-        let encoded = "["
-        encoded.push(list.encode())
-        encoded.push("]")
-        return std.json.Value.parse(encoded) ?? std.json.Value.Null
+        let rows: Vec<std.json.Value> = [list.clone()]
+        return json_list(move rows)
     }
-    std.json.Value.parse("[]") ?? std.json.Value.Null
+    empty_json_list()
 }
 
 priv fn lastfm_field(item: std.json.Value, key: str) -> str {
@@ -3675,8 +3516,20 @@ priv fn history_week(from: i64, to: i64, label: str) -> std.json.Value {
     o.finish()
 }
 
+priv fn history_daily_row(day: str, count: i64) -> std.json.Value {
+    let row = std.json.object()
+    row.push("day", std.json.Value.Str(day.clone()))
+    row.push("count", std.json.Value.from_i64(count))
+    row.finish()
+}
+
 priv fn history_empty_daily() -> std.json.Value {
-    std.json.Value.parse("[{\"day\":\"Mon\",\"count\":0},{\"day\":\"Tue\",\"count\":0},{\"day\":\"Wed\",\"count\":0},{\"day\":\"Thu\",\"count\":0},{\"day\":\"Fri\",\"count\":0},{\"day\":\"Sat\",\"count\":0},{\"day\":\"Sun\",\"count\":0}]") ?? std.json.Value.Null
+    let days: Vec<str> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let out: Vec<std.json.Value> = []
+    for day in days {
+        out.push(history_daily_row(day, 0))
+    }
+    json_list(move out)
 }
 
 priv fn history_named_from_rows(list: std.json.Value, limit: i64) -> std.json.Value {
@@ -3685,52 +3538,42 @@ priv fn history_named_from_rows(list: std.json.Value, limit: i64) -> std.json.Va
 
 priv fn history_tracks_from_rows(list: std.json.Value, limit: i64) -> (std.json.Value, i64, i64) {
     let rows = lastfm_rows(list)
-    let encoded = "["
+    let out: Vec<std.json.Value> = []
     let take = if limit <= 0 { 12 } else { limit.to_u64() }
-    let kept: u64 = 0
     let scrobbles: i64 = 0
     let total: i64 = 0
     if rows.is_array() {
-        loop (i: u64 = 0) {
-            if i >= rows.len() {
-                break
-            }
+        for i in 0..rows.len() {
             match rows.at_view(i) {
                 .Some(item) => {
                     let owned = item.to_owned()
-                    let title = lastfm_field(owned.clone(), "name")
-                    let artist = lastfm_field(owned.clone(), "artist")
+                    let title = lastfm_field(owned, "name")
+                    let artist = lastfm_field(owned, "artist")
                     let count = json_count(owned, "playcount")
                     if artist.len() > 0 && title.len() > 0 {
                         total += 1
                         scrobbles += count
-                        if kept < take {
-                            if kept > 0 {
-                                encoded.push(",")
-                            }
+                        if out.len() < take {
                             let row = std.json.object()
                             row.push("artist", std.json.Value.Str(artist))
                             row.push("title", std.json.Value.Str(title))
                             row.push("count", std.json.Value.from_i64(count))
-                            encoded.push(row.finish().encode())
-                            kept += 1
+                            out.push(row.finish())
                         }
                     }
                 },
                 .None => {},
             }
-            continue(i + 1)
         }
     }
-    encoded.push("]")
-    (std.json.Value.parse(encoded) ?? std.json.Value.Null, scrobbles, total)
+    (json_list(move out), scrobbles, total)
 }
 
 priv fn history_recent(api_key: str, user: str, limit: i64) -> std.json.Value needs { std.sys.Process } {
     let extra = "limit="
     let take = if limit <= 0 { 12 } else if limit > 50 { 50 } else { limit }
     std.text.push_i64(mut extra, take)
-    let data = lastfm_get("user.getRecentTracks", api_key, user, extra)
+    let data = lastfm_get(LastfmQuery { method: "user.getRecentTracks", api_key: api_key.clone(), user: user.clone(), extra: extra })
     let list = match data.get_view("recenttracks") {
         .Some(v) => match v.get_view("track") {
             .Some(rows) => lastfm_rows(rows.to_owned()),
@@ -3738,22 +3581,18 @@ priv fn history_recent(api_key: str, user: str, limit: i64) -> std.json.Value ne
         },
         .None => std.json.Value.Null,
     }
-    let encoded = "["
-    let kept: u64 = 0
+    let out: Vec<std.json.Value> = []
     if list.is_array() {
-        loop (i: u64 = 0) {
-            if i >= list.len() || kept >= take.to_u64() {
+        for i in 0..list.len() {
+            if out.len() >= take.to_u64() {
                 break
             }
             match list.at_view(i) {
                 .Some(item) => {
                     let owned = item.to_owned()
-                    let artist = lastfm_field(owned.clone(), "artist")
-                    let title = lastfm_field(owned.clone(), "name")
+                    let artist = lastfm_field(owned, "artist")
+                    let title = lastfm_field(owned, "name")
                     if artist.len() > 0 && title.len() > 0 {
-                        if kept > 0 {
-                            encoded.push(",")
-                        }
                         let at = match owned.get_view("date") {
                             .Some(date) => lastfm_field(date.to_owned(), "#text"),
                             .None => "",
@@ -3763,30 +3602,19 @@ priv fn history_recent(api_key: str, user: str, limit: i64) -> std.json.Value ne
                         row.push("title", std.json.Value.Str(title))
                         row.push("album", std.json.Value.Str(lastfm_field(owned, "album")))
                         row.push("at", std.json.Value.Str(at))
-                        encoded.push(row.finish().encode())
-                        kept += 1
+                        out.push(row.finish())
                     }
                 },
                 .None => {},
             }
-            continue(i + 1)
         }
     }
-    encoded.push("]")
-    std.json.Value.parse(encoded) ?? std.json.Value.Null
+    json_list(move out)
 }
 
 priv fn history_week_label(start_ts: i64, end_ts: i64) -> str needs { std.sys.Clock } {
-    let start = try {
-        std.time.local(std.time.Timestamp { ns: start_ts * 1000000000 })?
-    } catch {
-        _ => std.time.utc(std.time.Timestamp { ns: start_ts * 1000000000 }),
-    }
-    let end = try {
-        std.time.local(std.time.Timestamp { ns: (end_ts - 1) * 1000000000 })?
-    } catch {
-        _ => std.time.utc(std.time.Timestamp { ns: (end_ts - 1) * 1000000000 }),
-    }
+    let start = local_time_or_utc(std.time.Timestamp { ns: start_ts * 1000000000 })
+    let end = local_time_or_utc(std.time.Timestamp { ns: (end_ts - 1) * 1000000000 })
     let out = ""
     std.text.push_u64(mut out, start.date.day.to_u64())
     out.push(" ")
@@ -3848,11 +3676,7 @@ priv fn history_current_week_start() -> i64 needs { std.sys.Clock } {
 }
 
 priv fn history_load_json(path: str) -> std.json.Value needs { std.sys.Fs } {
-    try {
-        std.json.Value.parse(std.sys.Fs.read_text(path)?) ?? std.json.Value.Null
-    } catch {
-        _ => std.json.Value.Null,
-    }
+    load_json_opt(path) ?? std.json.Value.Null
 }
 
 priv fn history_top_item(report: std.json.Value, key: str) -> std.json.Value {
@@ -3866,8 +3690,8 @@ priv fn history_top_item(report: std.json.Value, key: str) -> std.json.Value {
                         let owned = item.to_owned()
                         let o = std.json.object()
                         if key == "top_tracks" {
-                            let artist = json_str(owned.clone(), "artist")
-                            let title = json_str(owned.clone(), "title")
+                            let artist = json_str(owned, "artist")
+                            let title = json_str(owned, "title")
                             let name = artist.clone()
                             if title.len() > 0 {
                                 if name.len() > 0 {
@@ -3880,7 +3704,7 @@ priv fn history_top_item(report: std.json.Value, key: str) -> std.json.Value {
                             o.push("title", std.json.Value.Str(title))
                             o.push("count", std.json.Value.from_i64(json_count(owned, "count")))
                         } else {
-                            o.push("name", std.json.Value.Str(json_str(owned.clone(), "name")))
+                            o.push("name", std.json.Value.Str(json_str(owned, "name")))
                             o.push("count", std.json.Value.from_i64(json_count(owned, "count")))
                         }
                         return o.finish()
@@ -3921,19 +3745,12 @@ priv fn history_peak(cache_dir: str, metric: str, current: i64, current_start: i
     }
     let entries = std.sys.Fs.list(cache_dir) ?? []
     let names: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= entries.len() {
-            break
+    for entry in entries {
+        if entry.name.starts_with("week-") && entry.name.ends_with(".json") {
+            names.push(entry.name.clone())
         }
-        if entries[i].name.starts_with("week-") && entries[i].name.ends_with(".json") {
-            names.push(entries[i].name.clone())
-        }
-        continue(i + 1)
     }
-    loop (i: u64 = 1) {
-        if i >= names.len() {
-            break
-        }
+    for i in 1..names.len() {
         let key = names[i].clone()
         let j = i
         loop {
@@ -3945,37 +3762,36 @@ priv fn history_peak(cache_dir: str, metric: str, current: i64, current_start: i
             continue
         }
         names[j] = key
-        continue(i + 1)
     }
     let seen: i64 = 0
-    loop (i: u64 = 0) {
-        if i >= names.len() || seen >= 12 {
-            break true
+    for name in names {
+        if seen >= 12 {
+            break
         }
-        let stem = names[i][5..names[i].len() - 5].clone()
-        let ts = try { std.num.parse_i64(stem)? } catch { _ => 0 }
+        let stem = name[5..name.len() - 5].clone()
+        let ts = parse_i64_opt(stem) ?? 0
         if ts == current_start {
-            continue(i + 1)
+            continue
         }
-        let cached = history_load_json(std.path.join(cache_dir, names[i].clone()))
+        let cached = history_load_json(std.path.join(cache_dir, name))
         let totals = cached.get("totals") ?? std.json.Value.Null
         let val = json_count(totals, metric)
         if val > current {
             return false
         }
         seen += 1
-        continue(i + 1)
     }
+    true
 }
 
 priv fn history_attach_recap(report: std.json.Value, cache_dir: str) -> std.json.Value needs { std.sys.Fs } {
-    let period = json_str(report.clone(), "period")
+    let period = json_str(report, "period")
     let totals = report.get("totals") ?? std.json.Value.Null
     let recap = std.json.object()
     if period == "overall" {
-        recap.push("artists", history_recap_item(json_count(totals.clone(), "artists"), 0, false, true, history_top_item(report.clone(), "top_artists")))
-        recap.push("albums", history_recap_item(json_count(totals.clone(), "albums"), 0, false, true, history_top_item(report.clone(), "top_albums")))
-        recap.push("tracks", history_recap_item(json_count(totals, "tracks"), 0, false, true, history_top_item(report.clone(), "top_tracks")))
+        recap.push("artists", history_recap_item(json_count(totals, "artists"), 0, false, true, history_top_item(report, "top_artists")))
+        recap.push("albums", history_recap_item(json_count(totals, "albums"), 0, false, true, history_top_item(report, "top_albums")))
+        recap.push("tracks", history_recap_item(json_count(totals, "tracks"), 0, false, true, history_top_item(report, "top_tracks")))
     } else {
         let week = report.get("week") ?? std.json.Value.Null
         let start = json_count(week, "from")
@@ -3984,21 +3800,17 @@ priv fn history_attach_recap(report: std.json.Value, cache_dir: str) -> std.json
         prev_path.push(".json")
         let prev = history_load_json(std.path.join(cache_dir, prev_path))
         let prev_totals = prev.get("totals") ?? std.json.Value.Null
-        recap.push("artists", history_recap_item(json_count(totals.clone(), "artists"), json_count(prev_totals.clone(), "artists"), history_peak(cache_dir, "artists", json_count(totals.clone(), "artists"), start), false, history_top_item(report.clone(), "top_artists")))
-        recap.push("albums", history_recap_item(json_count(totals.clone(), "albums"), json_count(prev_totals.clone(), "albums"), history_peak(cache_dir, "albums", json_count(totals.clone(), "albums"), start), false, history_top_item(report.clone(), "top_albums")))
-        recap.push("tracks", history_recap_item(json_count(totals.clone(), "tracks"), json_count(prev_totals, "tracks"), history_peak(cache_dir, "tracks", json_count(totals, "tracks"), start), false, history_top_item(report.clone(), "top_tracks")))
+        recap.push("artists", history_recap_item(json_count(totals, "artists"), json_count(prev_totals, "artists"), history_peak(cache_dir, "artists", json_count(totals, "artists"), start), false, history_top_item(report, "top_artists")))
+        recap.push("albums", history_recap_item(json_count(totals, "albums"), json_count(prev_totals, "albums"), history_peak(cache_dir, "albums", json_count(totals, "albums"), start), false, history_top_item(report, "top_albums")))
+        recap.push("tracks", history_recap_item(json_count(totals, "tracks"), json_count(prev_totals, "tracks"), history_peak(cache_dir, "tracks", json_count(totals, "tracks"), start), false, history_top_item(report, "top_tracks")))
     }
     match report {
         .Object { keys, values } => {
             let o = std.json.object()
-            loop (i: u64 = 0) {
-                if i >= keys.len() {
-                    break
-                }
+            for i in 0..keys.len() {
                 if keys[i] != "recap" {
                     o.push(keys[i].clone(), values[i].clone())
                 }
-                continue(i + 1)
             }
             o.push("recap", recap.finish())
             o.finish()
@@ -4008,7 +3820,7 @@ priv fn history_attach_recap(report: std.json.Value, cache_dir: str) -> std.json
 }
 
 priv fn history_available_weeks(api_key: str, user: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
-    let data = lastfm_get("user.getWeeklyChartList", api_key, user, "")
+    let data = lastfm_get(LastfmQuery { method: "user.getWeeklyChartList", api_key: api_key.clone(), user: user.clone(), extra: "" })
     let list = match data.get_view("weeklychartlist") {
         .Some(v) => match v.get_view("chart") {
             .Some(rows) => lastfm_rows(rows.to_owned()),
@@ -4016,45 +3828,31 @@ priv fn history_available_weeks(api_key: str, user: str) -> std.json.Value needs
         },
         .None => std.json.Value.Null,
     }
-    let encoded = "["
-    let kept: u64 = 0
+    let out: Vec<std.json.Value> = []
     if list.is_array() {
-        loop (i: u64 = 0) {
-            if i >= list.len() {
-                break
-            }
+        for i in 0..list.len() {
             match list.at_view(i) {
                 .Some(item) => {
                     let owned = item.to_owned()
-                    let from = json_count(owned.clone(), "from")
+                    let from = json_count(owned, "from")
                     let to = json_count(owned, "to")
                     if from > 0 && to > 0 {
-                        if kept > 0 {
-                            encoded.push(",")
-                        }
-                        encoded.push(history_week(from, to, history_week_label(from, to)).encode())
-                        kept += 1
+                        out.push(history_week(from, to, history_week_label(from, to)))
                     }
                 },
                 .None => {},
             }
-            continue(i + 1)
         }
     }
-    encoded.push("]")
-    std.json.Value.parse(encoded) ?? std.json.Value.Null
+    json_list(move out)
 }
 
 priv fn history_bump(move names: Vec<str>, move counts: Vec<i64>, key: str) -> (Vec<str>, Vec<i64>) {
-    loop (i: u64 = 0) {
-        if i >= names.len() {
-            break
-        }
+    for i in 0..names.len() {
         if names[i] == key {
             counts[i] += 1
             return (names, counts)
         }
-        continue(i + 1)
     }
     names.push(key.clone())
     counts.push(1)
@@ -4062,10 +3860,7 @@ priv fn history_bump(move names: Vec<str>, move counts: Vec<i64>, key: str) -> (
 }
 
 priv fn history_sort_counts(move names: Vec<str>, move counts: Vec<i64>) -> (Vec<str>, Vec<i64>) {
-    loop (i: u64 = 1) {
-        if i >= names.len() {
-            break
-        }
+    for i in 1..names.len() {
         let name = names[i].clone()
         let count = counts[i]
         let j = i
@@ -4083,7 +3878,6 @@ priv fn history_sort_counts(move names: Vec<str>, move counts: Vec<i64>) -> (Vec
         }
         names[j] = name
         counts[j] = count
-        continue(i + 1)
     }
     (names, counts)
 }
@@ -4091,22 +3885,17 @@ priv fn history_sort_counts(move names: Vec<str>, move counts: Vec<i64>) -> (Vec
 priv fn history_named_counts(move names: Vec<str>, move counts: Vec<i64>, limit: i64) -> std.json.Value {
     let (sorted_names, sorted_counts) = history_sort_counts(names, counts)
     let take = if limit <= 0 { 10 } else { limit.to_u64() }
-    let encoded = "["
-    loop (i: u64 = 0) {
-        if i >= sorted_names.len() || i >= take {
+    let out: Vec<std.json.Value> = []
+    for i in 0..sorted_names.len() {
+        if i >= take {
             break
-        }
-        if i > 0 {
-            encoded.push(",")
         }
         let row = std.json.object()
         row.push("name", std.json.Value.Str(sorted_names[i].clone()))
         row.push("count", std.json.Value.from_i64(sorted_counts[i]))
-        encoded.push(row.finish().encode())
-        continue(i + 1)
+        out.push(row.finish())
     }
-    encoded.push("]")
-    std.json.Value.parse(encoded) ?? std.json.Value.Null
+    json_list(move out)
 }
 
 priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
@@ -4139,7 +3928,7 @@ priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i
         }
         let at = json_str(row, "at")
         let parsed_ts = try {
-            Option.Some(std.time.parse_rfc3339(at.clone())?)
+            Option.Some(std.time.parse_rfc3339(at)?)
         } catch {
             std.Malformed { at: _ } => Option<std.time.Timestamp>.None,
         }
@@ -4169,7 +3958,7 @@ priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i
             }
             day_counts[day] += 1
         }
-        let (next_artists, next_artist_counts) = history_bump(move artist_names, move artist_counts, artist.clone())
+        let (next_artists, next_artist_counts) = history_bump(move artist_names, move artist_counts, artist)
         artist_names = next_artists
         artist_counts = next_artist_counts
         let album = json_str(row, "album").trim()
@@ -4183,7 +3972,7 @@ priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i
         }
         let track_key = artist.clone()
         track_key.push("\t")
-        track_key.push(title.clone())
+        track_key.push(title)
         let (next_tracks, next_track_counts) = history_bump(move track_names, move track_counts, track_key)
         track_names = next_tracks
         track_counts = next_track_counts
@@ -4195,13 +3984,10 @@ priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i
         recent_rows.push(recent.finish())
     }
     let (sorted_tracks, sorted_track_counts) = history_sort_counts(move track_names, move track_counts)
-    let top_tracks = "["
-    loop (i: u64 = 0) {
-        if i >= sorted_tracks.len() || i >= 10 {
+    let top_tracks: Vec<std.json.Value> = []
+    for i in 0..sorted_tracks.len() {
+        if i >= 10 {
             break
-        }
-        if i > 0 {
-            top_tracks.push(",")
         }
         let parts = sorted_tracks[i].split("\t")
         let artist = if parts.len() > 0 { parts[0].clone() } else { "" }
@@ -4210,44 +3996,24 @@ priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i
         row.push("artist", std.json.Value.Str(artist))
         row.push("title", std.json.Value.Str(title))
         row.push("count", std.json.Value.from_i64(sorted_track_counts[i]))
-        top_tracks.push(row.finish().encode())
-        continue(i + 1)
+        top_tracks.push(row.finish())
     }
-    top_tracks.push("]")
-    let recent_out = "["
-    let kept: u64 = 0
-    loop (n: u64 = 0) {
-        if n >= recent_rows.len() || kept >= take.to_u64() {
+    let recent_out: Vec<std.json.Value> = []
+    for n in 0..recent_rows.len() {
+        if recent_out.len() >= take.to_u64() {
             break
         }
-        if kept > 0 {
-            recent_out.push(",")
-        }
-        recent_out.push(recent_rows[recent_rows.len() - 1 - n].encode())
-        kept += 1
-        continue(n + 1)
+        recent_out.push(recent_rows[recent_rows.len() - 1 - n].clone())
     }
-    recent_out.push("]")
     let daily = if overall {
-        std.json.Value.parse("[]") ?? std.json.Value.Null
+        empty_json_list()
     } else {
-        let encoded = "["
         let days: Vec<str> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        loop (i: u64 = 0) {
-            if i >= days.len() {
-                break
-            }
-            if i > 0 {
-                encoded.push(",")
-            }
-            let row = std.json.object()
-            row.push("day", std.json.Value.Str(days[i].clone()))
-            row.push("count", std.json.Value.from_i64(day_counts[i]))
-            encoded.push(row.finish().encode())
-            continue(i + 1)
+        let items: Vec<std.json.Value> = []
+        for i in 0..days.len() {
+            items.push(history_daily_row(days[i], day_counts[i]))
         }
-        encoded.push("]")
-        std.json.Value.parse(encoded) ?? std.json.Value.Null
+        json_list(move items)
     }
     let o = std.json.object()
     o.push("source", std.json.Value.Str("local"))
@@ -4261,24 +4027,24 @@ priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i
     o.push("daily", daily)
     o.push("top_artists", history_named_counts(artist_names, artist_counts, 10))
     o.push("top_albums", history_named_counts(album_names, album_counts, 10))
-    o.push("top_tracks", std.json.Value.parse(top_tracks) ?? std.json.Value.Null)
-    o.push("recent", std.json.Value.parse(recent_out) ?? std.json.Value.Null)
+    o.push("top_tracks", json_list(move top_tracks))
+    o.push("recent", json_list(move recent_out))
     o.finish()
 }
 
 priv fn lastfm_overall_report(api_key: str, user: str, limit: i64) -> std.json.Value needs { std.sys.Process } {
-    let info = lastfm_get("user.getInfo", api_key, user, "")
-    if lastfm_failed(info.clone()) {
+    let info = lastfm_get(LastfmQuery { method: "user.getInfo", api_key: api_key.clone(), user: user.clone(), extra: "" })
+    if lastfm_failed(info) {
         return std.json.Value.Null
     }
     let user_info = info.get("user") ?? std.json.Value.Null
-    let playcount = json_count(user_info.clone(), "playcount")
+    let playcount = json_count(user_info, "playcount")
     let extra = "period=overall&limit="
     std.text.push_i64(mut extra, if limit <= 0 { 12 } else { limit })
-    let artists = lastfm_get("user.getTopArtists", api_key, user, extra.clone())
-    let albums = lastfm_get("user.getTopAlbums", api_key, user, extra.clone())
-    let tracks = lastfm_get("user.getTopTracks", api_key, user, extra)
-    if lastfm_failed(artists.clone()) || lastfm_failed(albums.clone()) || lastfm_failed(tracks.clone()) {
+    let artists = lastfm_get(LastfmQuery { method: "user.getTopArtists", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let albums = lastfm_get(LastfmQuery { method: "user.getTopAlbums", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let tracks = lastfm_get(LastfmQuery { method: "user.getTopTracks", api_key: api_key.clone(), user: user.clone(), extra: extra })
+    if lastfm_failed(artists) || lastfm_failed(albums) || lastfm_failed(tracks) {
         return std.json.Value.Null
     }
     let artist_list = match artists.get_view("topartists") {
@@ -4307,9 +4073,9 @@ priv fn lastfm_overall_report(api_key: str, user: str, limit: i64) -> std.json.V
     }
     let (top_tracks, _, track_rows) = history_tracks_from_rows(track_list, limit)
     let artist_rows = artist_list.len().to_i64()
-    let album_rows = lastfm_rows(album_list.clone()).len().to_i64()
-    let artists_n = json_count(user_info.clone(), "artist_count")
-    let albums_n = json_count(user_info.clone(), "album_count")
+    let album_rows = lastfm_rows(album_list).len().to_i64()
+    let artists_n = json_count(user_info, "artist_count")
+    let albums_n = json_count(user_info, "album_count")
     let tracks_n = json_count(user_info, "track_count")
     let o = std.json.object()
     o.push("source", std.json.Value.Str("lastfm"))
@@ -4317,7 +4083,7 @@ priv fn lastfm_overall_report(api_key: str, user: str, limit: i64) -> std.json.V
     o.push("user", std.json.Value.Str(user.clone()))
     o.push("week", history_week(0, 0, "All time"))
     o.push("totals", history_totals(playcount, if artists_n == 0 { artist_rows } else { artists_n }, if albums_n == 0 { album_rows } else { albums_n }, if tracks_n == 0 { track_rows } else { tracks_n }, playcount.to_f64() * 3.5 / 60.0))
-    o.push("daily", std.json.Value.parse("[]") ?? std.json.Value.Null)
+    o.push("daily", empty_json_list())
     o.push("top_artists", history_named_from_rows(artist_list, limit))
     o.push("top_albums", lastfm_named(lastfm_rows(album_list), "album", limit))
     o.push("top_tracks", top_tracks)
@@ -4330,10 +4096,10 @@ priv fn lastfm_week_report(api_key: str, user: str, start_ts: i64, end_ts: i64, 
     std.text.push_i64(mut extra, start_ts)
     extra.push("&to=")
     std.text.push_i64(mut extra, end_ts)
-    let artists = lastfm_get("user.getWeeklyArtistChart", api_key, user, extra.clone())
-    let albums = lastfm_get("user.getWeeklyAlbumChart", api_key, user, extra.clone())
-    let tracks = lastfm_get("user.getWeeklyTrackChart", api_key, user, extra)
-    if lastfm_failed(artists.clone()) || lastfm_failed(albums.clone()) || lastfm_failed(tracks.clone()) {
+    let artists = lastfm_get(LastfmQuery { method: "user.getWeeklyArtistChart", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let albums = lastfm_get(LastfmQuery { method: "user.getWeeklyAlbumChart", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let tracks = lastfm_get(LastfmQuery { method: "user.getWeeklyTrackChart", api_key: api_key.clone(), user: user.clone(), extra: extra })
+    if lastfm_failed(artists) || lastfm_failed(albums) || lastfm_failed(tracks) {
         return std.json.Value.Null
     }
     let artist_list = match artists.get_view("weeklyartistchart") {
@@ -4381,30 +4147,30 @@ pub fn history_report(cache_dir: str, log_path: str, week: str, limit: i64) -> s
     let hist = history_cache_root(cache_dir)
     let all_time = week.len() == 0 || week == "0" || week == "overall"
     if all_time {
-        let cache_path = std.path.join(hist.clone(), "overall.json")
+        let cache_path = std.path.join(hist, "overall.json")
         if history_cache_fresh(cache_path) {
             let cached = history_load_json(cache_path)
-            if json_str(cached.clone(), "period") == "overall" {
+            if json_str(cached, "period") == "overall" {
                 return history_attach_recap(cached, hist)
             }
         }
         let report = std.json.Value.Null
         let cacheable = true
         if api_key.len() > 0 && user.len() > 0 {
-            report = lastfm_overall_report(api_key, user.clone(), take)
+            report = lastfm_overall_report(api_key, user, take)
             cacheable = !report.is_null()
         }
         if report.is_null() {
             report = history_local_report(log_path, 0, 0, take)
         }
-        report = history_attach_recap(report, hist.clone())
+        report = history_attach_recap(report, hist)
         if cacheable {
-            history_write_cache(hist, cache_path, report.clone())
+            history_write_cache(hist, cache_path, report)
         }
         return report
     }
-    let weeks = if api_key.len() > 0 && user.len() > 0 { history_available_weeks(api_key.clone(), user.clone()) } else { std.json.Value.parse("[]") ?? std.json.Value.Null }
-    let start_ts = try { std.num.parse_i64(week)? } catch { _ => 0 }
+    let weeks = if api_key.len() > 0 && user.len() > 0 { history_available_weeks(api_key, user) } else { empty_json_list() }
+    let start_ts = parse_i64_opt(week) ?? 0
     if start_ts == 0 && weeks.is_array() && weeks.len() > 0 {
         match weeks.at_view(0) {
             .Some(item) => start_ts = json_count(item.to_owned(), "from"),
@@ -4418,25 +4184,21 @@ pub fn history_report(cache_dir: str, log_path: str, week: str, limit: i64) -> s
     let cache_name = "week-"
     std.text.push_i64(mut cache_name, start_ts)
     cache_name.push(".json")
-    let cache_path = std.path.join(hist.clone(), cache_name)
+    let cache_path = std.path.join(hist, cache_name)
     let now = std.sys.Clock.wall().ns / 1000000000
-    if end_ts <= now || history_cache_fresh(cache_path.clone()) {
-        let cached = history_load_json(cache_path.clone())
+    if end_ts <= now || history_cache_fresh(cache_path) {
+        let cached = history_load_json(cache_path)
         let cached_week = cached.get("week") ?? std.json.Value.Null
         if json_count(cached_week, "from") != 0 {
             let with_weeks = match cached {
                 .Object { keys, values } => {
                     let o = std.json.object()
-                    loop (i: u64 = 0) {
-                        if i >= keys.len() {
-                            break
-                        }
+                    for i in 0..keys.len() {
                         if keys[i] != "available_weeks" {
                             o.push(keys[i].clone(), values[i].clone())
                         }
-                        continue(i + 1)
                     }
-                    o.push("available_weeks", weeks.clone())
+                    o.push("available_weeks", weeks)
                     o.finish()
                 },
                 _ => cached,
@@ -4447,7 +4209,7 @@ pub fn history_report(cache_dir: str, log_path: str, week: str, limit: i64) -> s
     let report = std.json.Value.Null
     let cacheable = true
     if api_key.len() > 0 && user.len() > 0 {
-        report = lastfm_week_report(api_key, user.clone(), start_ts, end_ts, take)
+        report = lastfm_week_report(api_key, user, start_ts, end_ts, take)
         cacheable = !report.is_null()
     }
     if report.is_null() {
@@ -4456,21 +4218,17 @@ pub fn history_report(cache_dir: str, log_path: str, week: str, limit: i64) -> s
     report = match report {
         .Object { keys, values } => {
             let o = std.json.object()
-            loop (i: u64 = 0) {
-                if i >= keys.len() {
-                    break
-                }
+            for i in 0..keys.len() {
                 o.push(keys[i].clone(), values[i].clone())
-                continue(i + 1)
             }
             o.push("available_weeks", weeks)
             o.finish()
         },
         _ => report,
     }
-    report = history_attach_recap(report, hist.clone())
+    report = history_attach_recap(report, hist)
     if cacheable {
-        history_write_cache(hist, cache_path, report.clone())
+        history_write_cache(hist, cache_path, report)
     }
     report
 }
@@ -4483,7 +4241,7 @@ priv fn history_write_cache(hist: str, cache_path: str, report: std.json.Value) 
         std.sys.write_text(cache_path, report.encode())?
         true
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -4495,7 +4253,7 @@ priv fn match_key(artist: str, title: str) -> str {
 }
 
 /// Writes incoming/import-review.txt from SoundCloud likes.
-pub fn incoming_review(music_config: str, music_root: str, incoming_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+pub fn incoming_review(music_config: str, music_root: str, incoming_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let (tagged, skipped) = incoming_apply(music_config, music_root, incoming_dir, true)?
     let path = std.path.join(incoming_dir, "import-review.txt")
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -4507,7 +4265,7 @@ pub fn incoming_review(music_config: str, music_root: str, incoming_dir: str) ->
 }
 
 /// Tags incoming files from SoundCloud likes. Dry-run writes the review file only.
-pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry_run: bool) -> (i64, i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry_run: bool) -> (i64, i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cid = client_id(music_config)
     let token = oauth_token()
     if cid.len() == 0 || token.len() == 0 {
@@ -4534,10 +4292,7 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
         match parsed.get_view("collection") {
             .Some(list) => {
                 if list.is_array() {
-                    loop (i: u64 = 0) {
-                        if i >= list.len() {
-                            break
-                        }
+                    for i in 0..list.len() {
                         match list.at_view(i) {
                             .Some(item) => {
                                 let owned = item.to_owned()
@@ -4552,7 +4307,6 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
                             },
                             .None => {},
                         }
-                        continue(i + 1)
                     }
                 }
             },
@@ -4572,12 +4326,8 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
         continue
     }
     let folders: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= keys.len() {
-            break
-        }
+    for _ in 0..keys.len() {
         folders.push("")
-        continue(i + 1)
     }
     let sets_next = "/users/"
     std.text.push_i64(mut sets_next, user_id)
@@ -4586,11 +4336,7 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
         if sets_next.len() == 0 {
             break
         }
-        let body = try {
-            curl_auth(api_url(sets_next, cid), token)?
-        } catch {
-            _ => "",
-        }
+        let body = curl_auth_opt(api_url(sets_next, cid), token) ?? ""
         if body.len() == 0 {
             break
         }
@@ -4598,10 +4344,7 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
         match parsed.get_view("collection") {
             .Some(list) => {
                 if list.is_array() {
-                    loop (p: u64 = 0) {
-                        if p >= list.len() {
-                            break
-                        }
+                    for p in 0..list.len() {
                         match list.at_view(p) {
                             .Some(item) => {
                                 let owned = item.to_owned()
@@ -4611,7 +4354,7 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
                                     mut_folder = library.match_library_genre(music_root, title)
                                 }
                                 if mut_folder.len() == 0 {
-                                    continue(p + 1)
+                                    continue
                                 }
                                 let pid = json_i64(owned, "id")
                                 let tracks = owned.get("tracks") ?? std.json.Value.Null
@@ -4621,21 +4364,14 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
                                     let path = "/playlists/"
                                     std.text.push_i64(mut path, pid)
                                     path.push("?representation=full")
-                                    let detail = try {
-                                        curl_auth(api_url(path, cid), token)?
-                                    } catch {
-                                        _ => "",
-                                    }
+                                    let detail = curl_auth_opt(api_url(path, cid), token) ?? ""
                                     let parsed_detail = std.json.Value.parse(detail) ?? std.json.Value.Null
                                     parsed_detail.get("tracks") ?? std.json.Value.Null
                                 } else {
                                     std.json.Value.Null
                                 }
                                 if full.is_array() {
-                                    loop (t: u64 = 0) {
-                                        if t >= full.len() {
-                                            break
-                                        }
+                                    for t in 0..full.len() {
                                         match full.at_view(t) {
                                             .Some(track) => {
                                                 let tid = track.get_view("id")
@@ -4643,26 +4379,20 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
                                                     .Some(v) => v.as_i64() ?? 0,
                                                     .None => 0,
                                                 }
-                                                loop (k: u64 = 0) {
-                                                    if k >= ids.len() {
-                                                        break
-                                                    }
+                                                for k in 0..ids.len() {
                                                     if ids[k] == id && folders[k].len() == 0 {
                                                         folders[k] = mut_folder.clone()
                                                         break
                                                     }
-                                                    continue(k + 1)
                                                 }
                                             },
                                             .None => {},
                                         }
-                                        continue(t + 1)
                                     }
                                 }
                             },
                             .None => {},
                         }
-                        continue(p + 1)
                     }
                 }
             },
@@ -4685,11 +4415,7 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
     let tagged: i64 = 0
     let skipped: i64 = 0
     let review = ""
-    loop (i: u64 = 0) {
-        if i >= files.len() {
-            break
-        }
-        let path = files[i].clone()
+    for path in files {
         let tags = library.probe_tags(path)
         let artist = match tags.get_view("artist") {
             .Some(v) => v.as_str() ?? "",
@@ -4701,10 +4427,7 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
         }
         let key = match_key(artist, title)
         let folder = ""
-        loop (k: u64 = 0) {
-            if k >= keys.len() {
-                break
-            }
+        for k in 0..keys.len() {
             if keys[k] == key {
                 folder = if folders[k].len() > 0 { folders[k].clone() } else { library.match_library_genre(music_root, genres[k]) }
                 if folder.len() == 0 {
@@ -4712,11 +4435,10 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
                 }
                 break
             }
-            continue(k + 1)
         }
         if folder.len() == 0 {
             skipped += 1
-            continue(i + 1)
+            continue
         }
         review.push(basename_of(path))
         review.push(" -> ")
@@ -4724,18 +4446,18 @@ pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry
         review.push("\n")
         if !dry_run {
             let wrote = try {
-                library.set_incoming_genre(incoming_dir, music_root, music_config, path, folder)?
+                library.set_incoming_genre(library.Paths { incoming_dir: incoming_dir.clone(), music_root: music_root.clone(), music_config: music_config.clone() }, path, folder)?
                 true
             } catch {
-                _ => false,
+                std.sys.IoError { .. } => false,
+                library.Missing { .. } => false,
             }
             if !wrote {
                 skipped += 1
-                continue(i + 1)
+                continue
             }
         }
         tagged += 1
-        continue(i + 1)
     }
     if dry_run {
         std.sys.write_text(std.path.join(incoming_dir, "import-review.txt"), review)?
@@ -4760,19 +4482,19 @@ pub fn refresh_dump_art(db_path: str, cache_dir: str, music_root: str, limit: i6
     let updated: i64 = 0
     let failed: i64 = 0
     let take = if limit <= 0 { files.len() } else { limit.to_u64() }
-    loop (i: u64 = 0) {
-        if i >= files.len() || queued.to_u64() >= take {
-            break (queued, updated, failed)
+    for file in files {
+        if queued.to_u64() >= take {
+            break
         }
         queued += 1
-        let art = library.ensure_art(db_path, cache_dir, music_root, files[i])
+        let art = library.ensure_art(library.Paths { db: db_path.clone(), cache_dir: cache_dir.clone(), music_root: music_root.clone() }, file)
         if art.len() > 0 {
             updated += 1
         } else {
             failed += 1
         }
-        continue(i + 1)
     }
+    (queued, updated, failed)
 }
 
 test "youtube id reads watch urls" {
@@ -4808,9 +4530,9 @@ test "match queries include dashed title token and dotted artist" {
 test "track match prefers duration and name overlap" {
     let item = std.json.Value.parse("{\"id\":11,\"title\":\"Song Name\",\"duration\":180000,\"permalink_url\":\"https://soundcloud.com/artist/song\",\"user\":{\"username\":\"Artist\"}}") ?? std.json.Value.Null
     let tracks: Vec<std.json.Value> = [item]
-    assert pick_match(tracks.clone(), "Artist", "Song Name", 181.0) == 11
-    assert pick_match(tracks.clone(), "Artist", "Song Name", 200.0) == 0
-    assert pick_match(tracks.clone(), "Artist", "Song Name", 0.0) == 11
+    assert pick_match(tracks, "Artist", "Song Name", 181.0) == 11
+    assert pick_match(tracks, "Artist", "Song Name", 200.0) == 0
+    assert pick_match(tracks, "Artist", "Song Name", 0.0) == 11
     assert pick_match(tracks, "Other", "Song Name", 0.0) == 0
 }
 
@@ -4868,9 +4590,9 @@ test "pending scrobble helpers round trip a temp file" {
 
 test "history totals include scrobbles and artists" {
     let totals = history_totals(12, 4, 3, 8, 0.7)
-    assert json_count(totals.clone(), "scrobbles") == 12
-    assert json_count(totals.clone(), "artists") == 4
-    assert json_count(totals.clone(), "albums") == 3
+    assert json_count(totals, "scrobbles") == 12
+    assert json_count(totals, "artists") == 4
+    assert json_count(totals, "albums") == 3
     assert json_count(totals, "tracks") == 8
 }
 
@@ -4905,7 +4627,7 @@ test "browser cookie oauth token reads via bsqlite and cleans up temp files" {
         let dir = std.r#test.TempDir.with_prefix("evo-blood-cookie-db")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db_path = std.path.join(dir.path(), "Cookies")
-        let db = bsqlite.Database.open_rw(db_path.clone())?
+        let db = bsqlite.Database.open_rw(db_path)?
         let wrote = try {
             db.exec("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB)")?
             db.exec("INSERT INTO cookies VALUES ('.soundcloud.com', 'oauth_token', '2-123456-987654-abcdef0123456789', X'')")?
@@ -4939,7 +4661,7 @@ test "history report reads a fresh overall cache" {
         std.sys.write_text(std.path.join(hist, "overall.json"), body)?
         let report = history_report(dir.path(), std.path.join(dir.path(), "missing.jsonl"), "", 12)
         let totals = report.get("totals") ?? std.json.Value.Null
-        assert json_count(totals.clone(), "scrobbles") == 42
+        assert json_count(totals, "scrobbles") == 42
         assert json_count(totals, "artists") == 7
         assert json_str(report, "period") == "overall"
     }
@@ -4950,10 +4672,10 @@ test "history local fallback counts scrobbles and artists" {
         let dir = std.r#test.TempDir.with_prefix("evo-blood-history-local")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let log = std.path.join(dir.path(), "scrobble.jsonl")
-        std.sys.write_text(log.clone(), "{\"event\":\"submit\",\"artist\":\"A\",\"title\":\"One\",\"album\":\"LP\",\"at\":\"2026-12-21T12:00:00Z\"}\n{\"event\":\"submit\",\"artist\":\"B\",\"title\":\"Two\",\"at\":\"2026-12-22T12:00:00Z\"}\n")?
+        std.sys.write_text(log, "{\"event\":\"submit\",\"artist\":\"A\",\"title\":\"One\",\"album\":\"LP\",\"at\":\"2026-12-21T12:00:00Z\"}\n{\"event\":\"submit\",\"artist\":\"B\",\"title\":\"Two\",\"at\":\"2026-12-22T12:00:00Z\"}\n")?
         let report = history_local_report(log, 0, 0, 12)
         let totals = report.get("totals") ?? std.json.Value.Null
-        assert json_count(totals.clone(), "scrobbles") == 2
+        assert json_count(totals, "scrobbles") == 2
         assert json_count(totals, "artists") == 2
     }
 }
@@ -4963,16 +4685,16 @@ test "history lastfm report writes a temp cache even on a live-looking path" {
         let dir = std.r#test.TempDir.with_prefix("evo-blood-history-write")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let hist = std.path.join(std.path.join(std.path.join(dir.path(), ".cache"), "evoplayer"), "history")
-        let cache_path = std.path.join(hist.clone(), "overall.json")
+        let cache_path = std.path.join(hist, "overall.json")
         let report = std.json.Value.parse("{\"source\":\"lastfm\",\"period\":\"overall\",\"user\":\"u\",\"week\":{\"from\":0,\"to\":0,\"label\":\"All time\"},\"totals\":{\"scrobbles\":9,\"artists\":2,\"albums\":1,\"tracks\":3,\"hours\":0.5},\"daily\":[],\"top_artists\":[],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}") ?? std.json.Value.Null
-        history_write_cache(hist.clone(), cache_path.clone(), report)
-        assert std.sys.Fs.exists(cache_path.clone()) ?? false
+        history_write_cache(hist, cache_path, report)
+        assert std.sys.Fs.exists(cache_path) ?? false
         let loaded = history_load_json(cache_path)
-        assert json_str(loaded.clone(), "source") == "lastfm"
+        assert json_str(loaded, "source") == "lastfm"
         assert json_str(loaded, "period") == "overall"
-        let week_path = std.path.join(hist.clone(), "week-1700000000.json")
+        let week_path = std.path.join(hist, "week-1700000000.json")
         let week = std.json.Value.parse("{\"source\":\"lastfm\",\"user\":\"u\",\"week\":{\"from\":1700000000,\"to\":1700604800,\"label\":\"week\"},\"totals\":{\"scrobbles\":1,\"artists\":1,\"albums\":0,\"tracks\":1,\"hours\":0.1},\"daily\":[],\"top_artists\":[],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}") ?? std.json.Value.Null
-        history_write_cache(hist, week_path.clone(), week)
+        history_write_cache(hist, week_path, week)
         assert std.sys.Fs.exists(week_path) ?? false
     }
 }
@@ -4982,10 +4704,10 @@ test "history local fallback writes a temp cache" {
         let dir = std.r#test.TempDir.with_prefix("evo-blood-history-local-cache")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let hist = std.path.join(dir.path(), "history")
-        let cache_path = std.path.join(hist.clone(), "overall.json")
+        let cache_path = std.path.join(hist, "overall.json")
         let report = std.json.Value.parse("{\"source\":\"local\",\"period\":\"overall\",\"week\":{\"from\":0,\"to\":0,\"label\":\"All time\"},\"totals\":{\"scrobbles\":2,\"artists\":2,\"albums\":1,\"tracks\":2,\"hours\":0.1},\"daily\":[],\"top_artists\":[],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}") ?? std.json.Value.Null
-        history_write_cache(hist, cache_path.clone(), report)
-        assert std.sys.Fs.exists(cache_path.clone()) ?? false
+        history_write_cache(hist, cache_path, report)
+        assert std.sys.Fs.exists(cache_path) ?? false
         assert json_str(history_load_json(cache_path), "source") == "local"
     }
 }

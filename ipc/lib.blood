@@ -106,7 +106,7 @@ pub fn encode_response(r: Response) -> str {
         o.push("error", std.json.Value.Str(r.error.clone()))
     }
     if !r.data.is_null() {
-        o.push("data", r.data.clone())
+        o.push("data", r.data)
     }
     o.finish().encode()
 }
@@ -115,7 +115,7 @@ pub fn encode_event(e: Event) -> str {
     let o = std.json.object()
     o.push("event", std.json.Value.Str(e.event.clone()))
     if !e.data.is_null() {
-        o.push("data", e.data.clone())
+        o.push("data", e.data)
     }
     o.finish().encode()
 }
@@ -135,7 +135,7 @@ pub fn encode_request(id: i64, method: str, params: std.json.Value) -> str {
     o.push("id", std.json.Value.from_i64(id))
     o.push("method", std.json.Value.Str(method.clone()))
     if !params.is_null() {
-        o.push("params", params.clone())
+        o.push("params", params)
     }
     o.finish().encode()
 }

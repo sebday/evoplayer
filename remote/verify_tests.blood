@@ -9,10 +9,8 @@ test "property: curl_config_escape never traps on multi-byte UTF-8 and strips ne
         ]
         let n = t.uint_span(0u64, 24u64)
         let raw = ""
-        loop (i: u64 = 0) {
-            if i >= n { break }
+        for _ in 0..n {
             raw.push(chunks[t.uint_span(0u64, chunks.len() - 1u64)])
-            continue(i + 1)
         }
         let esc = curl_config_escape(raw)
         if esc.contains("\n") || esc.contains("\r") {
@@ -36,10 +34,8 @@ test "property: match_oauth never traps on arbitrary multi-byte UTF-8 text" {
         ]
         let n = t.uint_span(0u64, 24u64)
         let raw = ""
-        loop (i: u64 = 0) {
-            if i >= n { break }
+        for _ in 0..n {
             raw.push(chunks[t.uint_span(0u64, chunks.len() - 1u64)])
-            continue(i + 1)
         }
         let tok = match_oauth(raw)
         tok.len() <= raw.len()

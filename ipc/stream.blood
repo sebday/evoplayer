@@ -23,13 +23,10 @@ pub fn StreamBatch.empty(disconnected: bool) -> StreamBatch {
 /// Pure event coalescer: turns raw newline-stripped JSON lines into a latest-wins batch.
 pub fn coalesce_events(lines: Vec<str>) -> StreamBatch {
     let batch = StreamBatch.empty(false)
-    loop (i: u64 = 0) {
-        if i >= lines.len() {
-            break batch
-        }
-        let line = lines[i].trim()
+    for raw in lines {
+        let line = raw.trim()
         if line.len() == 0 {
-            continue(i + 1)
+            continue
         }
         let parsed: Option<std.json.Value> = try {
             .Some(std.json.Value.parse(line)?)
@@ -52,8 +49,8 @@ pub fn coalesce_events(lines: Vec<str>) -> StreamBatch {
             },
             .None => {},
         }
-        continue(i + 1)
     }
+    batch
 }
 
 /// Persistent non-blocking Unix socket connection subscribed to daemon push events.
@@ -172,8 +169,8 @@ pub fn Stream.drain(move s: Stream) -> (Stream, StreamBatch) needs { std.sys.Net
         .None => (Stream { fd: .None, buf, viz_sub: false, next_id }, StreamBatch.empty(true)),
         .Some(conn) => {
             let dead = false
-            loop (reads: u64 = 0) {
-                if reads >= 16 || buf.len() >= MAX_LINE_BYTES {
+            for _reads in 0..16 {
+                if buf.len() >= MAX_LINE_BYTES {
                     break
                 }
                 let status: i64 = try {
@@ -194,7 +191,6 @@ pub fn Stream.drain(move s: Stream) -> (Stream, StreamBatch) needs { std.sys.Net
                 if status == 0 {
                     break
                 }
-                continue(reads + 1)
             }
             let lines: Vec<str> = []
             loop {

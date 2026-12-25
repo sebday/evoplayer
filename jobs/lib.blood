@@ -37,16 +37,13 @@ pub fn Worker.log_text(path: str) -> str needs { std.sys.Fs } {
     let lines = text.lines()
     let start = if lines.len() > 48 { lines.len() - 48 } else { 0 }
     let out = ""
-    loop (i: u64 = start) {
-        if i >= lines.len() {
-            break out
-        }
+    for i in start..lines.len() {
         if out.len() > 0 {
             out.push("\n")
         }
         out.push(lines[i])
-        continue(i + 1)
     }
+    out
 }
 
 pub fn Worker.running(w: Worker) -> bool {
@@ -89,7 +86,7 @@ pub fn Worker.start(move w: Worker, bin: str, name: str, args: Vec<str>, log_pat
         .None => {},
     }
     let spawned: Option<std.sys.IoChild> = try {
-        .Some(spawn_job(bin, args, log_path.clone())?)
+        .Some(spawn_job(bin, args, log_path)?)
     } catch {
         std.sys.IoError { kind: _, path: _ } => .None,
     }

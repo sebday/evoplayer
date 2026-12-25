@@ -171,21 +171,21 @@ test "property: viz_compute_samples produces 100 finite bars in 0..=1 for arbitr
             let amp = t.int_span(0, 100).to_f64() / 100.0
             let freq = t.int_span(40, 8000).to_f64()
             let samples: Vec<f64> = Vec.with_capacity(512)
-            loop (i: u64 = 0) {
-                if i >= 512u64 { break }
+            for i in 0..512u64 {
                 samples.push(amp * std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / 48000.0))
-                continue(i + 1)
             }
             let levels = s.viz_compute_samples(snap, samples)
             if levels.len() != 100u64 {
                 false
             } else {
-                loop (i: u64 = 0) {
-                    if i >= levels.len() { break true }
-                    let v = levels[i]
-                    if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 { break false }
-                    continue(i + 1)
+                let finite_bounded = true
+                for v in levels {
+                    if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 {
+                        finite_bounded = false
+                        break
+                    }
                 }
+                finite_bounded
             }
         }
     }
@@ -252,10 +252,8 @@ test "deterministic concurrency: bounded worker channel pipeline and virtual-tim
                     continue
                 }
             }
-            loop (i: u64 = 0) {
-                if i >= items.len() { break }
-                let _ = req.send(items[i].clone())
-                continue(i + 1)
+            for item in items {
+                let _ = req.send(item.clone())
             }
             std.sync.Channel.close(req)
             std.tasks.Task.join_ok(move worker)

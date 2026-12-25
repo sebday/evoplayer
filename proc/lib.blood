@@ -28,6 +28,14 @@ pub fn capture(program: str, args: Vec<str>, limit: u64) -> str needs { std.sys.
     capture_timeout(program, args, limit, 45000000000)?
 }
 
+priv fn utf8_opt(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
 /// Runs a program and returns `(ok, stdout, stderr)`.
 pub fn capture_output(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
@@ -39,16 +47,8 @@ pub fn capture_output(program: str, args: Vec<str>, limit: u64, timeout_ns: u64)
     cmd.timeout_ns = timeout_ns
     let out = std.sys.run_bytes(cmd, limit)?
     let ok = !out.timed_out && exit_ok(out.status)
-    let stdout = try {
-        std.bytes.to_str(out.stdout)?
-    } catch {
-        std.Malformed { .. } => "",
-    }
-    let stderr = try {
-        std.bytes.to_str(out.stderr)?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    let stdout = utf8_opt(out.stdout) ?? ""
+    let stderr = utf8_opt(out.stderr) ?? ""
     (ok, stdout, stderr)
 }
 
@@ -110,16 +110,8 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
     }
     let status = std.sys.IoChild.wait(move child)?
     let ok = exit_ok(status)
-    let stdout = try {
-        std.bytes.to_str(out_buf.view_of())?
-    } catch {
-        std.Malformed { .. } => "",
-    }
-    let stderr = try {
-        std.bytes.to_str(err_buf.view_of())?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    let stdout = utf8_opt(out_buf.view_of()) ?? ""
+    let stderr = utf8_opt(err_buf.view_of()) ?? ""
     (ok, stdout, stderr)
 }
 

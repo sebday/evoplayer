@@ -1,11 +1,25 @@
 namespace daemon
 
+/// The viz FFT may allocate only its two output spectra (`re`, `im`); the in-place
+/// radix-2 pass and the Hann window must not touch the heap.
+@budget(max_heap_allocs: 2)
+priv fn bounded_alloc_viz_fft(samples: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    viz_fft_centered(samples, samples.len() / 2, 4096)
+}
+
+test "budget: viz FFT allocates only its two output spectra" {
+    let samples: Vec<f64> = Vec.with_capacity(8192)
+    for i in 0..8192 {
+        samples.push(std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0))
+    }
+    let (re, im) = bounded_alloc_viz_fft(samples)
+    assert re.len() == 4096 && im.len() == 4096
+}
+
 pub fn bench_viz_fft_4096(mut b: std.perf.Bencher) -> u64 {
     let samples: Vec<f64> = Vec.with_capacity(4096)
-    loop (i: u64 = 0) {
-        if i >= 4096u64 { break }
+    for i in 0..4096 {
         samples.push(std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0))
-        continue(i + 1)
     }
     let acc: f64 = 0.0
     while b.step() {

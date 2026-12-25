@@ -14,6 +14,47 @@ test "budget: biquad EQ step and soft_clip allocate zero heap bytes" {
     assert y >= -1.0 && y <= 1.0
 }
 
+/// Real-time decode path: one PCM chunk through volume + 10-band EQ into a pre-sized
+/// `pending` buffer may allocate at most the ≤3-byte frame carry, never a chunk copy.
+@budget(max_heap_allocs: 1)
+priv fn bounded_alloc_frame_pass(mut dsp: EqDsp, carry: std.bytes.Bytes, chunk: std.bytes.Bytes, mut out: std.bytes.Bytes) -> std.bytes.Bytes {
+    process_frames_only(mut dsp, 80, carry, chunk, mut out)
+}
+
+test "budget: process_frames_only never copies the decoded chunk" {
+    let dsp = EqDsp.flat()
+    dsp.update("volume=2dB,equalizer=f=62:g=4,equalizer=f=1000:g=-2,equalizer=f=8000:g=3")
+    let carry = std.bytes.Bytes.new()
+    carry.push_byte(1u8)
+    carry.push_byte(2u8)
+    let chunk = std.bytes.Bytes.with_capacity(8195)
+    for i in 0..8195 {
+        chunk.push_byte((i % 251).to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(16384)
+    let rest = bounded_alloc_frame_pass(mut dsp, carry, chunk, mut out)
+    // 2 carry + 8195 chunk bytes = 8197 -> 2049 whole frames, 1 trailing byte
+    assert out.len() == 2049 * 4
+    assert rest.len() == 1
+}
+
+test "process_frames_only passthrough splices carry and chunk byte-exactly" {
+    let dsp = EqDsp.flat()
+    let carry = std.bytes.Bytes.new()
+    carry.push_byte(10u8)
+    carry.push_byte(11u8)
+    carry.push_byte(12u8)
+    let chunk = std.bytes.Bytes.new()
+    for b in [13u8, 14u8, 15u8, 16u8, 17u8, 18u8] {
+        chunk.push_byte(b)
+    }
+    let out = std.bytes.Bytes.new()
+    let rest = process_frames_only(mut dsp, 100, carry, chunk, mut out)
+    assert out.len() == 8
+    assert out.view_of()[0] == 10u8 && out.view_of()[3] == 13u8 && out.view_of()[7] == 17u8
+    assert rest.len() == 1 && rest.view_of()[0] == 18u8
+}
+
 pub fn bench_soft_clip(mut b: std.perf.Bencher) -> u64 {
     let acc: f64 = 0.0
     let x: f64 = -2.0
@@ -33,18 +74,32 @@ pub fn bench_eq_biquad_10band(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         let l = sample * dsp.preamp
         let r = sample * dsp.preamp
-        loop (i: u64 = 0) {
-            if i >= 10 { break }
-            let bq = dsp.bands[i]
+        for bq in mut dsp.bands {
             if bq.live {
                 l = bq.step_l(l)
                 r = bq.step_r(r)
-                dsp.bands[i] = bq
             }
-            continue(i + 1)
         }
         acc += soft_clip(l) + soft_clip(r)
         sample = 0.0 - sample * 0.999 + 0.001
     }
     acc.to_bits()
+}
+
+pub fn bench_process_frames_8k(mut b: std.perf.Bencher) -> u64 {
+    let dsp = EqDsp.flat()
+    dsp.update("volume=2dB,equalizer=f=62:g=4,equalizer=f=1000:g=-2,equalizer=f=8000:g=3")
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    for i in 0..8192 {
+        chunk.push_byte((i % 251).to_u8())
+    }
+    let carry = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        let rest = process_frames_only(mut dsp, 80, carry, chunk, mut out)
+        acc = acc.wrapping_add(out.len() + rest.len())
+    }
+    acc
 }
