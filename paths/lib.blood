@@ -24,7 +24,18 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn xdg_runtime() -> str needs { std.sys.Env } {
-    env_or("XDG_RUNTIME_DIR", "/tmp")
+    let from_env = (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").trim()
+    if from_env.len() > 0 {
+        return from_env
+    }
+    match std.os.current_euid() {
+        .Some(uid) => {
+            let dir = "/tmp/evoplayer-"
+            std.text.push_u64(mut dir, uid.to_u64())
+            dir
+        },
+        .None => std.path.join(xdg_cache(), "evoplayer"),
+    }
 }
 
 priv fn xdg_cache() -> str needs { std.sys.Env } {
@@ -166,6 +177,24 @@ test "socket defaults to evoplayer.sock and honors override" {
         std.sys.Env.Test.set("EVOPLAYER_SOCKET", "/tmp/custom.sock")
         let custom = load()
         assert custom.socket_path == "/tmp/custom.sock"
+    }
+}
+
+test "socket fallback never uses bare /tmp/evoplayer.sock" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let env = load()
+        assert env.socket_path != "/tmp/evoplayer.sock"
+        assert env.socket_path.ends_with("/evoplayer.sock")
+        match std.os.current_euid() {
+            .Some(uid) => {
+                let want = "/tmp/evoplayer-"
+                std.text.push_u64(mut want, uid.to_u64())
+                want.push("/evoplayer.sock")
+                assert env.socket_path == want
+            },
+            .None => assert env.socket_path.contains("/evoplayer/evoplayer.sock"),
+        }
     }
 }
 

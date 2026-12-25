@@ -58,15 +58,22 @@ pub struct Player {
 pub fn quantize_duration(seconds: f64) -> f64
     ensures { r => r >= 0.0 }
 {
-    if seconds <= 0.0 {
+    if !std.f64.is_finite(seconds) || seconds <= 0.0 {
         0.0
     } else {
-        (seconds * 48000.0).to_i64().to_f64() / 48000.0
+        let capped = if seconds > 1000000000.0 { 1000000000.0 } else { seconds }
+        (capped * 48000.0).to_i64().to_f64() / 48000.0
     }
 }
 
 pub fn format_time(sec: f64) -> str {
-    let clamped = if sec < 0.0 { 0.0 } else { sec }
+    let clamped = if !std.f64.is_finite(sec) || sec < 0.0 {
+        0.0
+    } else if sec > 1000000000.0 {
+        1000000000.0
+    } else {
+        sec
+    }
     let total = clamped.to_i64()
     let min = total / 60
     let s = total % 60
@@ -367,6 +374,30 @@ pub fn Player.ended(p: Player) -> bool {
     p.duration > 0.0 && p.position >= p.duration && !p.paused && !p.halted && p.path.len() > 0
 }
 
+pub fn Player.pause(mut p: Player) {
+    if p.path.len() > 0 && !p.halted {
+        p.paused = true
+    }
+}
+
+pub fn Player.at_queue_end(p: Player) -> bool {
+    let n = p.queue.len().to_i64()
+    if n == 0 {
+        return true
+    }
+    if p.shuffle && p.shuffle_ord.len() == p.queue.len() {
+        let pos: i64 = for i in 0..p.shuffle_ord.len() {
+            if p.shuffle_ord[i] == p.index {
+                break i.to_i64()
+            }
+        } else {
+            return true
+        }
+        return pos + 1 >= p.shuffle_ord.len().to_i64()
+    }
+    p.index + 1 >= n
+}
+
 pub fn Player.toggle(mut p: Player) {
     if p.path.len() == 0 || p.halted {
         if p.queue.len() > 0 {
@@ -420,7 +451,7 @@ pub fn Player.prev(mut p: Player) {
 }
 
 pub fn Player.seek(mut p: Player, seconds: f64) {
-    p.position = if seconds < 0.0 { 0.0 } else { seconds }
+    p.position = if !std.f64.is_finite(seconds) || seconds < 0.0 { 0.0 } else { seconds }
     p.seek_gen += 1
     p.last_tick_ns = 0
 }
@@ -467,7 +498,7 @@ pub fn Player.restore_paused(mut p: Player, move paths: Vec<str>, start_path: st
     p.replace_queue(move paths, start_path)
     p.paused = true
     p.halted = p.path.len() == 0
-    p.position = if position < 0.0 { 0.0 } else { position }
+    p.position = if !std.f64.is_finite(position) || position < 0.0 { 0.0 } else { position }
     p.volume = clamp_volume(volume)
     p.seek_gen += 1
 }
@@ -495,9 +526,7 @@ pub fn Player.play_path(mut p: Player, path: str) -> bool {
 }
 
 pub fn Player.append(mut p: Player, move paths: Vec<str>) {
-    for path in paths {
-        p.queue.push(path.clone())
-    }
+    p.queue.append_move(move paths)
     p.queue_revision += 1
     p.rebuild_shuffle()
 }
@@ -717,4 +746,49 @@ test "drop path removes the queued file" {
     assert p.snapshot().playlist_count == 2
     assert p.snapshot().path == "/music/b.mp3"
     assert p.snapshot().playlist_pos == 0
+}
+
+test "at_queue_end uses shuffle_ord position when shuffle is enabled" {
+    let p = Player.new()
+    assert p.at_queue_end()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"], "/music/c.mp3")
+    // Linearly at the last index (2 of 3).
+    assert p.at_queue_end()
+    // Enabling shuffle puts current track (index 2) at shuffle_ord[0], so NOT at end.
+    p.set_shuffle(true, 7)
+    assert p.snapshot().playlist_pos == 2
+    assert !p.at_queue_end()
+    p.next()
+    assert !p.at_queue_end()
+    p.next()
+    assert p.at_queue_end()
+}
+
+test "pause clears ended state without dropping the queue" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+    p.apply_meta(TrackMeta { duration: 10.0 })
+    p.seek(10.0)
+    assert p.ended()
+    p.pause()
+    assert !p.ended()
+    assert p.snapshot().state == "paused"
+    assert p.snapshot().playlist_count == 1
+}
+
+test "NaN and Inf do not trap quantize_duration, format_time, or seek" {
+    assert quantize_duration(std.f64.NAN) == 0.0
+    assert quantize_duration(std.f64.INFINITY) == 0.0
+    assert quantize_duration(std.f64.NEG_INFINITY) == 0.0
+    assert format_time(std.f64.NAN) == "0:00"
+    assert format_time(std.f64.INFINITY) == "0:00"
+    assert format_time(std.f64.NEG_INFINITY) == "0:00"
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+    p.seek(std.f64.NAN)
+    assert p.snapshot().position == 0.0
+    p.seek(std.f64.INFINITY)
+    assert p.snapshot().position == 0.0
+    p.append(["/music/b.mp3", "/music/c.mp3"])
+    assert p.snapshot().playlist_count == 3
 }

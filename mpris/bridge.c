@@ -19,6 +19,9 @@ static char socket_path[512];
 static char last_state[64];
 static char last_title[512];
 static char last_artist[512];
+static char last_album[512];
+static char last_path[1024];
+static char last_art[1024];
 static int last_volume = -1;
 static int last_shuffle = -1;
 static int last_repeat = -1;
@@ -168,21 +171,59 @@ static int hex_val(char c) {
 }
 
 static size_t append_utf8(char *out, size_t i, size_t out_len, unsigned int cp) {
-    if (cp < 0x80) {
+    if ((cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+        cp = 0xFFFDu;
+    }
+    if (cp < 0x80u) {
         if (i + 1 < out_len) out[i++] = (char)cp;
-    } else if (cp < 0x800) {
+    } else if (cp < 0x800u) {
         if (i + 2 < out_len) {
-            out[i++] = (char)(0xC0 | (cp >> 6));
-            out[i++] = (char)(0x80 | (cp & 0x3F));
+            out[i++] = (char)(0xC0u | (cp >> 6));
+            out[i++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp < 0x10000u) {
+        if (i + 3 < out_len) {
+            out[i++] = (char)(0xE0u | (cp >> 12));
+            out[i++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[i++] = (char)(0x80u | (cp & 0x3Fu));
         }
     } else {
-        if (i + 3 < out_len) {
-            out[i++] = (char)(0xE0 | (cp >> 12));
-            out[i++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[i++] = (char)(0x80 | (cp & 0x3F));
+        if (i + 4 < out_len) {
+            out[i++] = (char)(0xF0u | (cp >> 18));
+            out[i++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[i++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[i++] = (char)(0x80u | (cp & 0x3Fu));
         }
     }
     return i;
+}
+
+static int parse_hex4(const char *p, unsigned int *out_cp) {
+    int h0 = hex_val(p[0]);
+    int h1 = (h0 >= 0) ? hex_val(p[1]) : -1;
+    int h2 = (h1 >= 0) ? hex_val(p[2]) : -1;
+    int h3 = (h2 >= 0) ? hex_val(p[3]) : -1;
+    if (h3 < 0) return 0;
+    *out_cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+    return 1;
+}
+
+static size_t trim_incomplete_utf8(const char *s, size_t len) {
+    if (len == 0) return 0;
+    size_t back = 0;
+    while (back < len && back < 4 && (((unsigned char)s[len - 1 - back]) & 0xC0u) == 0x80u) {
+        back++;
+    }
+    if (back == len) return 0;
+    unsigned char lead = (unsigned char)s[len - 1 - back];
+    size_t need = 1;
+    if ((lead & 0x80u) == 0) need = 1;
+    else if ((lead & 0xE0u) == 0xC0u) need = 2;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4;
+    else return len - 1 - back;
+    if (back + 1 < need) return len - 1 - back;
+    return len;
 }
 
 static void json_str_field(const char *data_obj, const char *key, char *out, size_t out_len) {
@@ -204,14 +245,17 @@ static void json_str_field(const char *data_obj, const char *key, char *out, siz
                 case 'r': out[i++] = '\r'; at++; break;
                 case 't': out[i++] = '\t'; at++; break;
                 case 'u': {
-                    int h0 = hex_val(at[1]);
-                    int h1 = (h0 >= 0) ? hex_val(at[2]) : -1;
-                    int h2 = (h1 >= 0) ? hex_val(at[3]) : -1;
-                    int h3 = (h2 >= 0) ? hex_val(at[4]) : -1;
-                    if (h3 >= 0) {
-                        unsigned int cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-                        i = append_utf8(out, i, out_len, cp);
+                    unsigned int cp = 0;
+                    if (parse_hex4(at + 1, &cp)) {
                         at += 5;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && at[0] == '\\' && at[1] == 'u') {
+                            unsigned int low = 0;
+                            if (parse_hex4(at + 2, &low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                                at += 6;
+                            }
+                        }
+                        i = append_utf8(out, i, out_len, cp);
                     } else {
                         at++;
                     }
@@ -223,6 +267,7 @@ static void json_str_field(const char *data_obj, const char *key, char *out, siz
             out[i++] = *at++;
         }
     }
+    i = trim_incomplete_utf8(out, i);
     out[i] = 0;
 }
 
@@ -720,8 +765,13 @@ int main(void) {
     const char *override = getenv("EVOPLAYER_SOCKET");
     if (!override || !override[0]) override = getenv("EVOPLAYER_BLOOD_SOCKET");
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (override && override[0]) snprintf(socket_path, sizeof(socket_path), "%s", override);
-    else snprintf(socket_path, sizeof(socket_path), "%s/evoplayer.sock", runtime && runtime[0] ? runtime : "/tmp");
+    if (override && override[0]) {
+        snprintf(socket_path, sizeof(socket_path), "%s", override);
+    } else if (runtime && runtime[0]) {
+        snprintf(socket_path, sizeof(socket_path), "%s/evoplayer.sock", runtime);
+    } else {
+        snprintf(socket_path, sizeof(socket_path), "/tmp/evoplayer-%lu/evoplayer.sock", (unsigned long)geteuid());
+    }
 
     DBusError err;
     dbus_error_init(&err);
@@ -739,7 +789,7 @@ int main(void) {
     vt.message_function = handle_msg;
     dbus_connection_register_object_path(conn, OBJ_PATH, &vt, NULL);
 
-    last_state[0] = last_title[0] = last_artist[0] = 0;
+    last_state[0] = last_title[0] = last_artist[0] = last_album[0] = last_path[0] = last_art[0] = 0;
     int ticks = 0;
     for (;;) {
         if (!dbus_connection_read_write(conn, 50)) {
@@ -751,19 +801,26 @@ int main(void) {
         ticks = 0;
         char *raw = NULL;
         const char *data = load_state(&raw);
-        char state[64], title[512], artist[512];
+        char state[64], title[512], artist[512], album[512], path[1024], art[1024];
         json_str_field(data, "state", state, sizeof(state));
         json_str_field(data, "title", title, sizeof(title));
         json_str_field(data, "artist", artist, sizeof(artist));
+        json_str_field(data, "album", album, sizeof(album));
+        json_str_field(data, "path", path, sizeof(path));
+        json_str_field(data, "art", art, sizeof(art));
         int volume = (int)(json_num_field(data, "volume") + 0.5);
         int shuffle = json_bool_field(data, "shuffle");
         int repeat = json_bool_field(data, "repeat");
         if (strcmp(state, last_state) != 0 || strcmp(title, last_title) != 0 ||
-            strcmp(artist, last_artist) != 0 || volume != last_volume ||
-            shuffle != last_shuffle || repeat != last_repeat) {
+            strcmp(artist, last_artist) != 0 || strcmp(album, last_album) != 0 ||
+            strcmp(path, last_path) != 0 || strcmp(art, last_art) != 0 ||
+            volume != last_volume || shuffle != last_shuffle || repeat != last_repeat) {
             snprintf(last_state, sizeof(last_state), "%s", state);
             snprintf(last_title, sizeof(last_title), "%s", title);
             snprintf(last_artist, sizeof(last_artist), "%s", artist);
+            snprintf(last_album, sizeof(last_album), "%s", album);
+            snprintf(last_path, sizeof(last_path), "%s", path);
+            snprintf(last_art, sizeof(last_art), "%s", art);
             last_volume = volume;
             last_shuffle = shuffle;
             last_repeat = repeat;

@@ -147,16 +147,8 @@ priv fn meta_from_db_with(mut db: bsqlite.Database, path: str) -> Option<Track> 
 
 priv fn meta_from_db(db_path: str, path: str) -> Option<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db(db_path)?
-    let out = try {
-        meta_from_db_with(mut db, path)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    meta_from_db_with(mut db, path)?
 }
 
 priv struct FileTrackMeta {
@@ -460,16 +452,8 @@ pub fn search(db_path: str, mode: str, query: str) -> Vec<Track> needs { std.sys
         return []
     }
     let db = open_db(db_path)?
-    let out = try {
-        search_with(mut db, mode, query, trimmed)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    search_with(mut db, mode, query, trimmed)?
 }
 
 priv fn Track.search_json(t: Track) -> std.json.Value {
@@ -587,13 +571,19 @@ priv fn clean_path(path: str) -> str {
     out
 }
 
-priv fn safe_playlist_name(name: str) -> bool {
+pub fn safe_playlist_name(name: str) -> bool {
     let trimmed = name.trim()
     if trimmed.len() == 0 || trimmed == "." || trimmed == ".." {
         return false
     }
     if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
         return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
     }
     true
 }
@@ -666,16 +656,8 @@ priv fn query_tracks_with(mut db: bsqlite.Database, sql: str, params: [bsqlite.O
 
 priv fn query_tracks(db_path: str, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db(db_path)?
-    let out = try {
-        query_tracks_with(mut db, sql, params)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    query_tracks_with(mut db, sql, params)?
 }
 
 priv fn query_pairs_with(mut db: bsqlite.Database, sql: str) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -698,16 +680,8 @@ priv fn query_pairs_with(mut db: bsqlite.Database, sql: str) -> Vec<(str, i64)> 
 
 priv fn query_pairs(db_path: str, sql: str) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db(db_path)?
-    let out = try {
-        query_pairs_with(mut db, sql)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    query_pairs_with(mut db, sql)?
 }
 
 priv fn year_group(raw: str) -> str {
@@ -795,15 +769,8 @@ priv fn index_sort_key(name: str) -> str {
 priv fn query_index_rows(db_path: str, col: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = "SELECT path, COALESCE(art,''), trim(COALESCE($col,'')) FROM tracks WHERE trim(COALESCE($col,'')) != '' ORDER BY path"
     let db = open_db(db_path)?
-    let rows = try {
-        db.query(sql)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
     let out: Vec<(str, str, str)> = []
     for i in 0..rows.len() {
         match rows.get(i) {
@@ -1378,16 +1345,8 @@ priv fn playlist_tracks_with(mut db: bsqlite.Database, name: str) -> Vec<Track> 
 
 pub fn playlist_tracks(db_path: str, name: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db(db_path)?
-    let out = try {
-        playlist_tracks_with(mut db, name)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    playlist_tracks_with(mut db, name)?
 }
 
 priv fn query_count_with(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -1400,16 +1359,8 @@ priv fn query_count_with(mut db: bsqlite.Database, sql: str) -> i64 needs { std.
 
 priv fn query_count(db_path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db(db_path)?
-    let out = try {
-        query_count_with(mut db, sql)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    query_count_with(mut db, sql)?
 }
 
 /// Liked tracks in the SQLite cache.
@@ -1798,15 +1749,8 @@ pub fn like_toggle_deferred(db_path: str, likes_file: str, path: str) -> bool ne
         fail Missing { path: path.clone() }
     }
     let db = open_rw_existing(db_path)?
-    let res = try {
-        like_toggle_with(mut db, likes_file, path)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
+    defer bsqlite.Database.close(move db)
+    let res = like_toggle_with(mut db, likes_file, path)?
     res.0
 }
 
@@ -1815,23 +1759,14 @@ pub fn like_toggle(db_path: str, likes_file: str, path: str) -> bool needs { std
         fail Missing { path: path.clone() }
     }
     let db = open_rw_existing(db_path)?
-    let (liked, genre) = try {
-        let pair = like_toggle_with(mut db, likes_file, path)?
-        if likes_file.len() > 0 {
-            let parent = parent_dir(likes_file)
-            if parent.len() > 0 {
-                rewrite_like_lists_with(mut db, likes_file, std.path.join(parent, "playlists"), pair.1)
-            }
+    defer bsqlite.Database.close(move db)
+    let (liked, genre) = like_toggle_with(mut db, likes_file, path)?
+    if likes_file.len() > 0 {
+        let parent = parent_dir(likes_file)
+        if parent.len() > 0 {
+            rewrite_like_lists_with(mut db, likes_file, std.path.join(parent, "playlists"), genre)
         }
-        pair
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
     }
-    bsqlite.Database.close(move db)
-    let _ = genre
     liked
 }
 
@@ -2268,16 +2203,8 @@ priv fn track_tag_list_with(mut db: bsqlite.Database, path: str) -> Vec<str> nee
 
 pub fn track_tag_list(db_path: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_db(db_path)?
-    let out = try {
-        track_tag_list_with(mut db, path)?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
-    out
+    defer bsqlite.Database.close(move db)
+    track_tag_list_with(mut db, path)?
 }
 
 priv fn json_tag(data: std.json.Value, key: str) -> str {
@@ -2744,8 +2671,8 @@ pub fn probe_tags(path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Proce
     o.finish()
 }
 
-/// Writes common tags onto the audio file with ffmpeg stream copy.
-pub fn write_file_tags(path: str, tags: TrackTags) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+/// Writes common tags (and optional TAGS user frame) onto the audio file in a single ffmpeg stream copy.
+pub fn write_file_tags_all(path: str, tags: TrackTags, tags_list: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if path.len() == 0 || !(std.sys.Fs.exists(path) ?? false) {
         fail std.sys.io(std.sys.IoKind.NotFound, path)
     }
@@ -2753,30 +2680,16 @@ pub fn write_file_tags(path: str, tags: TrackTags) needs { std.sys.Fs, std.sys.P
     tmp.push(".evo-tag")
     tmp.push(file_ext(path))
     let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-c", "copy", "-map", "0"]
-    args.push("-metadata")
-    let title_pair = "title="
-    title_pair.push(tags.title)
-    args.push(title_pair)
-    args.push("-metadata")
-    let artist_pair = "artist="
-    artist_pair.push(tags.artist)
-    args.push(artist_pair)
-    args.push("-metadata")
-    let album_pair = "album="
-    album_pair.push(tags.album)
-    args.push(album_pair)
-    args.push("-metadata")
-    let year_pair = "date="
-    year_pair.push(tags.year)
-    args.push(year_pair)
-    args.push("-metadata")
-    let genre_pair = "genre="
-    genre_pair.push(tags.genre)
-    args.push(genre_pair)
-    args.push("-metadata")
-    let label_pair = "publisher="
-    label_pair.push(tags.label)
-    args.push(label_pair)
+    push_meta(mut args, "title", tags.title)
+    push_meta(mut args, "artist", tags.artist)
+    push_meta(mut args, "album", tags.album)
+    push_meta(mut args, "date", tags.year)
+    push_meta(mut args, "genre", tags.genre)
+    push_meta(mut args, "publisher", tags.label)
+    match tags_list {
+        .Some(raw) => push_meta(mut args, "TAGS", raw),
+        .None => {},
+    }
     args.push(tmp.clone())
     let wrote = try {
         proc.run("ffmpeg", args)?
@@ -2789,6 +2702,11 @@ pub fn write_file_tags(path: str, tags: TrackTags) needs { std.sys.Fs, std.sys.P
         fail std.sys.io(std.sys.IoKind.Other(1), path)
     }
     std.sys.Fs.rename(tmp, path)?
+}
+
+/// Writes common tags onto the audio file with ffmpeg stream copy.
+pub fn write_file_tags(path: str, tags: TrackTags) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    write_file_tags_all(path, tags, .None)?
 }
 
 priv fn push_meta(mut args: Vec<str>, key: str, value: str) {
@@ -2897,12 +2815,8 @@ priv fn youtube_year(title: str, upload_date: str, tagged: str) -> str {
         return year
     }
     let stamp = upload_date.trim()
-    if stamp.len() >= 4 {
-        let part = stamp[0..4].clone()
-        let digits = part.byte(0) >= '0' && part.byte(0) <= '9' && part.byte(1) >= '0' && part.byte(1) <= '9' && part.byte(2) >= '0' && part.byte(2) <= '9' && part.byte(3) >= '0' && part.byte(3) <= '9'
-        if digits {
-            return part
-        }
+    if ascii_4_digits_at(stamp, 0) {
+        return stamp[0..4].clone()
     }
     tagged.trim()
 }
@@ -3052,6 +2966,70 @@ fn exec_sql(db_path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.
     }
     let _ = res
     bsqlite.Database.close(move db)
+}
+
+/// Updates cached tag columns (and optional track_tags) immediately in SQLite without blocking on ffmpeg.
+pub fn tags_set_db_only(db_path: str, path: str, tags: TrackTags, tags_list: Option<str>) -> Track needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, Missing } {
+    if path.len() == 0 {
+        fail Missing { path: path.clone() }
+    }
+    let db = open_rw_existing(db_path)?
+    let updated = try {
+        let exists_row = meta_from_db_with(mut db, path)?
+        if exists_row is .None && !(std.sys.Fs.exists(path) ?? false) {
+            fail Missing { path: path.clone() }
+        }
+        exec_sql_with(
+            mut db,
+            "UPDATE tracks SET title=?, artist=?, album=?, year=?, genre=?, label=? WHERE path=?",
+            [
+                bsqlite.OwnedVal.text(tags.title),
+                bsqlite.OwnedVal.text(tags.artist),
+                bsqlite.OwnedVal.text(tags.album),
+                bsqlite.OwnedVal.text(tags.year),
+                bsqlite.OwnedVal.text(tags.genre),
+                bsqlite.OwnedVal.text(tags.label),
+                bsqlite.OwnedVal.text(path),
+            ],
+        )?
+        match meta_from_db_with(mut db, path)? {
+            .Some(t) => t,
+            .None => {
+                if !(std.sys.Fs.exists(path) ?? false) {
+                    fail Missing { path: path.clone() }
+                }
+                track_from_file_tags(path, "")
+            },
+        }
+    } catch {
+        err => {
+            bsqlite.Database.close(move db)
+            fail err
+        },
+    }
+    bsqlite.Database.close(move db)
+    match tags_list {
+        .Some(raw) => {
+            let _ = try { replace_track_tags(db_path, path, raw)?; true } catch { _ => false }
+        },
+        .None => {},
+    }
+    updated
+}
+
+/// Writes embedded file tags in a single ffmpeg pass and refreshes cached mtime/size in SQLite.
+pub fn write_file_tags_and_stat(db_path: str, path: str, tags: TrackTags, tags_list: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    write_file_tags_all(path, tags, tags_list)?
+    let (mtime, size) = file_stat(path)
+    exec_sql(
+        db_path,
+        "UPDATE tracks SET mtime=?, size=? WHERE path=?",
+        [
+            bsqlite.OwnedVal.Int(mtime),
+            bsqlite.OwnedVal.Int(size),
+            bsqlite.OwnedVal.text(path),
+        ],
+    )?
 }
 
 /// Writes file tags, then updates cached tag columns and refreshed mtime/size.
@@ -4644,6 +4622,36 @@ priv fn genre_folder(music_root: str, music_config: str, genre: str) -> str need
     folder_for_genre_tag(music_root, music_config, genre)
 }
 
+priv fn first_char_end(s: str) -> u64 {
+    if s.len() == 0 {
+        return 0
+    }
+    let b0 = s.byte(0)
+    let want: u64 = if b0 < 0x80u8 {
+        1
+    } else if b0 < 0xE0u8 {
+        2
+    } else if b0 < 0xF0u8 {
+        3
+    } else {
+        4
+    }
+    let end = if want > s.len() { s.len() } else { want }
+    if s.is_char_boundary(end) { end } else { s.floor_char_boundary(end) }
+}
+
+priv fn capitalize_first(s: str) -> str {
+    if s.len() == 0 {
+        return ""
+    }
+    let end = first_char_end(s)
+    let out = std.text.upper(s[0..end].clone())
+    if end < s.len() {
+        out.push(s[end..s.len()])
+    }
+    out
+}
+
 priv fn library_bucket(root: str, genre: str, name: str) -> str needs { std.sys.Fs } {
     let dir = std.path.join(root, genre)
     let entries = std.sys.Fs.list(dir) ?? []
@@ -4653,15 +4661,7 @@ priv fn library_bucket(root: str, genre: str, name: str) -> str needs { std.sys.
             return std.path.join(dir, entry.name)
         }
     }
-    let cap = if name.len() == 0 {
-        name.clone()
-    } else {
-        let first = std.text.upper(name[0..1].clone())
-        if name.len() > 1 {
-            first.push(name[1..name.len()])
-        }
-        first
-    }
+    let cap = capitalize_first(name)
     std.path.join(dir, cap)
 }
 
@@ -5008,18 +5008,15 @@ priv fn sync_liked_with(mut db: bsqlite.Database, likes_file: str) needs { std.s
     })?
 }
 
-priv fn ascii_year(part: str) -> bool {
-    if part.len() != 4 {
+priv fn ascii_4_digits_at(s: str, i: u64) -> bool {
+    if i + 4 > s.len() {
         return false
     }
-    for i in 0..4 {
-        let b = part.byte(i)
-        if b < '0' || b > '9' {
-            break false
-        }
-    } else {
-        true
-    }
+    let b0 = s.byte(i)
+    let b1 = s.byte(i + 1)
+    let b2 = s.byte(i + 2)
+    let b3 = s.byte(i + 3)
+    b0 >= '0' && b0 <= '9' && b1 >= '0' && b1 <= '9' && b2 >= '0' && b2 <= '9' && b3 >= '0' && b3 <= '9'
 }
 
 priv fn year_token(stem: str, max_year: str) -> str {
@@ -5027,8 +5024,11 @@ priv fn year_token(stem: str, max_year: str) -> str {
         if i + 4 > stem.len() {
             break ""
         }
+        if !ascii_4_digits_at(stem, i) {
+            continue
+        }
         let part = stem[i..i + 4].clone()
-        if ascii_year(part) && part >= "1985" && part <= max_year {
+        if part >= "1985" && part <= max_year {
             break part
         }
     } else {
@@ -5038,11 +5038,11 @@ priv fn year_token(stem: str, max_year: str) -> str {
 
 priv fn mix_year(year_tag: str, path: str, base: str) -> str needs { std.sys.Clock } {
     let year = year_tag.trim()
-    if year.len() >= 4 {
+    if ascii_4_digits_at(year, 0) {
         return year[0..4].clone()
     }
     let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
-    let now_year = if stamp.len() >= 4 { stamp[0..4].clone() } else { "2026" }
+    let now_year = if ascii_4_digits_at(stamp, 0) { stamp[0..4].clone() } else { "2026" }
     let max_n = (try {
         std.num.parse_i64(now_year)?
     } catch {
@@ -6073,7 +6073,7 @@ priv fn prune_playlist_stars_with(mut db: bsqlite.Database, ctx: StarPruneCtx) n
     for name in stars {
         let keep = if name == "current" {
             true
-        } else if name == "all" || name == "mixes" || is_dir(std.path.join(ctx.music_root, name)) {
+        } else if name == "all" || name == "mixes" || (safe_playlist_name(name) && is_dir(std.path.join(ctx.music_root, name))) {
             ensure_playlist_m3u_with(mut db, m3u_ctx, name)
         } else if safe_playlist_name(name) && (std.sys.Fs.exists(std.path.join(ctx.playlist_dir, "$name.m3u")) ?? false) {
             true
@@ -6112,7 +6112,7 @@ priv fn prune_playlist_stars_no_db(ctx: StarPruneCtx) needs { std.sys.Fs } {
     for name in stars {
         let keep = if name == "current" {
             true
-        } else if name == "all" || name == "mixes" || is_dir(std.path.join(ctx.music_root, name)) {
+        } else if name == "all" || name == "mixes" || (safe_playlist_name(name) && is_dir(std.path.join(ctx.music_root, name))) {
             ensure_playlist_m3u_no_db(m3u_ctx, name)
         } else if safe_playlist_name(name) && (std.sys.Fs.exists(std.path.join(ctx.playlist_dir, "$name.m3u")) ?? false) {
             true
@@ -7072,8 +7072,7 @@ pub fn ensure_thumb(cache_dir: str, art: str) -> str needs { std.sys.Fs, std.sys
     } catch {
         std.sys.IoError { kind: _, path: _ } => false,
     }
-    let tmp = dest.clone()
-    tmp.push(".tmp.jpg")
+    let tmp = unique_temp_path(dir, "thumb.jpg")
     let wrote = try {
         proc.run("ffmpeg", ["-y", "-loglevel", "error", "-i", art.clone(), "-vf", "scale=72:72:force_original_aspect_ratio=increase,crop=72:72", "-q:v", "4", tmp.clone()])?
         true
@@ -7098,7 +7097,11 @@ pub fn ensure_thumb(cache_dir: str, art: str) -> str needs { std.sys.Fs, std.sys
     } catch {
         std.sys.IoError { kind: _, path: _ } => false,
     }
-    if moved && file_ready(dest) { dest } else { "" }
+    if !moved {
+        std.sys.Fs.remove(tmp) ?? ()
+        return ""
+    }
+    if file_ready(dest) { dest } else { "" }
 }
 
 /// Existing 72px thumb for a cover, without generating a new file.
@@ -7596,15 +7599,29 @@ pub fn install_folder_art(paths: Paths, track_path: str, image_path: str, track_
     if folder_art.len() > 0 { folder_art } else { art }
 }
 
-/// Downloads a cover URL (`http://`/`https://` only), then installs it on the track.
+priv fn valid_cover_https_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("https://") || trimmed.len() <= 8 {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '@' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Downloads a cover URL (`https://` only), then installs it on the track.
 pub fn apply_art_url(paths: Paths, track_path: str, url: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let trimmed = url.trim()
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        fail std.sys.io(std.sys.IoKind.Invalid, "cover url must use http or https")
+    if !valid_cover_https_url(trimmed) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "cover url must use valid https")
     }
     std.sys.Fs.make_dir_all(art_dir(paths.cache_dir))?
     let tmp = unique_temp_path(art_dir(paths.cache_dir), "fetch.jpg")
-    let args: Vec<str> = ["-fsSL", "--proto", "=http,https", "-A", "evoplayer/1.0", "--max-time", "20"]
+    let args: Vec<str> = ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "evoplayer/1.0", "--max-time", "20"]
     if trimmed.contains("discogs.com") {
         args.push("-e")
         args.push("https://www.discogs.com/")
@@ -7774,11 +7791,7 @@ priv fn title_words(raw: str) -> str {
         if out.len() > 0 {
             out.push(" ")
         }
-        let first = std.text.upper(word[0..1].clone())
-        out.push(first)
-        if word.len() > 1 {
-            out.push(word[1..word.len()])
-        }
+        out.push(capitalize_first(word))
     }
     out
 }
@@ -9241,5 +9254,27 @@ test "user m3u playlist returns its tracks instead of empty genre list" {
         let rows = playlist_tracks_named(Paths { db: db.clone(), state_dir: state.clone(), playlist_dir: playlists.clone(), music_root: music.clone() }, "custom")?
         assert rows.len() == 1
         assert rows[0].path == track
+    }
+}
+
+test "non-ASCII inputs do not trap library_bucket, title_words, year_token, or mix_year" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-utf8")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let b1 = library_bucket(dir.path(), "dub", "éclair")
+        assert b1.ends_with("/dub/Éclair") || b1.ends_with("/dub/éclair")
+        let b2 = library_bucket(dir.path(), "dub", "日本語")
+        assert b2.ends_with("/dub/日本語")
+        let b3 = library_bucket(dir.path(), "dub", "🎵mix")
+        assert b3.ends_with("/dub/🎵mix")
+        assert title_words("dêtre_—_日本語_🎵_live").len() > 0
+        assert title_words("calibre_dub") == "Calibre Dub"
+        assert year_token("DÊTRE — 2024 Mix", "2027") == "2024"
+        assert year_token("日本語🎵", "2027") == ""
+        assert mix_year("année", "/incoming/DÊTRE — 2022.mp3", "mix.mp3") == "2022"
+        assert mix_year("🎵2024", "/incoming/plain.mp3", "日本語-2021.mp3") == "2021"
+        assert mix_year("2023-05", "/incoming/plain.mp3", "plain.mp3") == "2023"
+        assert youtube_year("DÊTRE", "年2024", "2020") == "2020"
+        assert youtube_year("DÊTRE", "20240501", "") == "2024"
     }
 }

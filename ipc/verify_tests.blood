@@ -171,3 +171,32 @@ test "property: coalesce_events keeps latest viz, state, and job frames while ig
         !batch.disconnected && batch.count == want_count && st_ok && vz_ok && jb_ok
     }
 }
+
+test "Stream.drain clears buffer and disconnects on oversized unterminated line" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move b)
+        let big = std.bytes.Bytes.with_capacity(MAX_LINE_BYTES)
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        for _ in 0..4096u64 {
+            chunk.push_byte('a')
+        }
+        loop {
+            if big.len() >= MAX_LINE_BYTES {
+                break
+            }
+            big.push_bytes(chunk.view_of())
+            continue
+        }
+        let s = Stream {
+            fd: .Some(a),
+            buf: big,
+            viz_sub: false,
+            next_id: 1,
+        }
+        let (after, batch) = Stream.drain(move s)
+        assert batch.disconnected
+        assert !Stream.is_connected(after)
+        Stream.close(move after)
+    }
+}

@@ -646,19 +646,15 @@ priv fn slice_from(s: str, start: u64) -> str {
 }
 
 priv fn is_http_url(raw: str) -> bool {
-    let s = raw.trim()
-    s.starts_with("http://") || s.starts_with("https://")
+    remote.valid_https_url(raw)
 }
 
 priv fn url_after_scheme(raw: str) -> str {
+    if !is_http_url(raw) {
+        return ""
+    }
     let s = raw.trim()
-    if s.starts_with("https://") {
-        return slice_from(s, 8)
-    }
-    if s.starts_with("http://") {
-        return slice_from(s, 7)
-    }
-    ""
+    slice_from(s, 8)
 }
 
 priv fn url_host(raw: str) -> str {
@@ -1815,7 +1811,7 @@ priv fn print_tag_diff(key: str, from: str, to: str) needs { std.sys.Stdio } {
 priv fn print_recording_mbid(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     let query = lastfm_query(args)
     let body = try {
-        proc.capture("curl", ["-fsSL", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "https://musicbrainz.org/ws/2/recording/"], 200000)?
+        proc.capture("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "--", "https://musicbrainz.org/ws/2/recording/"], 200000)?
     } catch {
         std.sys.IoError { kind: _, path: _ } => {
             std.sys.Stdio.eprintln("evoplayer: musicbrainz request failed")
@@ -1891,7 +1887,7 @@ priv fn print_config_get(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.S
         std.sys.Stdio.write_out("${config.json_view(env.music_config, env.music_root, oauth_source()).encode()}\n")?
         return 0
     }
-    let user = config.get(env.music_config, config.Key { section: "soundcloud", key: "user" }, "seb-day")
+    let user = config.get(env.music_config, config.Key { section: "soundcloud", key: "user" }, "")
     let oauth = oauth_source()
     if oauth.len() == 0 {
         oauth = "missing"
@@ -3926,7 +3922,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } 
         if cmd == "lastfm" {
             if args.len() >= 4 && args[1] == "recording-mbid" {
                 let query = lastfm_query(args)
-                let body = proc.capture("curl", ["-fsSL", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "https://musicbrainz.org/ws/2/recording/"], 200000)?
+                let body = proc.capture("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "--", "https://musicbrainz.org/ws/2/recording/"], 200000)?
                 let parsed = parse_json_opt(body) ?? std.json.Value.Null
                 let mbid = match parsed.get_view("recordings") {
                     .Some(list) => {

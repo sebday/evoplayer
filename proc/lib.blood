@@ -78,15 +78,26 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
     std.sys.IoChild.close_stdin(mut child)
     let out_buf = std.bytes.Bytes.new()
     let err_buf = std.bytes.Bytes.new()
-    loop {
-        let chunk = std.bytes.Bytes.with_capacity(8192)
-        let n = try {
-            std.sys.IoChild.read_stdout_some(mut child, mut chunk)?
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let out_err: Option<std.sys.IoError> = loop {
+        chunk.clear()
+        let step: i64 = try {
+            let n = std.sys.IoChild.read_stdout_some(mut child, mut chunk)?
+            if n == 0 { 0 } else { 1 }
         } catch {
-            std.sys.IoError { .. } => 0,
+            err => {
+                if err.kind.is_interrupted() {
+                    2
+                } else {
+                    break .Some(err)
+                }
+            },
         }
-        if n == 0 {
-            break
+        if step == 0 {
+            break .None
+        }
+        if step == 2 {
+            continue
         }
         if out_buf.len() < limit {
             let take = if out_buf.len() + chunk.len() > limit { limit - out_buf.len() } else { chunk.len() }
@@ -94,19 +105,39 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
             out_buf.push_bytes(chunk.view_span(span))
         }
     }
-    loop {
-        let chunk = std.bytes.Bytes.with_capacity(4096)
-        let n = try {
-            std.sys.IoChild.read_stderr_some(mut child, mut chunk)?
+    if out_err is .Some(err) {
+        std.sys.IoChild.abort(move child)
+        fail err
+    }
+    let err_err: Option<std.sys.IoError> = loop {
+        chunk.clear()
+        let step: i64 = try {
+            let n = std.sys.IoChild.read_stderr_some(mut child, mut chunk)?
+            if n == 0 { 0 } else { 1 }
         } catch {
-            std.sys.IoError { .. } => 0,
+            err => {
+                if err.kind.is_interrupted() {
+                    2
+                } else {
+                    break .Some(err)
+                }
+            },
         }
-        if n == 0 {
-            break
+        if step == 0 {
+            break .None
+        }
+        if step == 2 {
+            continue
         }
         if err_buf.len() < 65536 {
-            err_buf.push_bytes(chunk.view_of())
+            let take = if err_buf.len() + chunk.len() > 65536 { 65536 - err_buf.len() } else { chunk.len() }
+            let span = std.bytes.Span { off: 0, len: take.to_u32() }
+            err_buf.push_bytes(chunk.view_span(span))
         }
+    }
+    if err_err is .Some(err) {
+        std.sys.IoChild.abort(move child)
+        fail err
     }
     let status = std.sys.IoChild.wait(move child)?
     let ok = exit_ok(status)

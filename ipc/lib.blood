@@ -163,20 +163,24 @@ pub fn write_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { std.sy
 }
 
 /// Extracts one `\n`-terminated line from `buf`, leaving any trailing bytes in `buf`.
+/// Always consumes the terminated line even if UTF-8 validation fails so callers can
+/// skip a single malformed line without losing subsequent queued frames.
 pub fn take_line(mut buf: std.bytes.Bytes) -> Option<str> fails { std.Malformed } {
     let nl = std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n')
     if nl >= buf.len() {
         return .None
     }
     let span = std.bytes.Span { off: 0, len: nl.to_u32() }
-    let line = std.bytes.to_str(buf.view_span(span))?
-    let rest = std.bytes.Bytes.with_capacity(buf.len() - nl - 1)
-    if nl + 1 < buf.len() {
-        let tail = std.bytes.Span { off: (nl + 1).to_u32(), len: (buf.len() - nl - 1).to_u32() }
-        rest.push_bytes(buf.view_span(tail))
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(buf.view_span(span))?)
+    } catch {
+        std.Malformed { .. } => .None,
     }
-    buf = rest
-    .Some(line)
+    buf.consume(nl + 1)
+    match decoded {
+        .Some(line) => .Some(line),
+        .None => fail std.Malformed { at: 0 },
+    }
 }
 
 /// Reads one newline-terminated line from a blocking socket, preserving leftover bytes in `buf`.
@@ -258,6 +262,24 @@ test "take_line preserves coalesced trailing lines" {
     assert first == "{\"event\":\"state\"}"
     assert second == "{\"id\":1,\"ok\":true}"
     assert third is .None
+}
+
+test "take_line discards only a malformed UTF-8 line and keeps the next valid line" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0xffu8)
+    buf.push_byte(0xfeu8)
+    buf.push_byte('\n')
+    buf.push_str("{\"event\":\"state\"}\n")
+    let saw_bad = try {
+        let _ = take_line(mut buf)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert saw_bad
+    let next = take_line(mut buf)? ?? ""
+    assert next == "{\"event\":\"state\"}"
+    assert buf.len() == 0
 }
 
 test "drawn request ids round trip" {

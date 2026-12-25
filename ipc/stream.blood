@@ -82,13 +82,51 @@ pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
     }
 }
 
-priv fn send_req_quiet(conn: std.os.Fd, id: i64, method: str) -> bool needs { std.sys.Net } {
-    try {
-        write_line(conn, encode_request(id, method, std.json.Value.Null))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+priv fn send_line_nb(conn: std.os.Fd, line: str) -> bool needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.with_capacity(line.len() + 1)
+    tx.push_str(line)
+    tx.push_byte('\n')
+    let at: u64 = 0
+    let retries: u64 = 0
+    loop {
+        if at >= tx.len() {
+            return true
+        }
+        let step: i64 = try {
+            let n = std.sys.Net.send_from(conn, tx, at)?
+            if n == 0 { -1 } else { n.to_i64() }
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if kind.is_interrupted() {
+                    -2
+                } else {
+                    match kind {
+                        std.sys.IoKind.WouldBlock => 0,
+                        _ => -1,
+                    }
+                }
+            },
+        }
+        if step == -1 {
+            return false
+        }
+        if step == -2 {
+            continue
+        }
+        if step == 0 {
+            retries += 1
+            if retries >= 64 {
+                return false
+            }
+            continue
+        }
+        at += step.to_u64()
+        retries = 0
     }
+}
+
+priv fn send_req_quiet(conn: std.os.Fd, id: i64, method: str) -> bool needs { std.sys.Net } {
+    send_line_nb(conn, encode_request(id, method, std.json.Value.Null))
 }
 
 /// Opens a persistent non-blocking subscription socket to `path`.
@@ -178,11 +216,18 @@ pub fn Stream.drain(move s: Stream) -> (Stream, StreamBatch) needs { std.sys.Net
                     if n == 0 { -1 } else { n.to_i64() }
                 } catch {
                     std.sys.IoError { kind, path: _ } => {
-                        match kind {
-                            std.sys.IoKind.WouldBlock => 0,
-                            _ => -1,
+                        if kind.is_interrupted() {
+                            -2
+                        } else {
+                            match kind {
+                                std.sys.IoKind.WouldBlock => 0,
+                                _ => -1,
+                            }
                         }
                     },
+                }
+                if status == -2 {
+                    continue
                 }
                 if status < 0 {
                     dead = true
@@ -194,18 +239,24 @@ pub fn Stream.drain(move s: Stream) -> (Stream, StreamBatch) needs { std.sys.Net
             }
             let lines: Vec<str> = []
             loop {
-                let maybe: Option<str> = try {
-                    take_line(mut buf)?
+                let step: i64 = try {
+                    match take_line(mut buf)? {
+                        .Some(line) => {
+                            lines.push(line)
+                            1
+                        },
+                        .None => 0,
+                    }
                 } catch {
-                    std.Malformed { .. } => {
-                        buf.clear()
-                        .None
-                    },
+                    std.Malformed { .. } => 1,
                 }
-                match maybe {
-                    .Some(line) => lines.push(line),
-                    .None => break,
+                if step == 0 {
+                    break
                 }
+            }
+            if buf.len() >= MAX_LINE_BYTES {
+                buf.clear()
+                dead = true
             }
             let batch = coalesce_events(lines)
             if dead {

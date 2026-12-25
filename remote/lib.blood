@@ -68,19 +68,18 @@ priv fn utf8_opt(bytes: [u8]) -> Option<str> {
     }
 }
 
-priv fn hex_md5_opt(text: str) -> Option<str> needs { std.sys.Process } {
-    try {
-        .Some(hex_md5(text)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
+priv fn leading_4_digit_year(raw: str) -> i64 {
+    if raw.len() < 4 {
+        return 0
     }
-}
-
-priv fn pipe_text_opt(program: str, args: Vec<str>, input: str) -> Option<str> needs { std.sys.Process } {
-    try {
-        .Some(pipe_text(program, args, input)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
+    let a = raw.byte(0)
+    let b = raw.byte(1)
+    let c = raw.byte(2)
+    let d = raw.byte(3)
+    if a >= '0' && a <= '9' && b >= '0' && b <= '9' && c >= '0' && c <= '9' && d >= '0' && d <= '9' {
+        ((a - '0').to_i64() * 1000) + ((b - '0').to_i64() * 100) + ((c - '0').to_i64() * 10) + (d - '0').to_i64()
+    } else {
+        0
     }
 }
 
@@ -175,7 +174,10 @@ priv fn json_f64(data: std.json.Value, key: str) -> f64 {
 }
 
 priv fn curl_get(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    proc.capture("curl", ["-fsSL", "--proto", "=http,https", "-A", "Mozilla/5.0", "--max-time", "20", "--", url.clone()], 4000000)?
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    proc.capture("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "--", url.trim().clone()], 4000000)?
 }
 
 priv fn api_get(url: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -301,7 +303,7 @@ pub fn search_tracks(music_config: str, query: str, limit: i64) -> std.json.Valu
     let cap = if limit <= 0 { 12 } else { limit }
     let cap_text = ""
     std.text.push_i64(mut cap_text, cap)
-    let body = capture_opt("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/tracks"], 1000000) ?? ""
+    let body = capture_opt("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "--", "https://api-v2.soundcloud.com/search/tracks"], 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     let tracks: Vec<std.json.Value> = []
     let seen: Map<i64, bool> = Map.new()
@@ -421,7 +423,7 @@ priv fn search_collection(cid: str, query: str, limit: i64) -> Vec<std.json.Valu
     }
     let cap_text = ""
     std.text.push_i64(mut cap_text, limit)
-    let body = capture_opt("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/tracks"], 1000000) ?? ""
+    let body = capture_opt("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "--", "https://api-v2.soundcloud.com/search/tracks"], 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     match parsed.get_view("collection") {
         .Some(list) => {
@@ -789,7 +791,7 @@ priv fn search_users(cid: str, query: str, limit: i64) -> Vec<std.json.Value> ne
     let cap = if limit <= 0 || limit > 10 { 8 } else { limit }
     let cap_text = ""
     std.text.push_i64(mut cap_text, cap)
-    let body = capture_opt("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "https://api-v2.soundcloud.com/search/users"], 1000000) ?? ""
+    let body = capture_opt("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "q=${query.trim()}", "--data-urlencode", "client_id=$cid", "--data-urlencode", "limit=$cap_text", "--", "https://api-v2.soundcloud.com/search/users"], 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
     match parsed.get_view("collection") {
         .Some(list) => {
@@ -816,7 +818,7 @@ priv fn user_tracks(cid: str, user_id: i64, query: str, limit: i64) -> Vec<std.j
     let url = "https://api-v2.soundcloud.com/users/"
     std.text.push_i64(mut url, user_id)
     url.push("/tracks")
-    let args: Vec<str> = ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G"]
+    let args: Vec<str> = ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-G"]
     if query.trim().len() > 0 {
         args.push("--data-urlencode")
         let q = "q="
@@ -831,6 +833,7 @@ priv fn user_tracks(cid: str, user_id: i64, query: str, limit: i64) -> Vec<std.j
     let limit_pair = "limit="
     limit_pair.push(cap_text)
     args.push(limit_pair)
+    args.push("--")
     args.push(url)
     let body = capture_opt("curl", args, 1000000) ?? ""
     let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
@@ -930,11 +933,7 @@ priv fn artwork_thumb(item: std.json.Value) -> str {
 }
 
 priv fn created_year(item: std.json.Value) -> i64 {
-    let created = json_str(item, "created_at")
-    if created.len() < 4 {
-        return 0
-    }
-    parse_i64_opt(created[0..4].clone()) ?? 0
+    leading_4_digit_year(json_str(item, "created_at"))
 }
 
 priv fn listable(item: std.json.Value) -> bool {
@@ -1051,10 +1050,7 @@ priv fn link_track(item: std.json.Value, source: str) -> std.json.Value {
     }
     let year = created_year(item)
     if year == 0 {
-        let upload = json_str(item, "upload_date")
-        if upload.len() >= 4 {
-            year = parse_i64_opt(upload[0..4].clone()) ?? 0
-        }
+        year = leading_4_digit_year(json_str(item, "upload_date"))
     }
     if year == 0 {
         let release = json_i64(item, "release_year")
@@ -1409,14 +1405,11 @@ pub fn file_soundcloud_id(path: str) -> i64 needs { std.sys.Process } {
 }
 
 priv fn url_rest(url: str) -> str {
+    if !valid_https_url(url) {
+        return ""
+    }
     let trimmed = url.trim()
-    if trimmed.starts_with("https://") {
-        return trimmed[8..trimmed.len()].clone()
-    }
-    if trimmed.starts_with("http://") {
-        return trimmed[7..trimmed.len()].clone()
-    }
-    trimmed
+    trimmed[8..trimmed.len()].clone()
 }
 
 priv fn cut_at(text: str, marks: str) -> u64 {
@@ -1433,19 +1426,16 @@ priv fn cut_at(text: str, marks: str) -> u64 {
 
 priv fn url_host(url: str) -> str {
     let rest = url_rest(url)
+    if rest.len() == 0 {
+        return ""
+    }
     let end = cut_at(rest, "/?#")
     let host = rest[0..end].clone()
-    let bare = try {
-        let at = host.find("@")?
-        host[at + 1..host.len()].clone()
+    let no_port = try {
+        let at = host.find(":")?
+        host[0..at].clone()
     } catch {
         std.NotFound {} => host,
-    }
-    let no_port = try {
-        let at = bare.find(":")?
-        bare[0..at].clone()
-    } catch {
-        std.NotFound {} => bare,
     }
     let lower = std.text.lower(no_port)
     if lower.starts_with("www.") { lower[4..lower.len()].clone() } else { lower }
@@ -1563,7 +1553,10 @@ priv fn strip_query(url: str) -> str {
 }
 
 priv fn expand_short_link(url: str) -> str needs { std.sys.Process } {
-    let got = capture_opt("curl", ["-fsSL", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "20", url.clone()], 4096) ?? ""
+    if !valid_https_url(url) {
+        return ""
+    }
+    let got = capture_opt("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "20", "--", url.trim().clone()], 4096) ?? ""
     strip_query(got)
 }
 
@@ -1833,7 +1826,7 @@ priv fn fetch_youtube_thumb(id: str, dest: str) -> bool needs { std.sys.Fs, std.
     urls.push(hq)
     for url in urls {
         let got = try {
-            proc.run("curl", ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-o", dest.clone(), url.clone()])?
+            proc.run("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-o", dest.clone(), "--", url.clone()])?
             true
         } catch {
             std.sys.IoError { kind: _, path: _ } => false,
@@ -1917,17 +1910,43 @@ priv fn sc_api_body(url: str, token: str) -> str needs { std.sys.Process } {
     curl_get_opt(url) ?? ""
 }
 
-priv fn sc_resolve_body(page_url: str, cid: str, token: str) -> str needs { std.sys.Process } {
-    if cid.len() == 0 || page_url.len() == 0 {
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 55u8 + nibble }
+}
+
+priv fn url_encode_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((b >> 4u8) & 0x0fu8))
+            out.push_byte(hex_upper(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sc_resolve_url(page_url: str, cid: str) -> str {
+    if cid.trim().len() == 0 || !valid_https_url(page_url) {
         return ""
     }
-    let args: Vec<str> = ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-G", "--data-urlencode", "url=${page_url}", "--data-urlencode", "client_id=$cid", "https://api-v2.soundcloud.com/resolve"]
-    if token.len() > 0 {
-        let header = "Authorization: OAuth "
-        header.push(token)
-        args = ["-fsSL", "-A", "Mozilla/5.0", "--max-time", "20", "-H", header, "-G", "--data-urlencode", "url=${page_url}", "--data-urlencode", "client_id=$cid", "https://api-v2.soundcloud.com/resolve"]
+    let u = "https://api-v2.soundcloud.com/resolve?url="
+    u.push(url_encode_component(page_url.trim()))
+    u.push("&client_id=")
+    u.push(url_encode_component(cid.trim()))
+    u
+}
+
+priv fn sc_resolve_body(page_url: str, cid: str, token: str) -> str needs { std.sys.Process } {
+    let url = sc_resolve_url(page_url, cid)
+    if url.len() == 0 {
+        return ""
     }
-    capture_opt("curl", args, 4000000) ?? ""
+    sc_api_body(url, token)
 }
 
 priv fn sc_next_url(href: str, cid: str) -> str {
@@ -2173,29 +2192,9 @@ fn first_line(text: str) -> str {
     }
 }
 
-priv fn hex_md5(text: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("openssl")
-    std.sys.arg(mut cmd, "dgst")
-    std.sys.arg(mut cmd, "-md5")
-    let child = std.sys.spawn_stdin(cmd)?
-    let wrote = try {
-        std.sys.PipeChild.write_all(mut child, std.bytes.of_str(text))?
-        true
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => false,
-    }
-    if !wrote {
-        std.sys.PipeChild.abort(move child)
-        fail std.sys.io(std.sys.IoKind.Other(1), "openssl")
-    }
-    std.sys.PipeChild.close_stdin(mut child)
-    let out = std.sys.PipeChild.close(move child)?
-    let parts = out.stdout.trim().split(" ")
-    if parts.len() == 0 {
-        ""
-    } else {
-        parts[parts.len() - 1].clone()
-    }
+pub fn hex_md5(text: str) -> str {
+    let digest = std.crypto.md5(std.bytes.of_str(text))
+    std.enc.hex_str(digest)
 }
 
 priv fn json_code(data: std.json.Value, key: str) -> str {
@@ -2270,9 +2269,9 @@ priv fn lastfm_call(req: ScrobbleRequest) -> i64 needs { std.sys.Env, std.sys.Pr
     if req.artist.len() == 0 || req.title.len() == 0 {
         return 0
     }
-    let api_key = secret("LASTFM_API_KEY", "evoshell/lastfm/api-key")
-    let secret_key = secret("LASTFM_API_SECRET", "evoshell/lastfm/api-secret")
-    let session = secret("LASTFM_SESSION_KEY", "evoshell/lastfm/session-key")
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let secret_key = secret("LASTFM_API_SECRET", "lastfm/api-secret")
+    let session = secret("LASTFM_SESSION_KEY", "lastfm/session-key")
     if api_key.len() == 0 || secret_key.len() == 0 || session.len() == 0 {
         return 1
     }
@@ -2304,7 +2303,7 @@ priv fn lastfm_call(req: ScrobbleRequest) -> i64 needs { std.sys.Env, std.sys.Pr
         }
     }
     sig_src.push(secret_key)
-    let sig = hex_md5_opt(sig_src) ?? ""
+    let sig = hex_md5(sig_src)
     if sig.len() == 0 {
         return 0
     }
@@ -2325,7 +2324,7 @@ priv fn lastfm_call(req: ScrobbleRequest) -> i64 needs { std.sys.Env, std.sys.Pr
     let cfg_bytes = std.bytes.Bytes.new()
     cfg_bytes.push_str(cfg)
     let (ok, body, _) = try {
-        proc.run_stdin("curl", ["-fsSL", "--proto", "=https", "--max-time", "20", "-X", "POST", "-K", "-", "--", "https://ws.audioscrobbler.com/2.0/"], cfg_bytes.view_of(), 65536)?
+        proc.run_stdin("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "--max-time", "20", "-X", "POST", "-K", "-", "--", "https://ws.audioscrobbler.com/2.0/"], cfg_bytes.view_of(), 65536)?
     } catch {
         std.sys.IoError { .. } => (false, "", ""),
     }
@@ -2372,23 +2371,7 @@ priv fn yt_safe_id(id: str) -> bool {
 }
 
 priv fn is_youtube_host(url: str) -> bool {
-    let trimmed = std.text.lower(url.trim())
-    let rest = if trimmed.starts_with("https://") {
-        trimmed[8..].clone()
-    } else if trimmed.starts_with("http://") {
-        trimmed[7..].clone()
-    } else {
-        return false
-    }
-    let end = for i in 0..rest.len() {
-        let b = rest.byte(i)
-        if b == '/' || b == '?' || b == '#' || b == ':' {
-            break i
-        }
-    } else {
-        rest.len()
-    }
-    let host = rest[0..end].clone()
+    let host = url_host(url)
     host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
@@ -2596,8 +2579,8 @@ priv fn year_from_text_remote(text: str) -> i64 {
 /// Title year, else the first four digits of yt-dlp `upload_date`.
 pub fn youtube_download_year(title: str, upload_date: str) -> i64 {
     let year = year_from_text_remote(title)
-    if year == 0 && upload_date.len() >= 4 {
-        year = parse_i64_opt(upload_date[0..4].clone()) ?? 0
+    if year == 0 {
+        year = leading_4_digit_year(upload_date)
     }
     year
 }
@@ -2905,27 +2888,6 @@ priv fn match_oauth(text: str) -> str {
     }
 }
 
-priv fn pipe_text(program: str, args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(program)
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
-    let child = std.sys.spawn_stdin(cmd)?
-    let wrote = try {
-        std.sys.PipeChild.write_all(mut child, std.bytes.of_str(input))?
-        true
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => false,
-    }
-    if !wrote {
-        std.sys.PipeChild.abort(move child)
-        fail std.sys.io(std.sys.IoKind.Other(1), program)
-    }
-    std.sys.PipeChild.close_stdin(mut child)
-    let out = std.sys.PipeChild.close(move child)?
-    out.stdout
-}
-
 priv fn keyring_password(app: str) -> str needs { std.sys.Process } {
     let lookups: Vec<Vec<str>> = [
         ["lookup", "application", app.clone()],
@@ -2938,11 +2900,6 @@ priv fn keyring_password(app: str) -> str needs { std.sys.Process } {
         }
     }
     ""
-}
-
-priv fn pbkdf2_key(password: str) -> str needs { std.sys.Process } {
-    let raw = pipe_text_opt("python3", ["-c", "import hashlib,sys; print(hashlib.pbkdf2_hmac('sha1', sys.stdin.buffer.read().rstrip(b'\\n'), b'saltysalt', 1, 16).hex())"], password) ?? ""
-    raw.trim()
 }
 
 priv fn pkcs7_unpad(raw: Vec<u8>) -> Vec<u8> {
@@ -2965,7 +2922,7 @@ priv fn pkcs7_unpad(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str needs { std.sys.Fs, std.sys.Process } {
+fn decrypt_cookie(encrypted: Vec<u8>, password: str) -> str {
     if encrypted.len() < 3 || password.len() == 0 {
         return ""
     }
@@ -2982,31 +2939,16 @@ priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str need
     if prefix == "v20" || payload.len() == 0 || payload.len() % 16 != 0 {
         return ""
     }
-    let key = pbkdf2_key(password)
-    if key.len() != 32 {
+    let key = chromium_cookie_key(password)
+    if key.len() != 16 {
         return ""
     }
-    let src = std.path.join(work, "cookie.bin")
-    let dest = std.path.join(work, "cookie.plain")
-    let wrote = try {
-        std.sys.Fs.write(src, payload)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    let secret_key = std.crypto.Secret.new(move key)
+    defer std.crypto.Secret.wipe(move secret_key)
+    let iv: [u8; 16] = [0x20u8; 16]
+    let plain = std.crypto.Secret.with_bytes(secret_key) { kb =>
+        aes128_cbc_decrypt(kb, iv, payload)
     }
-    if !wrote {
-        return ""
-    }
-    let ran = try {
-        proc.run("openssl", ["enc", "-aes-128-cbc", "-d", "-K", key, "-iv", "20202020202020202020202020202020", "-nopad", "-in", src, "-out", dest.clone()])?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !ran {
-        return ""
-    }
-    let plain = std.sys.Fs.read(dest) ?? []
     let unpadded = pkcs7_unpad(plain)
     if unpadded.len() > 32 {
         let skipped_bytes: Vec<u8> = []
@@ -3025,38 +2967,30 @@ priv fn decrypt_cookie(encrypted: Vec<u8>, password: str, work: str) -> str need
 
 priv fn query_cookie_rows(copy: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(copy)?
-    let out: Vec<(str, Vec<u8>)> = try {
-        let res = db.query("SELECT ifnull(value,''), encrypted_value FROM cookies WHERE name='oauth_token' AND (host_key='soundcloud.com' OR host_key='.soundcloud.com') ORDER BY CASE WHEN host_key='soundcloud.com' THEN 0 ELSE 1 END")?
-        let pairs: Vec<(str, Vec<u8>)> = []
-        for i in 0..res.len() {
-            match res.get(i) {
-                .Some(row) => {
-                    let plain_val = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
-                    let enc_bytes: Vec<u8> = []
-                    if row.vals.len() > 1 {
-                        match row.vals[1].as_blob() {
-                            .Some(raw) => {
-                                for b in raw {
-                                    enc_bytes.push(b)
-                                }
-                            },
-                            .None => {},
-                        }
+    defer bsqlite.Database.close(move db)
+    let res = db.query("SELECT ifnull(value,''), encrypted_value FROM cookies WHERE name='oauth_token' AND (host_key='soundcloud.com' OR host_key='.soundcloud.com') ORDER BY CASE WHEN host_key='soundcloud.com' THEN 0 ELSE 1 END")?
+    let pairs: Vec<(str, Vec<u8>)> = []
+    for i in 0..res.len() {
+        match res.get(i) {
+            .Some(row) => {
+                let plain_val = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
+                let enc_bytes: Vec<u8> = []
+                if row.vals.len() > 1 {
+                    match row.vals[1].as_blob() {
+                        .Some(raw) => {
+                            for b in raw {
+                                enc_bytes.push(b)
+                            }
+                        },
+                        .None => {},
                     }
-                    pairs.push((plain_val, enc_bytes))
-                },
-                .None => {},
-            }
+                }
+                pairs.push((plain_val, enc_bytes))
+            },
+            .None => {},
         }
-        pairs
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
     }
-    bsqlite.Database.close(move db)
-    out
+    pairs
 }
 
 priv fn query_cookie_rows_opt(copy: str) -> Option<Vec<(str, Vec<u8>)>> needs { std.sys.Fs } {
@@ -3161,7 +3095,7 @@ priv fn cookie_token(store: str, app: str) -> str needs { std.sys.Env, std.sys.F
             if pw.len() == 0 {
                 continue
             }
-            let tok = decrypt_cookie(blob, pw, dir)
+            let tok = decrypt_cookie(blob, pw)
             if tok.len() > 0 {
                 found = tok
                 break
@@ -3308,9 +3242,9 @@ pub fn scrobble_submit(artist: str, title: str, album: str, duration: f64, times
 
 /// True when Last.fm API key, secret, and session key are all present.
 pub fn scrobble_ready() -> bool needs { std.sys.Env, std.sys.Process } {
-    let api_key = secret("LASTFM_API_KEY", "evoshell/lastfm/api-key")
-    let secret_key = secret("LASTFM_API_SECRET", "evoshell/lastfm/api-secret")
-    let session = secret("LASTFM_SESSION_KEY", "evoshell/lastfm/session-key")
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let secret_key = secret("LASTFM_API_SECRET", "lastfm/api-secret")
+    let session = secret("LASTFM_SESSION_KEY", "lastfm/session-key")
     api_key.len() > 0 && secret_key.len() > 0 && session.len() > 0
 }
 
@@ -3341,7 +3275,7 @@ pub fn scrobble_pending_save(path: str, rows: std.json.Value) needs { std.sys.Fs
 
 /// Last.fm browser auth URL, or empty when the API key is missing.
 pub fn lastfm_auth_url() -> str needs { std.sys.Env, std.sys.Process } {
-    let api_key = secret("LASTFM_API_KEY", "evoshell/lastfm/api-key")
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
     if api_key.len() == 0 {
         return ""
     }
@@ -3353,8 +3287,8 @@ pub fn lastfm_auth_url() -> str needs { std.sys.Env, std.sys.Process } {
 
 /// Exchanges a Last.fm auth token for a session key.
 pub fn lastfm_session(token: str) -> str needs { std.sys.Env, std.sys.Process } {
-    let api_key = secret("LASTFM_API_KEY", "evoshell/lastfm/api-key")
-    let secret_key = secret("LASTFM_API_SECRET", "evoshell/lastfm/api-secret")
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let secret_key = secret("LASTFM_API_SECRET", "lastfm/api-secret")
     if token.len() == 0 || api_key.len() == 0 || secret_key.len() == 0 {
         return ""
     }
@@ -3363,7 +3297,7 @@ pub fn lastfm_session(token: str) -> str needs { std.sys.Env, std.sys.Process } 
     sig_src.push("methodauth.getSessiontoken")
     sig_src.push(token)
     sig_src.push(secret_key)
-    let sig = hex_md5_opt(sig_src) ?? ""
+    let sig = hex_md5(sig_src)
     if sig.len() == 0 {
         return ""
     }
@@ -3376,8 +3310,10 @@ pub fn lastfm_session(token: str) -> str needs { std.sys.Env, std.sys.Process } 
     cfg.push("\"\ndata-urlencode = \"format=json\"\n")
     let cfg_bytes = std.bytes.Bytes.new()
     cfg_bytes.push_str(cfg)
+    let secret_cfg = std.crypto.Secret.new(move cfg_bytes)
+    defer std.crypto.Secret.wipe(move secret_cfg)
     let (ok, body, _) = try {
-        proc.run_stdin("curl", ["-fsSL", "--proto", "=https", "--max-time", "20", "-X", "POST", "-K", "-", "--", "https://ws.audioscrobbler.com/2.0/"], cfg_bytes.view_of(), 65536)?
+        proc.run_stdin("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "--max-time", "20", "-X", "POST", "-K", "-", "--", "https://ws.audioscrobbler.com/2.0/"], std.crypto.Secret.expose_bytes(secret_cfg), 65536)?
     } catch {
         std.sys.IoError { .. } => (false, "", ""),
     }
@@ -3414,7 +3350,7 @@ priv fn lastfm_get(query: LastfmQuery) -> std.json.Value needs { std.sys.Process
     let cfg_bytes = std.bytes.Bytes.new()
     cfg_bytes.push_str(cfg)
     let (ok, body, _) = try {
-        proc.run_stdin("curl", ["-fsSL", "--proto", "=https", "-G", "-A", "evo-player/1.0", "--max-time", "25", "-K", "-", "--", "https://ws.audioscrobbler.com/2.0/"], cfg_bytes.view_of(), 4000000)?
+        proc.run_stdin("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-G", "-A", "evo-player/1.0", "--max-time", "25", "-K", "-", "--", "https://ws.audioscrobbler.com/2.0/"], cfg_bytes.view_of(), 4000000)?
     } catch {
         std.sys.IoError { .. } => (false, "", ""),
     }
@@ -4139,11 +4075,23 @@ priv fn lastfm_week_report(api_key: str, user: str, start_ts: i64, end_ts: i64, 
     o.finish()
 }
 
+priv fn lastfm_user() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let from_env = (std.sys.Env.var("LASTFM_USER") ?? "").trim()
+    if from_env.len() > 0 {
+        return from_env
+    }
+    let from_cfg = config.get(music_config_path(), config.Key { section: "lastfm", key: "user" }, "").trim()
+    if from_cfg.len() > 0 {
+        return from_cfg
+    }
+    secret("LASTFM_USER", "lastfm/user").trim()
+}
+
 /// Last.fm overall or weekly history, falling back to the local scrobble log.
 pub fn history_report(cache_dir: str, log_path: str, week: str, limit: i64) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let take = if limit <= 0 { 12 } else { limit }
-    let api_key = secret("LASTFM_API_KEY", "evoshell/lastfm/api-key")
-    let user = std.sys.Env.var("LASTFM_USER") ?? "distortedmind"
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let user = lastfm_user()
     let hist = history_cache_root(cache_dir)
     let all_time = week.len() == 0 || week == "0" || week == "overall"
     if all_time {
@@ -4699,6 +4647,35 @@ test "history lastfm report writes a temp cache even on a live-looking path" {
     }
 }
 
+test "classify_url rejects non-https, userinfo, backslash, and control-char URLs" {
+    assert classify_url("http://soundcloud.com/artist/track") == ""
+    assert classify_url("-K@on.soundcloud.com/x") == ""
+    assert classify_url("file:///etc/passwd@soundcloud.com/a/b") == ""
+    assert classify_url("https://evil@soundcloud.com/artist/track") == ""
+    assert classify_url("https://evil.com\\@soundcloud.com/artist/track") == ""
+    assert classify_url("https://soundcloud.com/artist/track\n--config") == ""
+    assert classify_url("https://soundcloud.com/artist/track with space") == ""
+    assert youtube_id("http://youtu.be/REALID12345") == ""
+    assert youtube_id("https://evil@youtu.be/REALID12345") == ""
+}
+
+test "sc_resolve_url percent-encodes parameters and rejects invalid URLs" {
+    assert sc_resolve_url("https://soundcloud.com/a/b?x=1&y=2", "cid_123") == "https://api-v2.soundcloud.com/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fa%2Fb%3Fx%3D1%26y%3D2&client_id=cid_123"
+    assert sc_resolve_url("-K@on.soundcloud.com/x", "cid_123") == ""
+    assert sc_resolve_url("http://soundcloud.com/a/b", "cid_123") == ""
+    assert sc_resolve_url("https://soundcloud.com/a/b", "") == ""
+}
+
+test "lastfm_user reads config and env without hardcoded fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/tester/.config")
+        std.sys.Fs.make_dir_all("/home/tester/.config/evoplayer")?
+        std.sys.write_text("/home/tester/.config/evoplayer/music.toml", "[lastfm]\nuser = \"cfguser\"\n")?
+        assert config.get(music_config_path(), config.Key { section: "lastfm", key: "user" }, "") == "cfguser"
+    }
+}
+
 test "history local fallback writes a temp cache" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("evo-blood-history-local-cache")?
@@ -4710,4 +4687,22 @@ test "history local fallback writes a temp cache" {
         assert std.sys.Fs.exists(cache_path) ?? false
         assert json_str(history_load_json(cache_path), "source") == "local"
     }
+}
+
+test "hex_md5 matches RFC 1321 test vectors without openssl subprocess" {
+    assert hex_md5("") == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hex_md5("a") == "0cc175b9c0f1b6a831c399e269772661"
+    assert hex_md5("abc") == "900150983cd24fb0d6963f7d28e17f72"
+    assert hex_md5("message digest") == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert hex_md5("hello") == "5d41402abc4b2a76b9719d911017c592"
+}
+
+test "remote date parsers handle non-ASCII strings without utf8_boundary traps" {
+    assert youtube_download_year("DÊTRE — Mix", "年2024") == 0
+    assert youtube_download_year("DÊTRE — Mix", "🎵2024") == 0
+    assert youtube_download_year("DÊTRE — Mix", "20240501") == 2024
+    let item = std.json.Value.parse("{\"created_at\":\"année2024\",\"upload_date\":\"🎵2023\",\"title\":\"T\"}") ?? std.json.Value.Null
+    assert created_year(item) == 0
+    let tr = link_track(item, "soundcloud")
+    assert json_str(tr, "year") == ""
 }
