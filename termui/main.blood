@@ -88,9 +88,16 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if code == 32u32 { return .Some(Msg.Toggle) }
             if code == terminal.KEY_ENTER { return .Some(Msg.Activate) }
 
-            // List navigation
-            if code == 106u32 || code == terminal.KEY_DOWN { return .Some(Msg.StepSel { delta: 1 }) }
-            if code == 107u32 || code == terminal.KEY_UP { return .Some(Msg.StepSel { delta: -1 }) }
+            // List / Grid navigation
+            let v_step = if showing_index(s) { index_grid_cols(s.cols) } else { 1 }
+            if code == 106u32 || code == terminal.KEY_DOWN { return .Some(Msg.StepSel { delta: v_step }) }
+            if code == 107u32 || code == terminal.KEY_UP { return .Some(Msg.StepSel { delta: -v_step }) }
+            if showing_index(s) && (code == terminal.KEY_LEFT || code == 104u32) {
+                return .Some(Msg.StepSel { delta: -1 })
+            }
+            if showing_index(s) && code == terminal.KEY_RIGHT {
+                return .Some(Msg.StepSel { delta: 1 })
+            }
             if code == terminal.KEY_PAGE_DOWN {
                 let pg = if s.page_size > 1 { s.page_size } else { 10 }
                 return .Some(Msg.StepSel { delta: pg })
@@ -126,11 +133,12 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if s.help_open {
                 return .None
             }
+            let scroll_step = if showing_index(s) { index_grid_cols(s.cols) } else { 3 }
             if kind == terminal.MOUSE_SCROLL_UP {
-                return .Some(Msg.StepSel { delta: -3 })
+                return .Some(Msg.StepSel { delta: -scroll_step })
             }
             if kind == terminal.MOUSE_SCROLL_DOWN {
-                return .Some(Msg.StepSel { delta: 3 })
+                return .Some(Msg.StepSel { delta: scroll_step })
             }
             .None
         },
@@ -419,11 +427,44 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
     }
 }
 
-priv fn warm_cover_art(mut s: Model) needs { std.sys.Fs } {
+priv fn warm_visible_art(mut s: Model) needs { std.sys.Fs } {
     ensure_art(mut s, s.art.clone())
+    let vis = visible_rows(s)
+    let is_idx = showing_index(s)
+    loop (i: i64 = 0) {
+        if i >= vis {
+            break
+        }
+        let idx = s.scroll + i
+        if is_idx {
+            if idx >= 0 && idx.to_u64() < s.index_rows.len() {
+                ensure_art(mut s, s.index_rows[idx.to_u64()].thumb.clone())
+            }
+        } else if idx >= 0 && idx.to_u64() < s.tracks.len() {
+            ensure_art(mut s, s.tracks[idx.to_u64()].thumb.clone())
+        }
+        continue(i + 1)
+    }
 }
 
-priv fn place_cover_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Area) -> bool {
+    match find_art(s, path) {
+        .Some(ix) => {
+            if !s.arts[ix].failed && s.arts[ix].id != 0u32 {
+                if !s.arts[ix].sent {
+                    out.push(kitty_transmit_at(s, ix))
+                    s.arts[ix].sent = true
+                }
+                out.push(kitty_place(s.arts[ix].id, area.x, area.y, area.w, area.h))
+                return true
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if !s.kitty {
         return
     }
@@ -452,21 +493,40 @@ priv fn place_cover_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Host
     let placed_now = false
     match cover_node_rect(rt.view.decl, rt.laid) {
         .Some(area) => {
-            match find_art(s, s.art) {
-                .Some(ix) => {
-                    if !s.arts[ix].failed && s.arts[ix].id != 0u32 {
-                        if !s.arts[ix].sent {
-                            out.push(kitty_transmit_at(s, ix))
-                            s.arts[ix].sent = true
+            if push_kitty_art(mut s, mut out, s.art.clone(), area) {
+                placed_now = true
+            }
+        },
+        .None => {},
+    }
+    let vis = visible_rows(s)
+    let is_idx = showing_index(s)
+    loop (i: i64 = 0) {
+        if i >= vis {
+            break
+        }
+        let idx = s.scroll + i
+        let art_key = if is_idx { "ix_art_${idx}" } else { "tr_art_${idx}" }
+        let thumb = if is_idx {
+            if idx >= 0 && idx.to_u64() < s.index_rows.len() { s.index_rows[idx.to_u64()].thumb.clone() } else { "" }
+        } else if idx >= 0 && idx.to_u64() < s.tracks.len() {
+            s.tracks[idx.to_u64()].thumb.clone()
+        } else {
+            ""
+        }
+        if thumb.len() > 0u64 {
+            match keyed_node_rect(rt.view.decl, rt.laid, art_key) {
+                .Some(area) => {
+                    if area.h >= 2u16 {
+                        if push_kitty_art(mut s, mut out, thumb, area) {
+                            placed_now = true
                         }
-                        out.push(kitty_place(s.arts[ix].id, area.x, area.y, area.w, area.h))
-                        placed_now = true
                     }
                 },
                 .None => {},
             }
-        },
-        .None => {},
+        }
+        continue(i + 1)
     }
     out.push("\u{1b}8\u{1b}[?2026l")
     let _ = h.write(std.bytes.of_str(out).view_of())
@@ -592,7 +652,7 @@ pub fn run_tui() -> u8 needs {
         }
         refresh_counts(mut mut_state)
         load_view(mut mut_state)
-        warm_cover_art(mut mut_state)
+        warm_visible_art(mut mut_state)
 
         let config = tui.RunConfig {
             alt_screen: true,
@@ -650,7 +710,7 @@ pub fn run_tui() -> u8 needs {
             }
 
             if need_render || rt.is_dirty() {
-                warm_cover_art(mut mut_state)
+                warm_visible_art(mut mut_state)
                 sync_layout_metrics(mut mut_state, rt.cols, rt.rows)
                 let now_draw = h.now()
                 let _ = rt.render_with_canvas(
@@ -662,7 +722,7 @@ pub fn run_tui() -> u8 needs {
                 if !rt.flush(mut h) {
                     break
                 }
-                place_cover_art(mut mut_state, rt, mut h)
+                place_visible_art(mut mut_state, rt, mut h)
                 need_render = false
             }
 

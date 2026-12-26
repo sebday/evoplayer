@@ -593,6 +593,28 @@ priv fn prune_playlist_stars_opt(move db_opt: Option<bsqlite.Database>, ctx: Sta
     cur_db
 }
 
+priv fn first_playlist_art(
+    paths: Paths,
+    track_paths: Vec<str>,
+    mut folder_cache: Map<str, bool>,
+    mut thumb_cache: Map<str, str>,
+) -> (str, str) needs { std.sys.Fs } {
+    let limit = if track_paths.len() < 12u64 { track_paths.len() } else { 12u64 }
+    for i in 0u64..limit {
+        let art = resolve_art_cached(ArtLookup {
+            cache_dir: paths.cache_dir.clone(),
+            music_root: paths.music_root.clone(),
+            path: track_paths[i].clone(),
+            stored: "",
+        }, mut folder_cache)
+        if art.len() > 0u64 {
+            let thumb = resolve_thumb_cached(paths.cache_dir, art, mut thumb_cache)
+            return (art, thumb)
+        }
+    }
+    ("", "")
+}
+
 /// Playlist tiles: current, mixes, liked genres, tags, starred entities, extra m3u files.
 pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> needs { std.sys.Fs } {
     let _ = try {
@@ -609,6 +631,8 @@ pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> need
     }
     let db_opt = prune_playlist_stars_opt(open_db_opt(paths.db), prune_ctx)
     let pl_stars = load_star_set(paths.state_dir, "playlist-stars.json")
+    let folder_cache: Map<str, bool> = Map.new()
+    let thumb_cache: Map<str, str> = Map.new()
     let rows: Vec<PlaylistRow> = []
     let seen: Set<str> = Set.new()
     rows.push(PlaylistRow {
@@ -623,11 +647,15 @@ pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> need
             defer bsqlite.Database.close(move db)
             let mix_n = liked_mix_count_with(mut db)
             if mix_n > 0 {
+                let mix_paths = generated_mix_paths_with(mut db)
+                let (art, thumb) = first_playlist_art(paths, mix_paths, mut folder_cache, mut thumb_cache)
                 rows.push(PlaylistRow {
                     name: "mixes",
                     count: mix_n,
                     kind: "system",
                     starred: pl_stars.contains("mixes"),
+                    art: art,
+                    thumb: thumb,
                 })
                 let _ = seen.insert("mixes")
             }
@@ -635,11 +663,15 @@ pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> need
             for genre in genres {
                 if !reserved_playlist(genre.0) {
                     let key = std.text.lower(genre.0.trim())
+                    let g_paths = (try liked_paths_for_genre_with(mut db, genre.0)).ok() ?? []
+                    let (art, thumb) = first_playlist_art(paths, g_paths, mut folder_cache, mut thumb_cache)
                     rows.push(PlaylistRow {
                         name: genre.0.clone(),
                         count: genre.1,
                         kind: "genre",
                         starred: pl_stars.contains(key),
+                        art: art,
+                        thumb: thumb,
                     })
                     let _ = seen.insert(key)
                 }
@@ -649,11 +681,15 @@ pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> need
             for tag in tags {
                 let key = std.text.lower(tag.0.trim())
                 if seen.insert(key.clone()) {
+                    let t_paths = (try paths_for_tag_with(mut db, tag.0, liked)).ok() ?? []
+                    let (art, thumb) = first_playlist_art(paths, t_paths, mut folder_cache, mut thumb_cache)
                     rows.push(PlaylistRow {
                         name: tag.0.clone(),
                         count: tag.1,
                         kind: "tag",
                         starred: pl_stars.contains(key),
+                        art: art,
+                        thumb: thumb,
                     })
                 }
             }
@@ -674,11 +710,14 @@ pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> need
                     }
                     if entity_paths.len() > 0 {
                         let _ = seen.insert(key.clone())
+                        let (art, thumb) = first_playlist_art(paths, entity_paths, mut folder_cache, mut thumb_cache)
                         rows.push(PlaylistRow {
                             name: name.clone(),
                             count: entity_paths.len().to_i64(),
                             kind: kind.clone(),
                             starred: pl_stars.contains(key),
+                            art: art,
+                            thumb: thumb,
                         })
                     }
                 }
@@ -695,11 +734,14 @@ pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> need
                 let m3u_paths = read_m3u(std.path.join(paths.playlist_dir, entry.name))
                 if m3u_paths.len() > 0 {
                     let _ = seen.insert(key.clone())
+                    let (art, thumb) = first_playlist_art(paths, m3u_paths, mut folder_cache, mut thumb_cache)
                     rows.push(PlaylistRow {
                         name: stem,
                         count: m3u_paths.len().to_i64(),
                         kind: "user",
                         starred: pl_stars.contains(key),
+                        art: art,
+                        thumb: thumb,
                     })
                 }
             }

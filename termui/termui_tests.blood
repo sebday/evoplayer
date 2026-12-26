@@ -271,6 +271,16 @@ test "kitty escape sequence helpers emit expected commands" {
     assert(kitty_delete_id(42u32) == "\u{1b}_Ga=d,d=I,i=42,q=2\u{1b}\\")
     let tx = kitty_transmit_b64(9u32, "AQID")
     assert(tx.contains("a=t,f=100,i=9,q=2,m=0;AQID"))
+
+    // Verify rounded-corner alpha mask zeroes corners while preserving interior
+    let px: Vec<u8> = Vec.with_capacity(40u64 * 40u64 * 4u64)
+    for _ in 0u64..(40u64 * 40u64 * 4u64) {
+        px.push(255u8)
+    }
+    round_image_corners(mut px, 40u32, 40u32, 8.0)
+    assert(px[3u64] == 0u8)
+    assert(px[(39u64 * 40u64 + 39u64) * 4u64 + 3u64] == 0u8)
+    assert(px[(20u64 * 40u64 + 20u64) * 4u64 + 3u64] == 255u8)
 }
 
 test "headless render: standard 120x36 paints rounded fieldset notches, waveform, and tracks" {
@@ -286,14 +296,54 @@ test "headless render: standard 120x36 paints rounded fieldset notches, waveform
     assert(text.contains("²Playlists"))
     assert(text.contains("³Genres"))
     assert(text.contains("⁴Mixes"))
-    assert(text.contains("Now Playing"))
+    assert(text.contains("▶ Archangel"))
+    assert(text.contains("Burial  ·  Untrue  ·  2007  ·  Dubstep  ·  Hyperdub"))
     assert(text.contains("1:24"))
     assert(text.contains("3:58"))
     assert(!text.contains("1:24 / 3:58"))
     assert(text.contains("Archangel"))
     assert(text.contains("Burial"))
     assert(text.contains("Near Dark"))
-    assert(text.contains("? help"))
+    assert(text.contains("3 tracks · 2h 14m"))
+    assert(!text.contains("? help"))
+    assert(!text.contains("space play"))
+    assert(text.contains("artist"))
+    assert(text.contains("genre"))
+    assert(text.contains("year"))
+    assert(text.contains("time"))
+    assert(!text.contains("ARTIST"))
+    assert(!text.contains("GENRE"))
+
+    // Verify play and pause buttons share identical fixed odd width (3 cells) with 1-cell centered glyphs
+    assert(display_width("\u{f040a}") == 1u64)
+    assert(display_width("\u{f03e4}") == 1u64)
+    match keyed_node_rect(rt.view.decl, rt.laid, "btn_play") {
+        .Some(play_a) => assert(play_a.w == 3u16),
+        .None => assert(false),
+    }
+    let paused = make_fixture_model()
+    paused.state = PlayState.Paused
+    let (prt_p, _) = render_headless(mut paused, 120u16, 36u16)
+    match keyed_node_rect(prt_p.view.decl, prt_p.laid, "btn_play") {
+        .Some(pause_a) => assert(pause_a.w == 3u16),
+        .None => assert(false),
+    }
+
+    // Verify Track rows span full inner width edge-to-edge (between borders) with 1-col padding,
+    // 2-row height, 4x2 art slots, and start after the 1-row empty breathing space below the top border
+    match (keyed_node_rect(rt.view.decl, rt.laid, "list_panel"), keyed_node_rect(rt.view.decl, rt.laid, "tr_0"), keyed_node_rect(rt.view.decl, rt.laid, "tr_art_0")) {
+        (.Some(lp_a), .Some(row_a), .Some(art_a)) => {
+            assert(row_a.h == 2u16)
+            assert(row_a.y == lp_a.y + 2u16)
+            assert(row_a.x == lp_a.x + 1u16)
+            assert(row_a.w == lp_a.w - 2u16)
+            assert(art_a.w == 4u16)
+            assert(art_a.h == 2u16)
+            assert(art_a.x == row_a.x + 1u16)
+            assert(art_a.y == row_a.y)
+        },
+        _ => assert(false),
+    }
 
     // Verify clicking the waveform canvas maps to SeekFraction
     match find_keyed_node(rt.view.decl, "wave_canvas") {
@@ -340,8 +390,7 @@ test "headless render: compact 80x24 and tiny 48x16 and help modal render cleanl
     let s = make_fixture_model()
     let (_, compact) = render_headless(mut s, 80u16, 24u16)
     assert(compact.contains("╭"))
-    assert(compact.contains("Now Playing"))
-    assert(compact.contains("Archangel"))
+    assert(compact.contains("▶ Archangel"))
 
     let (_, tiny) = render_headless(mut s, 48u16, 16u16)
     assert(tiny.len() > 0u64)
@@ -359,4 +408,32 @@ test "headless render: compact 80x24 and tiny 48x16 and help modal render cleanl
     assert(filtered.len() == 2u64)
     assert(filtered[0u64].name == "liked")
     assert(filtered[1u64].name == "techno")
+
+    // Verify Playlists & Genres render as a multi-column artwork card grid
+    let ps = make_fixture_model()
+    ps.view = ViewTab.Playlists
+    ps.index_rows = filtered
+    ps.sel = 0
+    let (prt, ptxt) = render_headless(mut ps, 120u16, 36u16)
+    assert(ptxt.contains("liked"))
+    assert(ptxt.contains("techno"))
+    assert(ptxt.contains("2 playlists"))
+    assert(!ptxt.contains("PLAYLIST"))
+    assert(!ptxt.contains("share"))
+    match (keyed_node_rect(prt.view.decl, prt.laid, "ix_0"), keyed_node_rect(prt.view.decl, prt.laid, "ix_1"), keyed_node_rect(prt.view.decl, prt.laid, "ix_art_0")) {
+        (.Some(c0), .Some(c1), .Some(art0)) => {
+            assert(c0.y == c1.y)
+            assert(c1.x > c0.x)
+            assert(c0.h == 8u16)
+            assert(art0.w == 10u16)
+            assert(art0.h == 5u16)
+        },
+        _ => assert(false),
+    }
+
+    // Verify grid 2D keyboard navigation (left/right by 1, up/down by grid_cols)
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_RIGHT, 0u8)) == .Some(Msg.StepSel { delta: 1 }))
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_LEFT, 0u8)) == .Some(Msg.StepSel { delta: -1 }))
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_DOWN, 0u8)) == .Some(Msg.StepSel { delta: index_grid_cols(120u16) }))
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_UP, 0u8)) == .Some(Msg.StepSel { delta: -index_grid_cols(120u16) }))
 }

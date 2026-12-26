@@ -1,6 +1,6 @@
 namespace termui
 
-priv const MAX_ART_CACHE: u64 = 64u64
+priv const MAX_ART_CACHE: u64 = 128u64
 
 priv fn art_id(path: str) -> u32 {
     let h = path.hash()
@@ -59,6 +59,57 @@ priv fn push_failed_art(mut s: Model, path: str) {
     })
 }
 
+priv fn round_image_corners(mut pixels: Vec<u8>, w: u32, h: u32, radius: f64) {
+    if w == 0u32 || h == 0u32 || radius <= 0.0 {
+        return
+    }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let max_r = if wf < hf { wf * 0.5 } else { hf * 0.5 }
+    let r = if radius > max_r { max_r } else { radius }
+    let r_ceil = (r + 1.0).to_u32()
+    let wu = w.to_u64()
+
+    let y: u32 = 0u32
+    while y < h {
+        let in_top = y < r_ceil
+        let in_bot = y + r_ceil >= h
+        if !in_top && !in_bot {
+            y = if h > r_ceil { h - r_ceil } else { h }
+            continue
+        }
+        let yc = if in_top { r } else { hf - r }
+        let dy = (y.to_f64() + 0.5) - yc
+
+        let x: u32 = 0u32
+        while x < w {
+            let in_left = x < r_ceil
+            let in_right = x + r_ceil >= w
+            if !in_left && !in_right {
+                x = if w > r_ceil { w - r_ceil } else { w }
+                continue
+            }
+            let xc = if in_left { r } else { wf - r }
+            let dx = (x.to_f64() + 0.5) - xc
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            if dist > r - 0.5 {
+                let off = (y.to_u64() * wu + x.to_u64()) * 4u64 + 3u64
+                if off < pixels.len() {
+                    if dist >= r + 0.5 {
+                        pixels[off] = 0u8
+                    } else {
+                        let cov = r + 0.5 - dist
+                        let scaled = pixels[off].to_f64() * cov + 0.5
+                        pixels[off] = if scaled <= 0.0 { 0u8 } else if scaled >= 255.0 { 255u8 } else { scaled.to_i64().to_u8() }
+                    }
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
 pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
     if path.len() == 0u64 || find_art(s, path) is .Some(_) {
         return
@@ -86,6 +137,7 @@ pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
         push_failed_art(mut s, path)
         return
     }
+    round_image_corners(mut img.pixels, img.w, img.h, 6.0)
     let b64 = if s.kitty {
         let png: Option<Vec<u8>> = try {
             .Some(image.png_encode(img)?)

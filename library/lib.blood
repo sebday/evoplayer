@@ -67,6 +67,8 @@ pub struct PlaylistRow {
     pub count: i64,
     pub kind: str,
     pub starred: bool,
+    pub art: str = "",
+    pub thumb: str = "",
 }
 
 pub struct SavedPlayer {
@@ -216,6 +218,12 @@ pub fn playlist_index_json(rows: Vec<PlaylistRow>) -> std.json.Value {
         item.push("count", std.json.Value.from_i64(row.count))
         item.push("kind", std.json.Value.Str(row.kind.clone()))
         item.push("starred", std.json.Value.Bool(row.starred))
+        if row.art.len() > 0 {
+            item.push("art", std.json.Value.Str(row.art.clone()))
+        }
+        if row.thumb.len() > 0 {
+            item.push("thumb", std.json.Value.Str(row.thumb.clone()))
+        }
         items.push(item.finish())
     }
     std.json.Value.List { items: items.items }
