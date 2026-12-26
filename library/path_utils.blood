@@ -1,0 +1,774 @@
+namespace library
+
+priv const SLUG_MAP: [u32; 489] = [
+    0x00c061u32, 0x00c161u32, 0x00c261u32, 0x00c361u32, 0x00c461u32, 0x00c561u32, 0x00c763u32, 0x00c865u32, 0x00c965u32, 0x00ca65u32,
+    0x00cb65u32, 0x00cc69u32, 0x00cd69u32, 0x00ce69u32, 0x00cf69u32, 0x00d16eu32, 0x00d26fu32, 0x00d36fu32, 0x00d46fu32, 0x00d56fu32,
+    0x00d66fu32, 0x00d975u32, 0x00da75u32, 0x00db75u32, 0x00dc75u32, 0x00dd79u32, 0x00e061u32, 0x00e161u32, 0x00e261u32, 0x00e361u32,
+    0x00e461u32, 0x00e561u32, 0x00e763u32, 0x00e865u32, 0x00e965u32, 0x00ea65u32, 0x00eb65u32, 0x00ec69u32, 0x00ed69u32, 0x00ee69u32,
+    0x00ef69u32, 0x00f16eu32, 0x00f26fu32, 0x00f36fu32, 0x00f46fu32, 0x00f56fu32, 0x00f66fu32, 0x00f975u32, 0x00fa75u32, 0x00fb75u32,
+    0x00fc75u32, 0x00fd79u32, 0x00ff79u32, 0x010061u32, 0x010161u32, 0x010261u32, 0x010361u32, 0x010461u32, 0x010561u32, 0x010663u32,
+    0x010763u32, 0x010863u32, 0x010963u32, 0x010a63u32, 0x010b63u32, 0x010c63u32, 0x010d63u32, 0x010e64u32, 0x010f64u32, 0x011265u32,
+    0x011365u32, 0x011465u32, 0x011565u32, 0x011665u32, 0x011765u32, 0x011865u32, 0x011965u32, 0x011a65u32, 0x011b65u32, 0x011c67u32,
+    0x011d67u32, 0x011e67u32, 0x011f67u32, 0x012067u32, 0x012167u32, 0x012267u32, 0x012367u32, 0x012468u32, 0x012568u32, 0x012869u32,
+    0x012969u32, 0x012a69u32, 0x012b69u32, 0x012c69u32, 0x012d69u32, 0x012e69u32, 0x012f69u32, 0x013069u32, 0x01346au32, 0x01356au32,
+    0x01366bu32, 0x01376bu32, 0x01396cu32, 0x013a6cu32, 0x013b6cu32, 0x013c6cu32, 0x013d6cu32, 0x013e6cu32, 0x01436eu32, 0x01446eu32,
+    0x01456eu32, 0x01466eu32, 0x01476eu32, 0x01486eu32, 0x014c6fu32, 0x014d6fu32, 0x014e6fu32, 0x014f6fu32, 0x01506fu32, 0x01516fu32,
+    0x015472u32, 0x015572u32, 0x015672u32, 0x015772u32, 0x015872u32, 0x015972u32, 0x015a73u32, 0x015b73u32, 0x015c73u32, 0x015d73u32,
+    0x015e73u32, 0x015f73u32, 0x016073u32, 0x016173u32, 0x016274u32, 0x016374u32, 0x016474u32, 0x016574u32, 0x016875u32, 0x016975u32,
+    0x016a75u32, 0x016b75u32, 0x016c75u32, 0x016d75u32, 0x016e75u32, 0x016f75u32, 0x017075u32, 0x017175u32, 0x017275u32, 0x017375u32,
+    0x017477u32, 0x017577u32, 0x017679u32, 0x017779u32, 0x017879u32, 0x01797au32, 0x017a7au32, 0x017b7au32, 0x017c7au32, 0x017d7au32,
+    0x017e7au32, 0x01a06fu32, 0x01a16fu32, 0x01af75u32, 0x01b075u32, 0x01cd61u32, 0x01ce61u32, 0x01cf69u32, 0x01d069u32, 0x01d16fu32,
+    0x01d26fu32, 0x01d375u32, 0x01d475u32, 0x01d575u32, 0x01d675u32, 0x01d775u32, 0x01d875u32, 0x01d975u32, 0x01da75u32, 0x01db75u32,
+    0x01dc75u32, 0x01de61u32, 0x01df61u32, 0x01e061u32, 0x01e161u32, 0x01e667u32, 0x01e767u32, 0x01e86bu32, 0x01e96bu32, 0x01ea6fu32,
+    0x01eb6fu32, 0x01ec6fu32, 0x01ed6fu32, 0x01f06au32, 0x01f467u32, 0x01f567u32, 0x01f86eu32, 0x01f96eu32, 0x01fa61u32, 0x01fb61u32,
+    0x020061u32, 0x020161u32, 0x020261u32, 0x020361u32, 0x020465u32, 0x020565u32, 0x020665u32, 0x020765u32, 0x020869u32, 0x020969u32,
+    0x020a69u32, 0x020b69u32, 0x020c6fu32, 0x020d6fu32, 0x020e6fu32, 0x020f6fu32, 0x021072u32, 0x021172u32, 0x021272u32, 0x021372u32,
+    0x021475u32, 0x021575u32, 0x021675u32, 0x021775u32, 0x021873u32, 0x021973u32, 0x021a74u32, 0x021b74u32, 0x021e68u32, 0x021f68u32,
+    0x022661u32, 0x022761u32, 0x022865u32, 0x022965u32, 0x022a6fu32, 0x022b6fu32, 0x022c6fu32, 0x022d6fu32, 0x022e6fu32, 0x022f6fu32,
+    0x02306fu32, 0x02316fu32, 0x023279u32, 0x023379u32, 0x1e0061u32, 0x1e0161u32, 0x1e0262u32, 0x1e0362u32, 0x1e0462u32, 0x1e0562u32,
+    0x1e0662u32, 0x1e0762u32, 0x1e0863u32, 0x1e0963u32, 0x1e0a64u32, 0x1e0b64u32, 0x1e0c64u32, 0x1e0d64u32, 0x1e0e64u32, 0x1e0f64u32,
+    0x1e1064u32, 0x1e1164u32, 0x1e1264u32, 0x1e1364u32, 0x1e1465u32, 0x1e1565u32, 0x1e1665u32, 0x1e1765u32, 0x1e1865u32, 0x1e1965u32,
+    0x1e1a65u32, 0x1e1b65u32, 0x1e1c65u32, 0x1e1d65u32, 0x1e1e66u32, 0x1e1f66u32, 0x1e2067u32, 0x1e2167u32, 0x1e2268u32, 0x1e2368u32,
+    0x1e2468u32, 0x1e2568u32, 0x1e2668u32, 0x1e2768u32, 0x1e2868u32, 0x1e2968u32, 0x1e2a68u32, 0x1e2b68u32, 0x1e2c69u32, 0x1e2d69u32,
+    0x1e2e69u32, 0x1e2f69u32, 0x1e306bu32, 0x1e316bu32, 0x1e326bu32, 0x1e336bu32, 0x1e346bu32, 0x1e356bu32, 0x1e366cu32, 0x1e376cu32,
+    0x1e386cu32, 0x1e396cu32, 0x1e3a6cu32, 0x1e3b6cu32, 0x1e3c6cu32, 0x1e3d6cu32, 0x1e3e6du32, 0x1e3f6du32, 0x1e406du32, 0x1e416du32,
+    0x1e426du32, 0x1e436du32, 0x1e446eu32, 0x1e456eu32, 0x1e466eu32, 0x1e476eu32, 0x1e486eu32, 0x1e496eu32, 0x1e4a6eu32, 0x1e4b6eu32,
+    0x1e4c6fu32, 0x1e4d6fu32, 0x1e4e6fu32, 0x1e4f6fu32, 0x1e506fu32, 0x1e516fu32, 0x1e526fu32, 0x1e536fu32, 0x1e5470u32, 0x1e5570u32,
+    0x1e5670u32, 0x1e5770u32, 0x1e5872u32, 0x1e5972u32, 0x1e5a72u32, 0x1e5b72u32, 0x1e5c72u32, 0x1e5d72u32, 0x1e5e72u32, 0x1e5f72u32,
+    0x1e6073u32, 0x1e6173u32, 0x1e6273u32, 0x1e6373u32, 0x1e6473u32, 0x1e6573u32, 0x1e6673u32, 0x1e6773u32, 0x1e6873u32, 0x1e6973u32,
+    0x1e6a74u32, 0x1e6b74u32, 0x1e6c74u32, 0x1e6d74u32, 0x1e6e74u32, 0x1e6f74u32, 0x1e7074u32, 0x1e7174u32, 0x1e7275u32, 0x1e7375u32,
+    0x1e7475u32, 0x1e7575u32, 0x1e7675u32, 0x1e7775u32, 0x1e7875u32, 0x1e7975u32, 0x1e7a75u32, 0x1e7b75u32, 0x1e7c76u32, 0x1e7d76u32,
+    0x1e7e76u32, 0x1e7f76u32, 0x1e8077u32, 0x1e8177u32, 0x1e8277u32, 0x1e8377u32, 0x1e8477u32, 0x1e8577u32, 0x1e8677u32, 0x1e8777u32,
+    0x1e8877u32, 0x1e8977u32, 0x1e8a78u32, 0x1e8b78u32, 0x1e8c78u32, 0x1e8d78u32, 0x1e8e79u32, 0x1e8f79u32, 0x1e907au32, 0x1e917au32,
+    0x1e927au32, 0x1e937au32, 0x1e947au32, 0x1e957au32, 0x1e9668u32, 0x1e9774u32, 0x1e9877u32, 0x1e9979u32, 0x1ea061u32, 0x1ea161u32,
+    0x1ea261u32, 0x1ea361u32, 0x1ea461u32, 0x1ea561u32, 0x1ea661u32, 0x1ea761u32, 0x1ea861u32, 0x1ea961u32, 0x1eaa61u32, 0x1eab61u32,
+    0x1eac61u32, 0x1ead61u32, 0x1eae61u32, 0x1eaf61u32, 0x1eb061u32, 0x1eb161u32, 0x1eb261u32, 0x1eb361u32, 0x1eb461u32, 0x1eb561u32,
+    0x1eb661u32, 0x1eb761u32, 0x1eb865u32, 0x1eb965u32, 0x1eba65u32, 0x1ebb65u32, 0x1ebc65u32, 0x1ebd65u32, 0x1ebe65u32, 0x1ebf65u32,
+    0x1ec065u32, 0x1ec165u32, 0x1ec265u32, 0x1ec365u32, 0x1ec465u32, 0x1ec565u32, 0x1ec665u32, 0x1ec765u32, 0x1ec869u32, 0x1ec969u32,
+    0x1eca69u32, 0x1ecb69u32, 0x1ecc6fu32, 0x1ecd6fu32, 0x1ece6fu32, 0x1ecf6fu32, 0x1ed06fu32, 0x1ed16fu32, 0x1ed26fu32, 0x1ed36fu32,
+    0x1ed46fu32, 0x1ed56fu32, 0x1ed66fu32, 0x1ed76fu32, 0x1ed86fu32, 0x1ed96fu32, 0x1eda6fu32, 0x1edb6fu32, 0x1edc6fu32, 0x1edd6fu32,
+    0x1ede6fu32, 0x1edf6fu32, 0x1ee06fu32, 0x1ee16fu32, 0x1ee26fu32, 0x1ee36fu32, 0x1ee475u32, 0x1ee575u32, 0x1ee675u32, 0x1ee775u32,
+    0x1ee875u32, 0x1ee975u32, 0x1eea75u32, 0x1eeb75u32, 0x1eec75u32, 0x1eed75u32, 0x1eee75u32, 0x1eef75u32, 0x1ef075u32, 0x1ef175u32,
+    0x1ef279u32, 0x1ef379u32, 0x1ef479u32, 0x1ef579u32, 0x1ef679u32, 0x1ef779u32, 0x1ef879u32, 0x1ef979u32, 0x212a6bu32,
+]
+
+priv fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_dir(path)
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn unique_temp_path(dir: str, leaf: str) -> str needs { std.sys.Fs } {
+    let (pid, seq) = std.sys.Fs.temp_seed(leaf)
+    std.os.temp_name(dir, leaf, pid, seq)
+}
+
+priv fn strip_trailing_slash(dir: str) -> str {
+    let b: [u8] = dir
+    let end = b.len()
+    loop {
+        if end <= 1 || b[end - 1] != '/' {
+            break
+        }
+        end -= 1
+    }
+    dir[0..end].clone()
+}
+
+priv fn clean_path(path: str) -> str {
+    let abs = path.starts_with("/")
+    let parts = path.split("/")
+    let stack: Vec<str> = []
+    for seg in parts {
+        if seg.len() == 0 || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." {
+                let _ = stack.pop() ?? ""
+            } else if !abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if stack.len() == 0 {
+        return if abs { "/" } else { "" }
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    if abs {
+        out.push_byte('/')
+    }
+    for i in 0..stack.len() {
+        if i > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(stack[i])
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn parent_opt(path: str) -> Option<str> {
+    (try std.path.parent(path)).ok()
+}
+
+priv fn parent_dir(path: str) -> str {
+    parent_opt(path) ?? ""
+}
+
+priv fn basename(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    loop {
+        if i == 0 {
+            break path.clone()
+        }
+        i -= 1
+        if b[i] == '/' {
+            break path[i + 1..b.len()].clone()
+        }
+    }
+}
+
+priv fn file_ext(path: str) -> str {
+    let base = basename(path)
+    let b: [u8] = base
+    let i = b.len()
+    loop {
+        if i <= 1 {
+            break ""
+        }
+        i -= 1
+        if b[i] == '.' {
+            break base[i..b.len()].clone()
+        }
+    }
+}
+
+priv fn stem_of(path: str) -> str {
+    let base = basename(path)
+    let ext = file_ext(base)
+    if ext.len() > 0 && base.len() > ext.len() {
+        base[0..base.len() - ext.len()].clone()
+    } else {
+        base
+    }
+}
+
+priv fn under_dir(path: str, dir: str) -> bool {
+    if dir.len() == 0 || path.len() == 0 {
+        return false
+    }
+    let cpath = clean_path(path)
+    let cdir = strip_trailing_slash(clean_path(dir))
+    if cdir.len() == 0 || cpath.len() < cdir.len() {
+        return false
+    }
+    if !cpath.starts_with(cdir) {
+        return false
+    }
+    cpath.len() == cdir.len() || cdir == "/" || cpath.byte(cdir.len()) == '/'
+}
+
+priv fn rel_under(path: str, music_root: str) -> Option<str> {
+    if path.len() == 0 || music_root.len() == 0 {
+        return .None
+    }
+    let cpath = strip_trailing_slash(clean_path(path))
+    let croot = strip_trailing_slash(clean_path(music_root))
+    if croot.len() == 0 || cpath.len() <= croot.len() || !cpath.starts_with(croot) {
+        return .None
+    }
+    if croot == "/" {
+        if cpath.len() > 1 { .Some(cpath[1..cpath.len()].clone()) } else { .None }
+    } else if cpath.byte(croot.len()) == '/' && cpath.len() > croot.len() + 1 {
+        .Some(cpath[croot.len() + 1..cpath.len()].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn safe_playlist_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.len() == 0 || trimmed.starts_with(".") {
+        return false
+    }
+    if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+        return false
+    }
+    let b: [u8] = trimmed
+    for i in 0..b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn escape_like(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4)
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == '\\' || ch == '%' || ch == '_' {
+            out.push_byte('\\')
+        }
+        out.push_byte(ch)
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+/// True when `path` is a non-empty regular file.
+pub fn file_ready(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .File && info.len > 0,
+        .None => false,
+    }
+}
+
+priv fn file_stat(path: str) -> (i64, i64) needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => (info.modified.ns, info.len.to_i64()),
+        .None => (0, 0),
+    }
+}
+
+priv fn is_audio_name(name: str) -> bool {
+    let ext = std.text.lower(file_ext(name))
+    ext == ".mp3" || ext == ".flac" || ext == ".wav" || ext == ".ogg" || ext == ".m4a" || ext == ".aac" || ext == ".opus" || ext == ".aiff" || ext == ".aif" || ext == ".wma" || ext == ".ape" || ext == ".wv" || ext == ".alac" || ext == ".mka"
+}
+
+priv fn walk_audio(dir: str, move files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            files = walk_audio(path, move files)
+        } else if entry.kind is .File && is_audio_name(entry.name) {
+            files.push(path)
+        }
+    }
+    files
+}
+
+/// Audio files under `dir`, including nested folders.
+pub fn list_audio(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    walk_audio(dir, [])
+}
+
+/// Audio files directly inside `dir`.
+pub fn list_audio_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        if entry.kind is .File && is_audio_name(entry.name) {
+            out.push(std.path.join(dir, entry.name))
+        }
+    }
+    out
+}
+
+priv fn genre_from_path(music_root: str, path: str) -> str {
+    let .Some(rel) = rel_under(path, music_root) else { return "" }
+    let parts = rel.split("/")
+    if parts.len() == 0 { "" } else { parts[0].clone() }
+}
+
+priv fn genre_of(music_root: str, path: str) -> str {
+    genre_from_path(music_root, path)
+}
+
+/// Genre folder names under the music root.
+pub fn genre_choices(music_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(music_root) ?? []
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") {
+            out.push(entry.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Genre folder whose name matches `genre`, ignoring case.
+pub fn match_library_genre(music_root: str, genre: str) -> str needs { std.sys.Fs } {
+    match_genre_folder(music_root, genre)
+}
+
+priv fn match_genre_folder(music_root: str, genre: str) -> str needs { std.sys.Fs } {
+    let want = config.genre_key(genre)
+    if want.len() == 0 {
+        return ""
+    }
+    let names = genre_choices(music_root)
+    for name in names {
+        if config.genre_key(name) == want {
+            break name.clone()
+        }
+    } else {
+        ""
+    }
+}
+
+/// Library folder for a genre tag, including `[genre_aliases]` and `[genres]`.
+priv fn folder_for_genre_tag(music_root: str, music_config: str, genre: str) -> str needs { std.sys.Fs } {
+    let direct = match_genre_folder(music_root, genre)
+    if direct.len() > 0 {
+        return direct
+    }
+    if music_config.len() == 0 {
+        return ""
+    }
+    let key = config.genre_key(genre)
+    if key.len() == 0 {
+        return ""
+    }
+    let (alias_keys, alias_vals) = config.section_pairs(music_config, "genre_aliases")
+    let canon = ""
+    for i in 0..alias_keys.len() {
+        if config.genre_key(alias_keys[i]) == key {
+            canon = alias_vals[i].clone()
+            break
+        }
+    }
+    if canon.len() == 0 {
+        return ""
+    }
+    let (genre_keys, genre_vals) = config.section_pairs(music_config, "genres")
+    let folder_name = canon.clone()
+    let canon_key = config.genre_key(canon)
+    for i in 0..genre_keys.len() {
+        if config.genre_key(genre_keys[i]) == canon_key {
+            folder_name = genre_vals[i].clone()
+            break
+        }
+    }
+    match_genre_folder(music_root, folder_name)
+}
+
+/// Filename-safe artist or title fragment.
+pub fn sanitize_filename_part(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let gap = false
+    for c in raw.chars() {
+        let illegal = c == 47u32 || c == 92u32 || c == 58u32 || c == 42u32 || c == 63u32 || c == 34u32 || c == 60u32 || c == 62u32 || c == 124u32
+        let space = illegal || c == 32u32 || c == 9u32 || c == 10u32 || c == 12u32 || c == 13u32
+        if space {
+            gap = true
+        } else {
+            if gap && out.len() > 0 {
+                out.push_byte(' ')
+            }
+            gap = false
+            let _ = out.push_scalar(c)
+        }
+    }
+    ((try std.bytes.Bytes.into_str(move out)).ok() ?? "").trim()
+}
+
+priv fn slug_fold_byte(c: std.text.Char) -> u8 {
+    let lower: u32 = std.text.lower_char(c)
+    if (lower >= 97u32 && lower <= 122u32) || (lower >= 48u32 && lower <= 57u32) || lower == 36u32 {
+        return lower.to_u8()
+    }
+    if lower < 192u32 || lower > 8490u32 {
+        return 0u8
+    }
+    let lo: u64 = 0
+    let hi: u64 = SLUG_MAP.len()
+    loop {
+        if lo >= hi {
+            break 0u8
+        }
+        let mid = lo + (hi - lo) / 2
+        let entry = SLUG_MAP[mid]
+        let cp = entry >> 8
+        if cp == lower {
+            break (entry & 0xFFu32).to_u8()
+        } else if cp < lower {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+}
+
+/// Lowercase slug used for imported filenames.
+pub fn slugify(raw: str) -> str {
+    let lower = std.text.lower(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let gap = false
+    for c in lower.chars() {
+        let mapped = slug_fold_byte(c)
+        if mapped != 0u8 {
+            if gap && out.len() > 0 {
+                out.push_byte('_')
+            }
+            gap = false
+            out.push_byte(mapped)
+        } else if c < 768u32 || c > 879u32 {
+            gap = true
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn cache_slug(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.chars() {
+        if std.text.is_alphanumeric(c) || c == 38u32 || c == 95u32 || c == 45u32 {
+            let _ = out.push_scalar(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+/// Cache key used for art and waveform files.
+pub fn cache_key(music_root: str, path: str) -> str {
+    match rel_under(path, music_root) {
+        .Some(rel) => cache_slug(rel),
+        .None => cache_slug(basename(path)),
+    }
+}
+
+priv fn cache_dir_of(db_path: str) -> str {
+    parent_dir(db_path)
+}
+
+priv fn legacy_folder(name: str) -> str {
+    if name == "Drum & Bass" { "drum&bass" }
+    else if name == "Dubstep" { "dubstep" }
+    else if name == "Electronic" { "electronic" }
+    else if name == "Garage" { "garage" }
+    else if name == "Grime" { "grime" }
+    else if name == "Hiphop" { "hiphop" }
+    else if name == "House" { "house" }
+    else if name == "Trap" { "trap" }
+    else if name == "Albums" { "albums" }
+    else if name == "Mixes" { "mixes" }
+    else if name == "Soundcloud" { "soundcloud" }
+    else if name == "Vinyl" { "vinyl" }
+    else if name == "Youtube" { "youtube" }
+    else if name == "Prodigy" { "prodigy" }
+    else { "" }
+}
+
+priv fn legacy_library_rel(music_root: str, path: str) -> str {
+    let .Some(rel) = rel_under(path, music_root) else { return "" }
+    let parts = rel.split("/")
+    let out = std.bytes.Bytes.with_capacity(rel.len())
+    let changed = false
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte('/')
+        }
+        let mapped = legacy_folder(parts[i])
+        if mapped.len() > 0 {
+            out.push_str(mapped)
+            changed = true
+        } else {
+            out.push_str(parts[i])
+        }
+    }
+    if changed { (try std.bytes.Bytes.into_str(move out)).ok() ?? "" } else { "" }
+}
+
+priv fn track_in_genre_root(rel: str) -> bool {
+    let trimmed = rel.trim()
+    if trimmed.len() == 0 {
+        return false
+    }
+    let b: [u8] = trimmed
+    let slashes: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            slashes += 1
+        }
+    }
+    slashes == 1
+}
+
+priv fn legacy_cache_key(music_root: str, path: str) -> str {
+    let old = legacy_library_rel(music_root, path)
+    if old.len() == 0 { "" } else { cache_slug(old) }
+}
+
+priv fn legacy_folder_cache_key(music_root: str, path: str) -> str {
+    let old = legacy_library_rel(music_root, path)
+    if old.len() == 0 {
+        return ""
+    }
+    if track_in_genre_root(old) {
+        return cache_slug(old)
+    }
+    let dir = parent_dir(old)
+    let key_src = if dir.len() == 0 || dir == "." { old.clone() } else { dir }
+    cache_slug(key_src)
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn format_time(sec: f64) -> str {
+    let clamped = if sec < 0.0 { 0.0 } else { sec }
+    let total = clamped.to_i64()
+    let min = total / 60
+    let s = total % 60
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_i64(min)
+    out.push_byte(':')
+    if s < 10 {
+        out.push_byte('0')
+    }
+    out.push_i64(s)
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "0:00"
+}
+
+priv fn collapse_spaces(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_space = false
+    for i in 0..b.len() {
+        let ch = b[i]
+        let is_sp = ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+        if is_sp {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(ch)
+            prev_space = false
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? trimmed
+}
+
+priv fn first_char_end(s: str) -> u64 {
+    if s.len() == 0 {
+        return 0
+    }
+    let b0 = s.byte(0)
+    let want: u64 = if b0 < 0x80u8 {
+        1
+    } else if b0 < 0xE0u8 {
+        2
+    } else if b0 < 0xF0u8 {
+        3
+    } else {
+        4
+    }
+    let end = if want > s.len() { s.len() } else { want }
+    if s.is_char_boundary(end) { end } else { s.floor_char_boundary(end) }
+}
+
+priv fn capitalize_first(s: str) -> str {
+    if s.len() == 0 {
+        return ""
+    }
+    let end = first_char_end(s)
+    let out = std.text.upper(s[0..end].clone())
+    if end < s.len() {
+        out.push(s[end..s.len()])
+    }
+    out
+}
+
+priv fn title_words(raw: str) -> str {
+    let spaced = raw.replace("_", " ").replace("-", " ")
+    let parts = spaced.split(" ")
+    let out = ""
+    for part in parts {
+        let word = std.text.lower(part.trim())
+        if word.len() == 0 {
+            continue
+        }
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        out.push(capitalize_first(word))
+    }
+    out
+}
+
+priv fn ascii_4_digits_at(s: str, i: u64) -> bool {
+    let b: [u8] = s
+    if i + 4 > b.len() {
+        return false
+    }
+    b[i] >= '0' && b[i] <= '9' && b[i + 1] >= '0' && b[i + 1] <= '9' && b[i + 2] >= '0' && b[i + 2] <= '9' && b[i + 3] >= '0' && b[i + 3] <= '9'
+}
+
+priv fn year_from_text(text: str) -> i64 {
+    let b: [u8] = text
+    if b.len() < 4 {
+        return 0
+    }
+    for i in 0..(b.len() - 3) {
+        let a = b[i]
+        let c1 = b[i + 1]
+        let c2 = b[i + 2]
+        let d = b[i + 3]
+        let digits = a >= '0' && a <= '9' && c1 >= '0' && c1 <= '9' && c2 >= '0' && c2 <= '9' && d >= '0' && d <= '9'
+        if digits && ((a == '1' && c1 == '9') || (a == '2' && c1 == '0')) {
+            let year = ((a - '0').to_i64() * 1000) + ((c1 - '0').to_i64() * 100) + ((c2 - '0').to_i64() * 10) + (d - '0').to_i64()
+            if year >= 1985 && year <= 2099 {
+                return year
+            }
+        }
+    }
+    0
+}
+
+priv fn year_group(raw: str) -> str {
+    let year = year_from_text(raw)
+    if year == 0 {
+        ""
+    } else {
+        let out = ""
+        std.text.push_i64(mut out, year)
+        out
+    }
+}
+
+priv fn year_token(stem: str, max_year: str) -> str {
+    let b: [u8] = stem
+    if b.len() < 4 {
+        return ""
+    }
+    for i in 0..(b.len() - 3) {
+        if !ascii_4_digits_at(stem, i) {
+            continue
+        }
+        let part = stem[i..i + 4].clone()
+        if part >= "1985" && part <= max_year {
+            break part
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn json_tag(data: std.json.Value, key: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn load_json_file(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return std.json.Value.Null
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0 {
+        return std.json.Value.Null
+    }
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn load_str_list(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let parsed = load_json_file(path)
+    if !parsed.is_array() {
+        return out
+    }
+    for i in 0..parsed.len() {
+        match parsed.at_view(i) {
+            .Some(item) => {
+                if item.as_str() is .Some(name) {
+                    let trimmed = name.trim()
+                    if trimmed.len() > 0 {
+                        out.push(trimmed)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn save_str_list(path: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = strs_json(names).encode()
+    encoded.push("\n")
+    write_atomic_text(path, encoded)?
+}
+
+priv fn empty_json_list() -> std.json.Value {
+    let empty: Vec<std.json.Value> = []
+    std.json.Value.List { items: empty.items }
+}
+
+priv fn capture_opt(cmd: str, args: Vec<str>, max_bytes: u64) -> Option<str> needs { std.sys.Process } {
+    (try proc.capture(cmd, args, max_bytes)).ok()
+}
+
+priv fn list_file_names(dir: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    if dir.len() == 0 {
+        return out
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        if entry.kind is .File {
+            let _ = out.insert(entry.name.clone())
+        }
+    }
+    out
+}
+
+priv fn in_dir_set(dir: str, files: Set<str>, path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    if dir.len() > 0 && path.starts_with(dir) && path.len() > dir.len() + 1 && path.byte(dir.len()) == '/' {
+        let name = path[dir.len() + 1..path.len()].clone()
+        if !name.contains("/") {
+            return files.contains(name)
+        }
+    }
+    file_ready(path)
+}

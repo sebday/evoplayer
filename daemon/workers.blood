@@ -1,0 +1,555 @@
+namespace daemon
+
+priv const SLOW_WORKERS: u64 = 3u64
+priv const SLOW_QUEUE_CAP: u64 = 128u64
+priv const SLOW_WORKER_BATCH: u64 = 200u64
+priv const BG_WORKER_BATCH: u64 = 200u64
+priv const DISCOVER_CACHE_MAX: u64 = 64u64
+
+priv struct SlowReq {
+    fd: i32,
+    conn_id: u64,
+    id: i64,
+    method: str,
+    params: std.json.Value,
+}
+
+priv struct LivePlayingInfo {
+    path: str,
+    artist: str,
+    title: str,
+    album: str,
+    duration: f64,
+    playing_index: i64,
+    queue_revision: u64,
+}
+
+priv struct SlowJob {
+    fd: i32,
+    conn_id: u64,
+    id: i64,
+    method: str,
+    params: str,
+    queue_paths: Option<Vec<str>>,
+    playing: Option<LivePlayingInfo>,
+}
+
+priv struct SlowDone {
+    fd: i32,
+    conn_id: u64,
+    id: i64,
+    method: str,
+    path: str,
+    ok: bool,
+    line: str,
+}
+
+/// Background file-tag rewrite job so `library.track.tags.set` returns as soon as SQLite is updated.
+priv struct TagWriteJob {
+    db_path: str,
+    path: str,
+    tags: library.TrackTags,
+    tags_list: Option<str>,
+}
+
+/// Shared discover cache protected by a mutex across main loop and slow workers.
+priv struct DiscoverCache {
+    by_seed: std.SecureMap<str, str>,
+    by_path: std.SecureMap<str, str>,
+}
+
+priv fn discover_cache_new(key: std.crypto.SipKey) -> DiscoverCache {
+    DiscoverCache {
+        by_seed: std.SecureMap.with_key(key),
+        by_path: std.SecureMap.with_key(key),
+    }
+}
+
+priv fn discover_cache_clear(cache: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>) {
+    std.sync.Shared.with_mutex(cache) { mut c =>
+        c.by_seed.clear()
+        c.by_path.clear()
+    }
+}
+
+priv fn discover_cache_get(cache: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>, seed_path: str, seed_key: str) -> Option<str> {
+    std.sync.Shared.with_mutex(cache) { mut c =>
+        if seed_path.len() > 0u64 {
+            if c.by_path.get_view(seed_path) is .Some(mapped) {
+                if c.by_seed.get_view(mapped) is .Some(val) {
+                    return .Some(val.to_owned())
+                }
+            }
+        }
+        if seed_key.len() > 0u64 {
+            if c.by_seed.get_view(seed_key) is .Some(val) {
+                return .Some(val.to_owned())
+            }
+        }
+        .None
+    }
+}
+
+priv fn discover_cache_put(cache: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>, seed_path: str, seed_key: str, encoded: str) {
+    std.sync.Shared.with_mutex(cache) { mut c =>
+        if c.by_seed.len() >= DISCOVER_CACHE_MAX {
+            c.by_seed.clear()
+            c.by_path.clear()
+        }
+        c.by_seed.insert(seed_key.clone(), encoded.clone())
+        if seed_path.len() > 0u64 {
+            c.by_path.insert(seed_path.clone(), seed_key.clone())
+        }
+    }
+}
+
+/// Background maintenance tasks offloaded from the playback poll loop.
+priv enum BgJob {
+    Warm { paths: library.Paths, path: str },
+    CheckScan { db_path: str, cache_dir: str, music_root: str, bootstrap: bool },
+    ScrobbleCheckReady,
+    ScrobbleNowPlaying { state_dir: str, track: ScrobbleTrack },
+    ScrobbleSubmit { state_dir: str, track: ScrobbleTrack, started_at: i64 },
+}
+
+priv enum BgDone {
+    Warmed { path: str, built_art: bool, thumb: str },
+    ScanChecked { need_scan: bool, dirty_art: bool, bootstrap: bool },
+    ScrobbleReady { ready: bool },
+}
+
+priv fn slow_read(method: str, params: std.json.Value) -> bool {
+    if method == "library.playlist.tracks" {
+        let name = param_str(params, "name")
+        let limit = param_i64(params, "limit", 50)
+        return name != "current" || limit > 200
+    }
+    method == "library.entity"
+        || method == "library.track.search"
+        || method == "library.index"
+        || method == "library.playlist.list"
+        || method == "library.incoming.list"
+        || method == "library.incoming.set_folder"
+        || method == "library.track.art.set"
+        || method == "library.track.art.clear"
+        || method == "library.track.delete"
+        || method == "library.track.tags.set"
+        || method == "library.track.tags.set_field"
+        || method == "library.track.tags.set_many"
+        || method == "library.track.tags.set_album"
+        || method == "discover.list"
+        || method == "discover.dismiss"
+        || method == "scrobble.now_playing"
+        || method == "scrobble.submit"
+}
+
+priv fn slow_needs_queue(method: str, params: std.json.Value) -> bool {
+    method == "library.playlist.list"
+        || (method == "library.playlist.tracks" && param_str(params, "name") == "current")
+}
+
+priv fn slow_needs_playing(method: str, params: std.json.Value) -> bool {
+    method == "discover.list"
+        || method == "scrobble.now_playing"
+        || method == "scrobble.submit"
+        || (method == "library.playlist.tracks" && param_str(params, "name") == "current")
+}
+
+priv fn build_slow_job(s: Server, move req: SlowReq) -> SlowJob needs { std.sys.Fs } {
+    let queue_paths: Option<Vec<str>> = if slow_needs_queue(req.method, req.params) {
+        .Some(current_queue_paths(s))
+    } else {
+        .None
+    }
+    let playing: Option<LivePlayingInfo> = if slow_needs_playing(req.method, req.params) {
+        let snap = s.player.snapshot()
+        .Some(LivePlayingInfo {
+            path: snap.path,
+            artist: snap.artist,
+            title: snap.title,
+            album: snap.album,
+            duration: snap.duration,
+            playing_index: snap.playlist_pos,
+            queue_revision: snap.queue_revision,
+        })
+    } else {
+        .None
+    }
+    SlowJob {
+        fd: req.fd,
+        conn_id: req.conn_id,
+        id: req.id,
+        method: req.method,
+        params: req.params.encode(),
+        queue_paths: queue_paths,
+        playing: playing,
+    }
+}
+
+/// Re-reads the latest committed tags from SQLite right before writing embedded file tags
+/// so concurrent slow workers can never overwrite newer tags with older queued values.
+priv fn resolve_latest_tag_job(job: TagWriteJob) -> (library.TrackTags, Option<str>) needs { std.sys.Fs } {
+    let latest_tags = match meta_lookup(job.db_path, job.path) {
+        .Found(track) => library.TrackTags {
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            year: track.year,
+            genre: track.genre,
+            label: track.label,
+        },
+        .Missing | .Failed => job.tags.clone(),
+    }
+    let latest_list: Option<str> = match job.tags_list {
+        .Some(_) => {
+            let (joined, _) = library.shared_tags(job.db_path, [job.path.clone()])
+            .Some(joined)
+        },
+        .None => .None,
+    }
+    (latest_tags, latest_list)
+}
+
+/// Serialized background worker that writes embedded audio file tags via a single ffmpeg pass.
+priv fn tag_writer(env_vars: std.sys.EnvMap, jobs: std.sync.Channel<TagWriteJob>) needs { std.sys.Fs, std.sys.Process, std.Log } {
+    provide { std.sys.Env.Fixed(move env_vars.clone()) } {
+        loop {
+            let next: Option<TagWriteJob> = try {
+                .Some(jobs.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None,
+            }
+            let .Some(job) = move next else { break }
+            let (latest_tags, latest_list) = resolve_latest_tag_job(job)
+            try {
+                library.write_file_tags_and_stat(job.db_path, job.path, latest_tags, latest_list)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let err_msg = "$kind"
+                    std.Log.warn("tag file write failed", [
+                        std.log.Field.Str("path", path),
+                        std.log.Field.Str("error", err_msg),
+                    ])
+                },
+                db_err => {
+                    let err_msg = "$db_err"
+                    std.Log.warn("tag stat db update failed", [
+                        std.log.Field.Str("path", job.path),
+                        std.log.Field.Str("error", err_msg),
+                    ])
+                },
+            }
+        }
+    }
+}
+
+priv fn slow_handle_async(
+    env: paths.Env,
+    move job: SlowJob,
+    move params: std.json.Value,
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let s = server_from_env(env)
+    s.live_queue_override = job.queue_paths
+    s.live_playing_override = job.playing
+    if job.method == "library.track.tags.set" {
+        let path = param_str(params, "path")
+        let before_genre = track_genre(s, path)
+        let tags = track_tags_from_params(params)
+        let tags_raw = param_str(params, "tags")
+        let tags_opt: Option<str> = if params.get_view("tags") is .Some(_) { .Some(tags_raw) } else { .None }
+        return match tags_set_db_only_lookup(s.library_db, path, tags, tags_opt) {
+            .Found(track) => {
+                let names: Vec<str> = [before_genre, track.genre.clone()]
+                library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+                let _ = tag_tx.send(TagWriteJob {
+                    db_path: s.library_db.clone(),
+                    path: path,
+                    tags: tags,
+                    tags_list: tags_opt,
+                })
+                ipc.Outcome.ok(server_filled_track(s, move track).to_json())
+            },
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "tag update failed"),
+        }
+    }
+    if job.method == "discover.dismiss" {
+        let outcome = handle_discover(mut s, job.method, params)
+        if outcome.ok {
+            discover_cache_clear(shared_discover)
+        }
+        return outcome
+    }
+    if job.method == "discover.list" && param_paths(params).len() == 0u64 {
+        let path = param_str(params, "path")
+        let cur_track = current_scrobble_track(s)
+        let seed_path = if path.len() > 0u64 { path } else { cur_track.path.clone() }
+        let req_id = param_i64(params, "id", 0)
+        let seed_key = if req_id != 0 {
+            let k = ""
+            std.text.push_i64(mut k, req_id)
+            k
+        } else {
+            ""
+        }
+        if discover_cache_get(shared_discover, seed_path, seed_key) is .Some(cached_str) {
+            let parsed = std.json.Value.parse(cached_str) ?? std.json.Value.Null
+            if !parsed.is_null() {
+                return ipc.Outcome.ok(parsed)
+            }
+        }
+        let outcome = handle_discover(mut s, job.method, params)
+        if outcome.ok {
+            let out_seed_key = match outcome.data.get_view("seed_id") {
+                .Some(v) => {
+                    let sid = v.as_i64() ?? req_id
+                    if sid != 0 {
+                        let k = ""
+                        std.text.push_i64(mut k, sid)
+                        k
+                    } else {
+                        seed_key
+                    }
+                },
+                .None => seed_key,
+            }
+            if out_seed_key.len() > 0u64 || seed_path.len() > 0u64 {
+                let final_key = if out_seed_key.len() > 0u64 { out_seed_key } else { seed_path.clone() }
+                discover_cache_put(shared_discover, seed_path, final_key, outcome.data.encode())
+            }
+        }
+        return outcome
+    }
+    handle(mut s, ipc.Request { id: 1, method: job.method.clone(), params: params })
+}
+
+priv fn run_slow_job_async(
+    env: paths.Env,
+    move job: SlowJob,
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+) -> SlowDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let params = std.json.Value.parse(job.params) ?? std.json.Value.Null
+    let fd = job.fd
+    let conn_id = job.conn_id
+    let id = job.id
+    let method = job.method.clone()
+    let path = param_str(params, "path")
+    let outcome = slow_handle_async(env, move job, move params, tag_tx, shared_discover)
+    let ok = outcome.ok
+    let line = ipc.encode_outcome(id, outcome)
+    SlowDone {
+        fd: fd,
+        conn_id: conn_id,
+        id: id,
+        method: method,
+        path: path,
+        ok: ok,
+        line: line,
+    }
+}
+
+/// Processes up to `SLOW_WORKER_BATCH` jobs and returns `true` to recycle (or `false` on channel close),
+/// reclaiming cross-thread slab allocations periodically (mitigating anomalyco/blood#6255 & #2670).
+priv fn slow_worker_batch(
+    env: paths.Env,
+    env_vars: std.sys.EnvMap,
+    jobs: std.sync.Channel<SlowJob>,
+    done: std.sync.Channel<SlowDone>,
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+    waker: view std.sys.Waker,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Env.Fixed(move env_vars.clone()) } {
+        let processed: u64 = 0u64
+        loop {
+            if processed >= SLOW_WORKER_BATCH {
+                return true
+            }
+            let next: Option<SlowJob> = try {
+                .Some(jobs.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None,
+            }
+            let .Some(job) = move next else { return false }
+            let reply = run_slow_job_async(env, move job, tag_tx, shared_discover)
+            let _ = done.send(move reply)
+            std.sys.Waker.wake(waker)
+            processed += 1u64
+        }
+    }
+}
+
+priv fn slow_worker_supervisor(
+    env: paths.Env,
+    env_vars: std.sys.EnvMap,
+    jobs: std.sync.Channel<SlowJob>,
+    done: std.sync.Channel<SlowDone>,
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+    waker: view std.sys.Waker,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let more = scope {
+            let t = fork { slow_worker_batch(env, env_vars, jobs, done, tag_tx, shared_discover, waker) }
+            std.tasks.Task.join_ok(move t)
+        }
+        if !more {
+            break
+        }
+    }
+}
+
+priv fn has_dirty_art(cache_dir: str) -> bool needs { std.sys.Fs } {
+    if cache_dir.len() == 0u64 {
+        return false
+    }
+    let dirty_path = std.path.join(std.path.join(cache_dir, "art"), "art-dirty.json")
+    let text = (std.sys.Fs.read_text(dirty_path) ?? "").trim()
+    text.len() > 2u64 && text != "{}" && text != "[]"
+}
+
+/// Background maintenance worker handling art warming, scan checks, and Last.fm scrobbling
+/// completely off the playback poll loop. Recycled every `BG_WORKER_BATCH` jobs.
+priv fn bg_worker_batch(
+    env_vars: std.sys.EnvMap,
+    jobs: std.sync.Channel<BgJob>,
+    done: std.sync.Channel<BgDone>,
+    waker: view std.sys.Waker,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Env.Fixed(move env_vars.clone()) } {
+        let processed: u64 = 0u64
+        let last_flush_at: i64 = 0
+        loop {
+            if processed >= BG_WORKER_BATCH {
+                return true
+            }
+            let next: Option<BgJob> = try {
+                .Some(jobs.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None,
+            }
+            let .Some(job) = move next else { return false }
+            match move job {
+                .Warm { paths, path } => {
+                    let had_art = match meta_lookup(paths.db, path) {
+                        .Found(track) => {
+                            let filled = library.fill_assets(move track, paths.cache_dir, paths.music_root)
+                            filled.art.len() > 0u64 && library.file_ready(filled.art)
+                        },
+                        .Missing | .Failed => false,
+                    }
+                    let art = library.ensure_art(paths, path)
+                    let thumb = if art.len() > 0u64 { library.ensure_thumb(paths.cache_dir, art) } else { "" }
+                    let built = !had_art && art.len() > 0u64
+                    let _ = done.send(BgDone.Warmed { path: path, built_art: built, thumb: thumb })
+                    std.sys.Waker.wake(waker)
+                },
+                .CheckScan { db_path, cache_dir, music_root, bootstrap } => {
+                    let dirty_art = if !bootstrap { has_dirty_art(cache_dir) } else { false }
+                    let need_scan = if bootstrap {
+                        library.needs_bootstrap(db_path, music_root)
+                    } else {
+                        library.needs_scan(db_path, music_root)
+                    }
+                    let _ = done.send(BgDone.ScanChecked { need_scan: need_scan, dirty_art: dirty_art, bootstrap: bootstrap })
+                    std.sys.Waker.wake(waker)
+                },
+                .ScrobbleCheckReady => {
+                    let ready = remote.scrobble_ready()
+                    let _ = done.send(BgDone.ScrobbleReady { ready: ready })
+                    std.sys.Waker.wake(waker)
+                },
+                .ScrobbleNowPlaying { state_dir, track } => {
+                    if remote.scrobble_now_playing(track.artist, track.title, track.album, track.duration) {
+                        library.record_scrobble(
+                            std.path.join(state_dir, "scrobble.jsonl"),
+                            "nowplaying",
+                            library.ScrobbleTrack { path: track.path, artist: track.artist, title: track.title, album: track.album },
+                            0,
+                        )
+                    }
+                },
+                .ScrobbleSubmit { state_dir, track, started_at } => {
+                    let code = remote.scrobble_submit(track.artist, track.title, track.album, track.duration, started_at)
+                    if code == 1 {
+                        library.record_scrobble(
+                            std.path.join(state_dir, "scrobble.jsonl"),
+                            "submit",
+                            library.ScrobbleTrack { path: track.path, artist: track.artist, title: track.title, album: track.album },
+                            started_at,
+                        )
+                        last_flush_at = flush_pending_scrobbles_in(state_dir, last_flush_at)
+                    } else if code == 0 {
+                        queue_pending_scrobble_in(state_dir, track, started_at)
+                    }
+                },
+            }
+            processed += 1u64
+        }
+    }
+}
+
+priv fn bg_worker_supervisor(
+    env_vars: std.sys.EnvMap,
+    jobs: std.sync.Channel<BgJob>,
+    done: std.sync.Channel<BgDone>,
+    waker: view std.sys.Waker,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let more = scope {
+            let t = fork { bg_worker_batch(env_vars, jobs, done, waker) }
+            std.tasks.Task.join_ok(move t)
+        }
+        if !more {
+            break
+        }
+    }
+}
+
+priv fn slow_unavailable(req: SlowReq) -> SlowDone {
+    let outcome = ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "slow worker unavailable")
+    SlowDone {
+        fd: req.fd,
+        conn_id: req.conn_id,
+        id: req.id,
+        method: req.method.clone(),
+        path: param_str(req.params, "path"),
+        ok: false,
+        line: ipc.encode_outcome(req.id, outcome),
+    }
+}
+
+priv fn slow_refresh(mut s: Server, method: str, path: str, ok: bool) needs { std.sys.Fs } {
+    if !ok {
+        return
+    }
+    if method == "library.track.delete" {
+        if path.len() > 0u64 {
+            s.player.drop_path(path)
+        }
+        server_enrich(mut s)
+        persist_blood(mut s)
+        broadcast_state(mut s)
+        return
+    }
+    if method == "library.like.toggle" || method.starts_with("library.track.tags.") || method == "library.track.art.set" || method == "library.track.art.clear" {
+        let playing = s.player.path_view()
+        if playing.len() > 0u64 && (path.len() == 0u64 || playing == path) {
+            server_enrich(mut s)
+            broadcast_state(mut s)
+        }
+    }
+}
+
+priv fn reply_slow(mut s: Server, done: SlowDone) needs { std.sys.Fs } {
+    if done.id == 0 {
+        return
+    }
+    slow_refresh(mut s, done.method, done.path, done.ok)
+    if find_conn_by_id(s.conns, done.fd, done.conn_id) is .Some(ci) {
+        let _ = push_line_bounded(mut s.conns[ci].outbox, done.line)
+    }
+}

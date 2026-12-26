@@ -1,0 +1,269 @@
+namespace player
+
+priv fn say_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_opt(raw: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_json_opt(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn read_json_file_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    match text {
+        .Some(raw) => parse_json_opt(raw),
+        .None => .None,
+    }
+}
+
+priv fn parent_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn capture_opt(program: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(proc.capture(program, args, limit)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn json_str_list(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for s in items {
+        vals.push(std.json.Value.Str(s.clone()))
+    }
+    std.json.Value.List { items: vals.items }
+}
+
+priv fn json_str(data: std.json.Value, key: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_str_or(data: std.json.Value, key: str, fallback: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn json_i64(data: std.json.Value, key: str, fallback: i64) -> i64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_f64(data: std.json.Value, key: str, fallback: f64) -> f64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_f64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_bool(data: std.json.Value, key: str, fallback: bool) -> bool {
+    match data.get_view(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn lib_paths(env: paths.Env) -> library.Paths {
+    library.Paths {
+        db: env.library_db.clone(),
+        cache_dir: env.cache_dir.clone(),
+        music_root: env.music_root.clone(),
+        state_dir: env.state_dir.clone(),
+        playlist_dir: env.playlist_dir.clone(),
+        likes_file: env.likes_file.clone(),
+        incoming_dir: env.incoming_dir.clone(),
+        music_config: env.music_config.clone(),
+    }
+}
+
+priv fn ensure_dirs(env: paths.Env) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(env.state_dir)?
+    std.sys.Fs.make_dir_all(env.cache_dir)?
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for arg in args {
+        if arg == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> str {
+    if args.len() < 2 {
+        return ""
+    }
+    for i in 0..(args.len() - 1) {
+        if args[i] == flag {
+            return args[i + 1].clone()
+        }
+    }
+    ""
+}
+
+priv fn flag_i64(args: Vec<str>, flag: str, fallback: i64) -> i64 {
+    let raw = flag_value(args, flag)
+    if raw.is_empty() {
+        return fallback
+    }
+    parse_i64_opt(raw) ?? fallback
+}
+
+priv fn first_non_flag_from(args: Vec<str>, start: u64) -> str {
+    for i in start..args.len() {
+        if !args[i].starts_with("-") {
+            return args[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn nth_non_flag(args: Vec<str>, start: u64, n: u64) -> str {
+    let seen: u64 = 0
+    for i in start..args.len() {
+        if !args[i].starts_with("-") {
+            if seen == n {
+                return args[i].clone()
+            }
+            seen += 1
+        }
+    }
+    ""
+}
+
+priv fn first_job_arg(args: Vec<str>) -> str {
+    loop (i: u64 = 2) {
+        if i >= args.len() {
+            break ""
+        }
+        if args[i] == "--genre" || args[i] == "--folder" || args[i] == "--limit" || args[i] == "--offset" {
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") {
+            break args[i].clone()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn one_line(raw: str) -> str {
+    raw.replace("\n", " ").replace("\r", " ").trim()
+}
+
+priv fn slice_from(s: str, start: u64) -> str {
+    if start >= s.len() {
+        return ""
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn trim_trailing_slash(raw: str) -> str {
+    let end = raw.len()
+    loop {
+        if end > 1 && raw.byte(end - 1) == '/' {
+            end -= 1
+            continue
+        }
+        break
+    }
+    raw[0..end].clone()
+}
+
+priv fn basename_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn is_supported_path(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".flac")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".aac")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".opus")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".aiff")
+        || lower.ends_with(".aif")
+        || lower.ends_with(".wma")
+        || lower.ends_with(".ape")
+        || lower.ends_with(".wv")
+        || lower.ends_with(".alac")
+        || lower.ends_with(".mka")
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .File,
+        .None => false,
+    }
+}

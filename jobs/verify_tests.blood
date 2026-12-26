@@ -106,8 +106,8 @@ impl verify.Model<WorkerState, WorkerAct> for WorkerModel {
                 if s.has_child {
                     .Some(WorkerState { phase: 0u8, has_child: false, has_error: false })
                 } else {
-                    // Cancelling when idle/done/error clears error and preserves phase.
-                    .Some(WorkerState { has_error: false, ..s })
+                    // Cancelling when idle/done/error preserves phase and error.
+                    .Some(s)
                 }
             },
         }

@@ -6,34 +6,35 @@ pub const CODE_UNAVAILABLE: str = "unavailable"
 pub const CODE_UNKNOWN_METHOD: str = "unknown_method"
 pub const MAX_LINE_BYTES: u64 = 16777216
 
+@derive(Show)
 pub struct ProtocolError {
-    message: str,
+    pub message: str,
 }
 
 pub struct Request {
-    id: i64,
-    method: str,
-    params: std.json.Value,
+    pub id: i64,
+    pub method: str,
+    pub params: std.json.Value,
 }
 
 pub struct Response {
-    id: i64,
-    ok: bool,
-    code: str,
-    error: str,
-    data: std.json.Value,
+    pub id: i64,
+    pub ok: bool,
+    pub code: str,
+    pub error: str,
+    pub data: std.json.Value,
 }
 
 pub struct Event {
-    event: str,
-    data: std.json.Value,
+    pub event: str,
+    pub data: std.json.Value,
 }
 
 pub struct Outcome {
-    ok: bool,
-    code: str,
-    error: str,
-    data: std.json.Value,
+    pub ok: bool,
+    pub code: str,
+    pub error: str,
+    pub data: std.json.Value,
 }
 
 pub fn Outcome.ok(move data: std.json.Value) -> Outcome {
@@ -52,10 +53,6 @@ pub fn Outcome.unknown(method: str) -> Outcome {
     Outcome.fail(CODE_UNKNOWN_METHOD, "unknown method: $method")
 }
 
-pub fn Outcome.unavailable(method: str) -> Outcome {
-    Outcome.fail(CODE_UNAVAILABLE, "$method is not ported yet")
-}
-
 priv fn field_i64(v: std.json.Value, key: str) -> i64 {
     match v.get_view(key) {
         .Some(x) => x.as_i64() ?? (x.as_u64() ?? 0).to_i64(),
@@ -70,8 +67,70 @@ priv fn field_str(v: std.json.Value, key: str) -> str {
     }
 }
 
-priv fn field_value(v: std.json.Value, key: str) -> std.json.Value {
-    v.get(key) ?? std.json.Value.Null
+priv fn take_field_value(move v: std.json.Value, key: str) -> std.json.Value {
+    match move v {
+        .Object { keys, values } => {
+            let ks = Vec { items: keys }
+            let vs = Vec { items: values }
+            let found: Option<u64> = .None
+            let i: u64 = ks.len()
+            while i > 0 {
+                i -= 1
+                if ks[i] == key {
+                    found = .Some(i)
+                    break
+                }
+            }
+            match found {
+                .Some(idx) => vs.swap_remove(idx) ?? std.json.Value.Null,
+                .None => std.json.Value.Null,
+            }
+        },
+        _ => std.json.Value.Null,
+    }
+}
+
+priv fn push_json_value(mut out: std.bytes.Bytes, v: std.json.Value) {
+    let need: u64 = 0
+    let probe: [u8; 64] = [0u8; 64]
+    std.Json.to_json(v, mut probe, mut need)
+    if need == 0 {
+        return
+    }
+    if need <= 64 {
+        out.push_bytes(probe[0..need])
+        return
+    }
+    let base = out.len()
+    out.resize(base + need, 0u8)
+    let at: u64 = 0
+    std.Json.to_json(v, mut out.slice_mut(base, base + need), mut at)
+}
+
+priv fn encode_response_fields(id: i64, ok: bool, code: str, error: str, data: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + code.len() + error.len())
+    out.push_str("{\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"ok\":")
+    if ok {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    if !code.is_empty() {
+        out.push_str(",\"code\":")
+        std.json.push_str(mut out, code)
+    }
+    if !error.is_empty() {
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, error)
+    }
+    if !data.is_null() {
+        out.push_str(",\"data\":")
+        push_json_value(mut out, data)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 /// Parses one newline-delimited request object.
@@ -85,39 +144,35 @@ pub fn parse_request(line: str) -> Request fails { ProtocolError } {
         fail ProtocolError { message: "invalid request" }
     }
     let method = field_str(v, "method")
-    if method.len() == 0 {
+    if method.is_empty() {
         fail ProtocolError { message: "invalid request" }
     }
+    let id = field_i64(v, "id")
     Request {
-        id: field_i64(v, "id"),
+        id: id,
         method: method,
-        params: field_value(v, "params"),
+        params: take_field_value(move v, "params"),
     }
 }
 
 pub fn encode_response(r: Response) -> str {
-    let o = std.json.object()
-    o.push("id", std.json.Value.from_i64(r.id))
-    o.push("ok", std.json.Value.Bool(r.ok))
-    if r.code.len() > 0 {
-        o.push("code", std.json.Value.Str(r.code.clone()))
-    }
-    if r.error.len() > 0 {
-        o.push("error", std.json.Value.Str(r.error.clone()))
-    }
-    if !r.data.is_null() {
-        o.push("data", r.data)
-    }
-    o.finish().encode()
+    encode_response_fields(r.id, r.ok, r.code, r.error, r.data)
+}
+
+pub fn encode_outcome(id: i64, outcome: Outcome) -> str {
+    encode_response_fields(id, outcome.ok, outcome.code, outcome.error, outcome.data)
 }
 
 pub fn encode_event(e: Event) -> str {
-    let o = std.json.object()
-    o.push("event", std.json.Value.Str(e.event.clone()))
+    let out = std.bytes.Bytes.with_capacity(32 + e.event.len())
+    out.push_str("{\"event\":")
+    std.json.push_str(mut out, e.event)
     if !e.data.is_null() {
-        o.push("data", e.data)
+        out.push_str(",\"data\":")
+        push_json_value(mut out, e.data)
     }
-    o.finish().encode()
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn response_from(id: i64, outcome: Outcome) -> Response {
@@ -131,35 +186,28 @@ pub fn response_from(id: i64, outcome: Outcome) -> Response {
 }
 
 pub fn encode_request(id: i64, method: str, params: std.json.Value) -> str {
-    let o = std.json.object()
-    o.push("id", std.json.Value.from_i64(id))
-    o.push("method", std.json.Value.Str(method.clone()))
+    let out = std.bytes.Bytes.with_capacity(48 + method.len())
+    out.push_str("{\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
     if !params.is_null() {
-        o.push("params", params)
+        out.push_str(",\"params\":")
+        push_json_value(mut out, params)
     }
-    o.finish().encode()
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn send_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
-    let tx = std.bytes.Bytes.new()
-    tx.push_bytes(bytes)
-    loop (at: u64 = 0) {
-        if at >= tx.len() {
-            break
-        }
-        let n = std.sys.Net.send_from(fd, tx, at)?
-        if n == 0 {
-            fail std.sys.io(std.sys.IoKind.BrokenPipe, "ipc")
-        }
-        continue(at + n)
-    }
+    std.sys.Net.send(fd, bytes)?
 }
 
 pub fn write_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    let tx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(line.len() + 1)
     tx.push_str(line)
     tx.push_byte('\n')
-    send_all(fd, tx.view_of())?
+    std.sys.Net.send(fd, tx.view_of())?
 }
 
 /// Extracts one `\n`-terminated line from `buf`, leaving any trailing bytes in `buf`.
@@ -170,17 +218,8 @@ pub fn take_line(mut buf: std.bytes.Bytes) -> Option<str> fails { std.Malformed 
     if nl >= buf.len() {
         return .None
     }
-    let span = std.bytes.Span { off: 0, len: nl.to_u32() }
-    let decoded: Option<str> = try {
-        .Some(std.bytes.to_str(buf.view_span(span))?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    buf.consume(nl + 1)
-    match decoded {
-        .Some(line) => .Some(line),
-        .None => fail std.Malformed { at: 0 },
-    }
+    defer buf.consume(nl + 1)
+    .Some(buf.to_str_range(0, nl)?)
 }
 
 /// Reads one newline-terminated line from a blocking socket, preserving leftover bytes in `buf`.
@@ -200,12 +239,6 @@ pub fn read_line_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> str needs { std
     }
 }
 
-/// Reads one newline-terminated line from a blocking socket.
-pub fn read_line(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    let buf = std.bytes.Bytes.new()
-    read_line_buf(fd, mut buf)?
-}
-
 /// One-shot request/response on the Blood socket.
 pub fn call(path: str, id: i64, method: str, params: std.json.Value) -> Response needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed, ProtocolError } {
     let conn = std.sys.Unix.connect(path)?
@@ -219,7 +252,13 @@ pub fn call(path: str, id: i64, method: str, params: std.json.Value) -> Response
         } catch {
             std.json.Bad { .. } => fail ProtocolError { message: "invalid response" },
         }
+        if !v.is_object() {
+            fail ProtocolError { message: "invalid response" }
+        }
         if v.get_view("event") is .Some(_) {
+            continue
+        }
+        if !(v.get_view("id") is .Some(_)) {
             continue
         }
         let resp_id = field_i64(v, "id")
@@ -230,12 +269,14 @@ pub fn call(path: str, id: i64, method: str, params: std.json.Value) -> Response
             .Some(x) => x.as_bool() ?? false,
             .None => false,
         }
+        let code = field_str(v, "code")
+        let error = field_str(v, "error")
         break Response {
             id: resp_id,
             ok: ok,
-            code: field_str(v, "code"),
-            error: field_str(v, "error"),
-            data: field_value(v, "data"),
+            code: code,
+            error: error,
+            data: take_field_value(move v, "data"),
         }
     }
 }
@@ -247,8 +288,11 @@ test "round trips a state.get request" {
     assert req.method == "state.get"
 }
 
-test "encodes an error response" {
-    let text = encode_response(response_from(7, Outcome.unknown("nope")))
+test "encodes an error response and outcome" {
+    let outcome = Outcome.unknown("nope")
+    let text = encode_response(response_from(7, outcome))
+    let direct = encode_outcome(7, outcome)
+    assert text == direct
     assert text.contains("unknown_method")
     assert text.contains("\"id\":7")
 }
@@ -264,19 +308,20 @@ test "take_line preserves coalesced trailing lines" {
     assert third is .None
 }
 
-test "take_line discards only a malformed UTF-8 line and keeps the next valid line" {
+test "take_line discards only a malformed UTF-8 line and preserves error offset" {
     let buf = std.bytes.Bytes.new()
+    buf.push_str("ab")
     buf.push_byte(0xffu8)
     buf.push_byte(0xfeu8)
     buf.push_byte('\n')
     buf.push_str("{\"event\":\"state\"}\n")
-    let saw_bad = try {
+    let bad_at: u64 = try {
         let _ = take_line(mut buf)?
-        false
+        999u64
     } catch {
-        std.Malformed { .. } => true,
+        std.Malformed { at } => at,
     }
-    assert saw_bad
+    assert bad_at == 2u64
     let next = take_line(mut buf)? ?? ""
     assert next == "{\"event\":\"state\"}"
     assert buf.len() == 0

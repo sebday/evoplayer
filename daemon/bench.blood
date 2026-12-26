@@ -28,3 +28,23 @@ pub fn bench_viz_fft_4096(mut b: std.perf.Bencher) -> u64 {
     }
     acc.to_bits()
 }
+
+pub fn bench_viz_fft_plan_4096(mut b: std.perf.Bencher) -> u64 {
+    let samples: Vec<f64> = Vec.with_capacity(4096)
+    for i in 0..4096 {
+        samples.push(std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0))
+    }
+    let plan = build_fft_plan(4096u64)
+    let re: Vec<f64> = Vec.with_capacity(4096u64)
+    let im: Vec<f64> = Vec.with_capacity(4096u64)
+    for _i in 0..4096u64 {
+        re.push(0.0)
+        im.push(0.0)
+    }
+    let acc: f64 = 0.0
+    while b.step() {
+        fft_with_plan(plan, samples.view_of(), 2048u64, mut re, mut im)
+        acc += re[16] + im[16]
+    }
+    acc.to_bits()
+}

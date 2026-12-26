@@ -3,78 +3,90 @@ namespace playback
 /// Snapshot published on `state.get` and `state` events.
 @derive(std.Json)
 pub struct Status {
-    state: str,
-    path: str,
-    title: str,
-    artist: str,
-    genre: str,
-    album: str,
-    year: str,
-    label: str,
-    position: f64,
-    duration: f64,
-    volume: i64,
-    art: str,
-    waveform: str,
-    shuffle: bool,
-    repeat: bool,
-    playlist_pos: i64,
-    playlist_count: i64,
-    queue_revision: u64,
-    liked: bool,
-    position_label: str,
-    duration_label: str,
+    pub state: str,
+    pub path: str,
+    pub title: str,
+    pub artist: str,
+    pub genre: str,
+    pub album: str,
+    pub year: str,
+    pub label: str,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: i64,
+    pub art: str,
+    pub waveform: str,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub playlist_pos: i64,
+    pub playlist_count: i64,
+    pub queue_revision: u64,
+    pub liked: bool,
+    pub position_label: str,
+    pub duration_label: str,
+}
+
+/// Transport state of the in-memory player.
+@derive(Copy, Eq)
+pub enum Transport {
+    Stopped,
+    Playing,
+    Paused,
 }
 
 /// Queue and transport. The daemon drives ffmpeg from this state.
 pub struct Player {
-    queue: Vec<str>,
-    index: i64,
-    paused: bool,
-    path: str,
-    title: str,
-    artist: str,
-    genre: str,
-    album: str,
-    year: str,
-    label: str,
-    art: str,
-    waveform: str,
-    liked: bool,
-    position: f64,
-    duration: f64,
-    volume: i64,
-    shuffle: bool,
-    repeat: bool,
-    queue_revision: u64,
-    seek_gen: u64,
-    last_tick_ns: u64,
-    halted: bool,
-    shuffle_ord: Vec<i64>,
-    shuffle_seed: u64,
+    priv queue: Vec<str>,
+    priv index: i64,
+    priv transport: Transport,
+    priv path: str,
+    priv title: str,
+    priv artist: str,
+    priv genre: str,
+    priv album: str,
+    priv year: str,
+    priv label: str,
+    priv art: str,
+    priv waveform: str,
+    priv liked: bool,
+    priv position: f64,
+    priv duration: f64,
+    priv volume: i64,
+    priv shuffle: bool,
+    priv repeat: bool,
+    priv queue_revision: u64,
+    priv seek_gen: u64,
+    priv last_tick_ns: u64,
+    priv shuffle_ord: Vec<i64>,
+    priv shuffle_seed: u64,
+}
+
+priv const MAX_SECONDS: f64 = 1000000000.0
+
+priv fn clamp_seconds(seconds: f64) -> f64 {
+    if !std.f64.is_finite(seconds) || seconds < 0.0 {
+        0.0
+    } else if seconds > MAX_SECONDS {
+        MAX_SECONDS
+    } else {
+        seconds
+    }
 }
 
 /// Go playback duration is ffprobe seconds truncated to 48 kHz sample frames.
 pub fn quantize_duration(seconds: f64) -> f64
     ensures { r => r >= 0.0 }
 {
-    if !std.f64.is_finite(seconds) || seconds <= 0.0 {
+    let capped = clamp_seconds(seconds)
+    if capped <= 0.0 {
         0.0
     } else {
-        let capped = if seconds > 1000000000.0 { 1000000000.0 } else { seconds }
         (capped * 48000.0).to_i64().to_f64() / 48000.0
     }
 }
 
 pub fn format_time(sec: f64) -> str {
-    let clamped = if !std.f64.is_finite(sec) || sec < 0.0 {
-        0.0
-    } else if sec > 1000000000.0 {
-        1000000000.0
-    } else {
-        sec
-    }
-    let total = clamped.to_i64()
+    let total = clamp_seconds(sec).to_i64()
     let min = total / 60
     let s = total % 60
     let out = ""
@@ -91,7 +103,7 @@ pub fn Player.new() -> Player {
     Player {
         queue: [],
         index: 0,
-        paused: true,
+        transport: .Stopped,
         path: "",
         title: "",
         artist: "",
@@ -110,7 +122,6 @@ pub fn Player.new() -> Player {
         queue_revision: 0,
         seek_gen: 0,
         last_tick_ns: 0,
-        halted: true,
         shuffle_ord: [],
         shuffle_seed: 1,
     }
@@ -147,15 +158,10 @@ priv fn shuffled_order(n: u64, current: i64, seed: u64) -> Vec<i64> {
     } else {
         .None
     }
-    match at {
-        .Some(i) => {
-            if i > 0 {
-                let tmp = ord[0]
-                ord[0] = ord[i]
-                ord[i] = tmp
-            }
-        },
-        .None => {},
+    if at is .Some(i) && i > 0 {
+        let tmp = ord[0]
+        ord[0] = ord[i]
+        ord[i] = tmp
     }
     ord
 }
@@ -168,6 +174,16 @@ priv fn Player.rebuild_shuffle(mut p: Player) {
     }
 }
 
+priv fn Player.shuffle_pos(p: Player) -> Option<i64> {
+    for i in 0..p.shuffle_ord.len() {
+        if p.shuffle_ord[i] == p.index {
+            break .Some(i.to_i64())
+        }
+    } else {
+        .None
+    }
+}
+
 priv fn Player.next_index(mut p: Player, step: i64) -> i64 {
     let n = p.queue.len().to_i64()
     if n == 0 {
@@ -177,13 +193,7 @@ priv fn Player.next_index(mut p: Player, step: i64) -> i64 {
         if p.shuffle_ord.len() != p.queue.len() {
             p.rebuild_shuffle()
         }
-        let pos: i64 = for i in 0..p.shuffle_ord.len() {
-            if p.shuffle_ord[i] == p.index {
-                break i.to_i64()
-            }
-        } else {
-            0
-        }
+        let pos = p.shuffle_pos() ?? 0
         let next = pos + step
         let wrapped = if next < 0 {
             p.shuffle_ord.len().to_i64() - 1
@@ -205,31 +215,73 @@ priv fn Player.next_index(mut p: Player, step: i64) -> i64 {
 }
 
 priv fn clamp_volume(v: i64) -> i64 {
-    if v < 0 {
-        0
-    } else if v > 100 {
-        100
-    } else {
-        v
-    }
+    std.num.clamp(v, 0, 100)
 }
 
 priv fn title_of(path: str) -> str {
-    let parts = path.split("/")
-    if parts.len() == 0 {
-        path.clone()
-    } else {
-        parts[parts.len() - 1].clone()
+    match std.path.file_name_view(path) {
+        .Some(name) => name.to_owned(),
+        .None => path.clone(),
     }
 }
 
+pub fn Player.transport(p: Player) -> Transport {
+    p.transport
+}
+
+pub fn Player.is_playing(p: Player) -> bool {
+    p.transport == .Playing
+}
+
+pub fn Player.is_paused(p: Player) -> bool {
+    p.transport == .Paused
+}
+
+pub fn Player.is_repeat(p: Player) -> bool {
+    p.repeat
+}
+
+pub fn Player.path_view(p: Player) -> view str {
+    p.path
+}
+
+pub fn Player.volume(p: Player) -> i64 {
+    p.volume
+}
+
+pub fn Player.position(p: Player) -> f64 {
+    p.position
+}
+
+pub fn Player.duration(p: Player) -> f64 {
+    p.duration
+}
+
+pub fn Player.queue_revision(p: Player) -> u64 {
+    p.queue_revision
+}
+
+pub fn Player.queue_view(p: Player) -> [str] {
+    p.queue.view_of()
+}
+
+priv fn player_index(p: Player) -> i64 {
+    p.index
+}
+
+priv fn player_is_shuffle(p: Player) -> bool {
+    p.shuffle
+}
+
+priv fn player_shuffle_ord_view(p: Player) -> [i64] {
+    p.shuffle_ord.view_of()
+}
+
 pub fn Player.snapshot(p: Player) -> Status {
-    let state = if p.path.len() == 0 || p.halted {
-        "stopped"
-    } else if p.paused {
-        "paused"
-    } else {
-        "playing"
+    let state = match p.transport {
+        .Stopped => "stopped",
+        .Playing => "playing",
+        .Paused => "paused",
     }
     let pos = if p.index < 0 { 0 } else { p.index }
     Status {
@@ -289,14 +341,27 @@ pub fn Status.to_json(s: Status) -> std.json.Value {
     o.finish()
 }
 
+priv fn Player.clear_track(mut p: Player) {
+    p.path = ""
+    p.title = ""
+    p.artist = ""
+    p.genre = ""
+    p.album = ""
+    p.year = ""
+    p.label = ""
+    p.art = ""
+    p.waveform = ""
+    p.liked = false
+    p.duration = 0.0
+    p.position = 0.0
+    p.transport = .Stopped
+    p.last_tick_ns = 0
+}
+
 priv fn Player.load_index(mut p: Player, index: i64) {
     if index < 0 || index >= p.queue.len().to_i64() {
-        p.path = ""
-        p.title = ""
-        p.artist = ""
-        p.paused = true
-        p.halted = true
-        p.position = 0.0
+        p.clear_track()
+        p.index = 0
         p.seek_gen += 1
         return
     }
@@ -313,8 +378,7 @@ priv fn Player.load_index(mut p: Player, index: i64) {
     p.liked = false
     p.duration = 0.0
     p.position = 0.0
-    p.paused = false
-    p.halted = false
+    p.transport = if p.path.len() == 0 { .Stopped } else { .Playing }
     p.seek_gen += 1
     p.last_tick_ns = 0
 }
@@ -352,7 +416,7 @@ pub fn Player.seek_gen(p: Player) -> u64 {
 }
 
 pub fn Player.tick(mut p: Player, now_ns: u64) {
-    if p.path.len() == 0 || p.paused {
+    if p.transport != .Playing || p.path.len() == 0 {
         p.last_tick_ns = now_ns
         return
     }
@@ -371,12 +435,12 @@ pub fn Player.tick(mut p: Player, now_ns: u64) {
 }
 
 pub fn Player.ended(p: Player) -> bool {
-    p.duration > 0.0 && p.position >= p.duration && !p.paused && !p.halted && p.path.len() > 0
+    p.duration > 0.0 && p.position >= p.duration && p.transport == .Playing && p.path.len() > 0
 }
 
 pub fn Player.pause(mut p: Player) {
-    if p.path.len() > 0 && !p.halted {
-        p.paused = true
+    if p.transport == .Playing {
+        p.transport = .Paused
     }
 }
 
@@ -386,11 +450,7 @@ pub fn Player.at_queue_end(p: Player) -> bool {
         return true
     }
     if p.shuffle && p.shuffle_ord.len() == p.queue.len() {
-        let pos: i64 = for i in 0..p.shuffle_ord.len() {
-            if p.shuffle_ord[i] == p.index {
-                break i.to_i64()
-            }
-        } else {
+        let .Some(pos) = p.shuffle_pos() else {
             return true
         }
         return pos + 1 >= p.shuffle_ord.len().to_i64()
@@ -399,33 +459,26 @@ pub fn Player.at_queue_end(p: Player) -> bool {
 }
 
 pub fn Player.toggle(mut p: Player) {
-    if p.path.len() == 0 || p.halted {
-        if p.queue.len() > 0 {
-            load_index(mut p, p.index)
-        }
-        return
+    match p.transport {
+        .Stopped => {
+            if p.queue.len() > 0 {
+                load_index(mut p, p.index)
+            }
+        },
+        .Playing => {
+            p.transport = .Paused
+        },
+        .Paused => {
+            p.transport = .Playing
+        },
     }
-    p.paused = !p.paused
 }
 
 pub fn Player.stop(mut p: Player) {
     p.queue = []
     p.index = 0
     p.shuffle_ord = []
-    p.path = ""
-    p.title = ""
-    p.artist = ""
-    p.genre = ""
-    p.album = ""
-    p.year = ""
-    p.label = ""
-    p.art = ""
-    p.waveform = ""
-    p.liked = false
-    p.duration = 0.0
-    p.paused = true
-    p.halted = true
-    p.position = 0.0
+    p.clear_track()
     p.queue_revision += 1
     p.seek_gen += 1
 }
@@ -451,7 +504,7 @@ pub fn Player.prev(mut p: Player) {
 }
 
 pub fn Player.seek(mut p: Player, seconds: f64) {
-    p.position = if !std.f64.is_finite(seconds) || seconds < 0.0 { 0.0 } else { seconds }
+    p.position = clamp_seconds(seconds)
     p.seek_gen += 1
     p.last_tick_ns = 0
 }
@@ -461,7 +514,8 @@ pub fn Player.set_volume(mut p: Player, volume: i64) {
 }
 
 pub fn Player.adjust_volume(mut p: Player, delta: i64) {
-    p.volume = clamp_volume(p.volume + delta)
+    let d = std.num.clamp(delta, -100, 100)
+    p.volume = clamp_volume(p.volume + d)
 }
 
 pub fn Player.set_shuffle(mut p: Player, on: bool, seed: u64) {
@@ -481,9 +535,8 @@ pub fn Player.set_liked(mut p: Player, liked: bool) {
 pub fn Player.replace_queue(mut p: Player, move paths: Vec<str>, start_path: str) {
     p.queue = paths
     p.queue_revision += 1
-    let start = start_path.clone()
     let found: i64 = for i in 0..p.queue.len() {
-        if p.queue[i] == start {
+        if p.queue[i] == start_path {
             break i.to_i64()
         }
     } else {
@@ -496,9 +549,8 @@ pub fn Player.replace_queue(mut p: Player, move paths: Vec<str>, start_path: str
 /// Restores a queue paused on `start_path`, matching daemon restart.
 pub fn Player.restore_paused(mut p: Player, move paths: Vec<str>, start_path: str, position: f64, volume: i64) {
     p.replace_queue(move paths, start_path)
-    p.paused = true
-    p.halted = p.path.len() == 0
-    p.position = if !std.f64.is_finite(position) || position < 0.0 { 0.0 } else { position }
+    p.transport = if p.path.len() == 0 { .Stopped } else { .Paused }
+    p.position = clamp_seconds(position)
     p.volume = clamp_volume(volume)
     p.seek_gen += 1
 }
@@ -538,9 +590,10 @@ pub fn Player.append_unique(mut p: Player, move paths: Vec<str>) -> u64 {
         let _ = seen.insert(existing.clone())
     }
     let added: u64 = 0
-    for path in paths {
-        if path.len() > 0 && seen.insert(path.clone()) {
-            p.queue.push(path.clone())
+    for path in move paths {
+        if path.len() > 0 && !seen.contains(path) {
+            let _ = seen.insert(path.clone())
+            p.queue.push(move path)
             added += 1
         }
     }
@@ -556,24 +609,28 @@ pub fn Player.drop_path(mut p: Player, path: str) {
     if path.len() == 0 {
         return
     }
-    let next: Vec<str> = []
+    let current = p.path == path
+    if !p.queue.contains(path) && !current {
+        return
+    }
+    let old = std.mem.take(mut p.queue)
+    let old_len = old.len()
+    let next: Vec<str> = Vec.with_capacity(old_len)
     let removed_before: i64 = 0
-    for i in 0..p.queue.len() {
-        if p.queue[i] == path {
-            if i.to_i64() < p.index {
+    let idx: i64 = 0
+    for item in move old {
+        if item == path {
+            if idx < p.index {
                 removed_before += 1
             }
         } else {
-            next.push(p.queue[i].clone())
+            next.push(move item)
         }
+        idx += 1
     }
-    let removed = p.queue.len() - next.len()
-    let current = p.path == path
-    if removed == 0 && !current {
-        return
-    }
+    let removed = old_len - next.len()
+    p.queue = next
     if removed > 0 {
-        p.queue = next
         p.index -= removed_before
         if p.index >= p.queue.len().to_i64() {
             p.index = p.queue.len().to_i64() - 1
@@ -588,37 +645,38 @@ pub fn Player.drop_path(mut p: Player, path: str) {
         if p.queue.len() == 0 {
             p.stop()
         } else {
-            let paused = p.paused
+            let was_paused = p.transport == .Paused
             load_index(mut p, p.index)
-            p.paused = paused
+            if was_paused && p.transport == .Playing {
+                p.transport = .Paused
+            }
         }
     }
 }
 
 pub fn Player.move_index(mut p: Player, index: i64, delta: i64) -> bool {
     let n = p.queue.len().to_i64()
-    let dest = index + delta
-    if index < 0 || dest < 0 || index >= n || dest >= n {
+    if index < 0 || index >= n {
         return false
     }
+    if delta < -index || delta >= n - index {
+        return false
+    }
+    let dest = index + delta
     let from = index.to_u64()
     let to = dest.to_u64()
-    let item = p.queue[from].clone()
-    // Shift into the hole, then write the moved path.
-    if from < to {
-        for i in from..to {
-            p.queue[i] = p.queue[i + 1].clone()
+    if from != to {
+        let moved = try {
+            let item = p.queue.remove(from)?
+            p.queue.insert(to, move item)?
+            true
+        } catch {
+            std.NotFound {} => false,
         }
-    } else {
-        loop (i: u64 = from) {
-            if i <= to {
-                break
-            }
-            p.queue[i] = p.queue[i - 1].clone()
-            continue(i - 1)
+        if !moved {
+            return false
         }
     }
-    p.queue[to] = item
     if p.index == index {
         p.index = dest
     } else if index < p.index && dest >= p.index {
@@ -632,11 +690,7 @@ pub fn Player.move_index(mut p: Player, index: i64, delta: i64) -> bool {
 }
 
 pub fn Player.queue_paths(p: Player) -> Vec<str> {
-    let out: Vec<str> = []
-    for path in p.queue {
-        out.push(path.clone())
-    }
-    out
+    p.queue.clone()
 }
 
 pub fn Player.up_next(p: Player, limit: i64) -> Vec<str> {
@@ -645,13 +699,7 @@ pub fn Player.up_next(p: Player, limit: i64) -> Vec<str> {
         return out
     }
     if p.shuffle && p.shuffle_ord.len() == p.queue.len() {
-        let pos: i64 = for i in 0..p.shuffle_ord.len() {
-            if p.shuffle_ord[i] == p.index {
-                break i.to_i64()
-            }
-        } else {
-            0
-        }
+        let pos = p.shuffle_pos() ?? 0
         let n: i64 = 0
         for i in (pos + 1)..p.shuffle_ord.len().to_i64() {
             if n >= limit {
@@ -694,8 +742,10 @@ test "toggle starts a queued track" {
     let p = Player.new()
     p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/a.mp3")
     assert p.snapshot().state == "playing"
+    assert p.is_playing()
     p.toggle()
     assert p.snapshot().state == "paused"
+    assert p.is_paused()
     p.next()
     assert p.snapshot().path == "/music/b.mp3"
 }
@@ -712,8 +762,42 @@ test "stop clears the queue" {
     p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/a.mp3")
     p.stop()
     assert p.snapshot().state == "stopped"
+    assert p.transport() == .Stopped
     assert p.snapshot().path == ""
     assert p.snapshot().playlist_count == 0
+}
+
+test "replace_queue empty clears all track metadata" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/b.mp3")
+    p.apply_meta(TrackMeta {
+        title: "Track B",
+        artist: "Artist",
+        genre: "Synth",
+        album: "Album",
+        year: "2026",
+        label: "Label",
+        art: "/art.png",
+        waveform: "0,1",
+        duration: 180.0,
+        liked: true,
+    })
+    p.replace_queue([], "")
+    let snap = p.snapshot()
+    assert snap.state == "stopped"
+    assert snap.path == ""
+    assert snap.title == ""
+    assert snap.artist == ""
+    assert snap.genre == ""
+    assert snap.album == ""
+    assert snap.year == ""
+    assert snap.label == ""
+    assert snap.art == ""
+    assert snap.waveform == ""
+    assert snap.duration == 0.0
+    assert snap.position == 0.0
+    assert !snap.liked
+    assert snap.playlist_pos == 0
 }
 
 test "next and prev wrap the queue" {
@@ -752,9 +836,7 @@ test "at_queue_end uses shuffle_ord position when shuffle is enabled" {
     let p = Player.new()
     assert p.at_queue_end()
     p.replace_queue(["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"], "/music/c.mp3")
-    // Linearly at the last index (2 of 3).
     assert p.at_queue_end()
-    // Enabling shuffle puts current track (index 2) at shuffle_ord[0], so NOT at end.
     p.set_shuffle(true, 7)
     assert p.snapshot().playlist_pos == 2
     assert !p.at_queue_end()
@@ -776,7 +858,7 @@ test "pause clears ended state without dropping the queue" {
     assert p.snapshot().playlist_count == 1
 }
 
-test "NaN and Inf do not trap quantize_duration, format_time, or seek" {
+test "NaN and Inf do not trap quantize_duration, format_time, seek, or restore_paused" {
     assert quantize_duration(std.f64.NAN) == 0.0
     assert quantize_duration(std.f64.INFINITY) == 0.0
     assert quantize_duration(std.f64.NEG_INFINITY) == 0.0
@@ -786,9 +868,31 @@ test "NaN and Inf do not trap quantize_duration, format_time, or seek" {
     let p = Player.new()
     p.replace_queue(["/music/a.mp3"], "/music/a.mp3")
     p.seek(std.f64.NAN)
-    assert p.snapshot().position == 0.0
+    assert p.position() == 0.0
     p.seek(std.f64.INFINITY)
-    assert p.snapshot().position == 0.0
+    assert p.position() == 0.0
+    p.seek(1e20)
+    assert p.position() == MAX_SECONDS
+    p.restore_paused(["/music/a.mp3"], "/music/a.mp3", 1e20, 50)
+    assert p.position() == MAX_SECONDS
+    assert p.volume() == 50
     p.append(["/music/b.mp3", "/music/c.mp3"])
     assert p.snapshot().playlist_count == 3
+}
+
+test "adjust_volume and move_index guard extreme i64 overflow" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/a.mp3")
+    p.set_volume(50)
+    p.adjust_volume(std.i64.MAX)
+    assert p.volume() == 100
+    p.adjust_volume(std.i64.MIN)
+    assert p.volume() == 0
+    assert !p.move_index(1, std.i64.MAX)
+    assert !p.move_index(0, std.i64.MIN)
+    assert !p.move_index(std.i64.MAX, 1)
+    assert !p.move_index(std.i64.MIN, -1)
+    assert p.move_index(0, 1)
+    assert p.queue_view()[0] == "/music/b.mp3"
+    assert p.queue_view()[1] == "/music/a.mp3"
 }

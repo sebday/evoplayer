@@ -1,0 +1,128 @@
+namespace player
+
+test "version string is set" {
+    assert VERSION.starts_with("0.0.0-blood")
+}
+
+test "download plan finds url after flags" {
+    let args: Vec<str> = ["download", "--no-import", "https://soundcloud.com/artist/track"]
+    let (kind, url) = plan_download(args, 1)
+    assert kind == "url"
+    assert url == "https://soundcloud.com/artist/track"
+}
+
+test "download plan likes sync without url" {
+    let bare: Vec<str> = ["download"]
+    let (kind, _) = plan_download(bare, 1)
+    assert kind == "likes"
+    let flagged: Vec<str> = ["download", "--import"]
+    let (kind2, _) = plan_download(flagged, 1)
+    assert kind2 == "likes"
+}
+
+test "download plan usage for no-import without url" {
+    let args: Vec<str> = ["download", "--no-import"]
+    let (kind, _) = plan_download(args, 1)
+    assert kind == "usage"
+}
+
+test "download plan rejects unsupported url" {
+    let args: Vec<str> = ["download", "https://example.com/track"]
+    let (kind, _) = plan_download(args, 1)
+    assert kind == "unsupported"
+}
+
+test "like path skips flags" {
+    let args: Vec<str> = ["like", "--json", "/music/track.mp3"]
+    assert like_path(args) == "/music/track.mp3"
+}
+
+test "like path skips favorite and toggle words" {
+    let args: Vec<str> = ["favorite", "toggle", "--json", "track.mp3"]
+    assert like_path(args) == "track.mp3"
+}
+
+test "sanitize cli output stays one line" {
+    let cleaned = one_line(library.sanitize_filename_part("A\nB"))
+    assert !cleaned.contains("\n")
+    assert cleaned == "A B"
+}
+
+test "slugify matches Go NFD folding on accented strings" {
+    assert library.slugify("Café") == "cafe"
+    assert library.slugify("naïve") == "naive"
+    assert library.slugify("Motörhead") == "motorhead"
+    assert library.slugify("Björk") == "bjork"
+    assert library.slugify("São Paulo") == "sao_paulo"
+    assert library.slugify("Ångström") == "angstrom"
+    assert library.slugify("Ñandú") == "nandu"
+    assert library.slugify("e\u{301}clair") == "eclair"
+}
+
+test "playlist reserved names stay blocked" {
+    assert reserved_playlist_name("current")
+    assert reserved_playlist_name("Mixes")
+    assert !reserved_playlist_name("night drive")
+}
+
+test "vinyl release folders keep Go label prefixes" {
+    assert vinyl_is_release("abc123")
+    assert vinyl_label("abc123") == "abc"
+    assert vinyl_label("medi-foo") == "medi"
+    assert vinyl_label("whitelabel-x") == "whitelabel"
+    assert vinyl_label("dubstep_collection_9") == "_misc"
+}
+
+test "parse_pid guards negative and zero values against unsigned wrap" {
+    assert parse_pid("-1") == 0
+    assert parse_pid("-42\n") == 0
+    assert parse_pid("0") == 0
+    assert parse_pid("") == 0
+    assert parse_pid("not-a-pid") == 0
+    assert parse_pid("12345\n") == 12345
+}
+
+test "exe_is_evoplayer matches exact basename or self exe only" {
+    let self_bin = "/home/seb/.build/evoplayer"
+    assert exe_is_evoplayer("/home/seb/.build/evoplayer", self_bin)
+    assert exe_is_evoplayer("/usr/local/bin/evoplayer", self_bin)
+    assert exe_is_evoplayer("/home/seb/.build/evoplayer (deleted)", self_bin)
+    assert exe_is_evoplayer("/tmp/custom-evo", "/tmp/custom-evo")
+    assert !exe_is_evoplayer("/home/seb/.local/lib/evoplayer/evoplayer-mpris", self_bin)
+    assert !exe_is_evoplayer("/home/seb/.local/bin/evoplayer-panel", self_bin)
+    assert !exe_is_evoplayer("/home/seb/Projects/evoplayer/scripts/tool", self_bin)
+    assert !exe_is_evoplayer("", self_bin)
+}
+
+test "lastfm_query escapes quotes and backslashes inside Lucene terms" {
+    let args: Vec<str> = ["lastfm", "recording-mbid", "AC\\DC", "Back \"In\" Black", "Vol\\1 \"Deluxe\""]
+    let q = lastfm_query(args)
+    assert q == "artist:\"AC\\\\DC\" AND recording:\"Back \\\"In\\\" Black\" AND release:\"Vol\\\\1 \\\"Deluxe\\\"\""
+    let two: Vec<str> = ["lastfm", "recording-mbid", "Burial", "Archangel"]
+    assert lastfm_query(two) == "artist:\"Burial\" AND recording:\"Archangel\""
+}
+
+test "arg helpers extract flags and positionals cleanly" {
+    let args: Vec<str> = ["cmd", "--limit", "25", "--json", "first", "second"]
+    assert has_flag(args, "--json")
+    assert !has_flag(args, "--force")
+    assert flag_value(args, "--limit") == "25"
+    assert flag_i64(args, "--limit", 5) == 25
+    assert flag_i64(args, "--offset", 0) == 0
+    assert first_non_flag_from(args, 1) == "25"
+    assert nth_non_flag(args, 4, 0) == "first"
+    assert nth_non_flag(args, 4, 1) == "second"
+    assert trim_trailing_slash("/music/dubstep///") == "/music/dubstep"
+    assert trim_trailing_slash("/") == "/"
+}
+
+test "search_mode_query parses filter flags and bare queries" {
+    let bare: Vec<str> = ["find", "burial", "--json"]
+    let (m1, q1) = search_mode_query(bare, 1)
+    assert m1 == "search"
+    assert q1 == "burial"
+    let by_label: Vec<str> = ["library", "search", "--label", "Hyperdub", "--json"]
+    let (m2, q2) = search_mode_query(by_label, 2)
+    assert m2 == "label"
+    assert q2 == "Hyperdub"
+}

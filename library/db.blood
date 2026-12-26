@@ -1,0 +1,469 @@
+namespace library
+
+priv const TRACK_SELECT: str = "SELECT path, genre, title, artist, album, year, label, duration, art, waveform, liked FROM tracks"
+
+priv fn open_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    db.set_busy_timeout(std.time.millis(5000))
+    db
+}
+
+priv fn open_db_opt(db_path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    (try open_db(db_path)).ok()
+}
+
+priv fn open_rw(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = (try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;")).is_ok()
+    db
+}
+
+priv fn open_rw_opt(db_path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    (try open_rw(db_path)).ok()
+}
+
+priv fn open_rw_existing(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return open_db(db_path)?
+    }
+    open_rw(db_path)?
+}
+
+priv fn close_db_opt(move db_opt: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    match move db_opt {
+        .Some(db) => bsqlite.Database.close(move db),
+        .None => {},
+    }
+}
+
+priv fn ensure_schema_with(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS tracks (path TEXT PRIMARY KEY NOT NULL, genre TEXT NOT NULL DEFAULT '', parent_dir TEXT NOT NULL, title TEXT, artist TEXT, album TEXT, year TEXT, label TEXT, duration REAL DEFAULT 0, art TEXT, waveform TEXT, liked INTEGER DEFAULT 0, mtime INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS track_tags (path TEXT NOT NULL, tag TEXT NOT NULL, tag_key TEXT NOT NULL, PRIMARY KEY (path, tag_key))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS waveforms (path TEXT PRIMARY KEY NOT NULL, mtime INTEGER NOT NULL DEFAULT 0, peaks TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(title, artist, album, genre, year, label)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_parent ON tracks(parent_dir)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks(genre)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_liked ON tracks(liked)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_year ON tracks(year)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist COLLATE NOCASE)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album COLLATE NOCASE)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tracks_label ON tracks(label COLLATE NOCASE)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_track_tags_key ON track_tags(tag_key)")?
+}
+
+priv fn ensure_schema(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let parent = parent_dir(db_path)
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema_with(mut db)?
+}
+
+priv fn checkpoint_wal_with(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    (try db.exec("PRAGMA wal_checkpoint(TRUNCATE);")).is_ok()
+}
+
+/// Truncates the SQLite WAL back into the main database file so the `-wal` file stays bounded.
+pub fn checkpoint_wal(db_path: str) -> bool needs { std.sys.Fs } {
+    if db_path.len() == 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return false
+    }
+    match open_rw_opt(db_path) {
+        .None => false,
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            checkpoint_wal_with(mut db)
+        },
+    }
+}
+
+priv fn rebuild_fts_tx(mut tx: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec("DELETE FROM tracks_fts")?
+    let _ = tx.exec("INSERT INTO tracks_fts(rowid, title, artist, album, genre, year, label) SELECT rowid, COALESCE(title,''), COALESCE(artist,''), COALESCE(album,''), COALESCE(genre,''), COALESCE(year,''), COALESCE(label,'') FROM tracks")?
+}
+
+priv fn rebuild_fts_with(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    (try {
+        let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(title, artist, album, genre, year, label)")?
+        db.transaction_immediate({ mut tx =>
+            rebuild_fts_tx(mut tx)?
+        })?
+    }).is_ok()
+}
+
+/// Rebuilds the `tracks_fts` FTS5 virtual table from `tracks` so search-as-you-type stays fast.
+pub fn rebuild_fts(db_path: str) -> bool needs { std.sys.Fs } {
+    if db_path.len() == 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return false
+    }
+    match open_rw_opt(db_path) {
+        .None => false,
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            rebuild_fts_with(mut db)
+        },
+    }
+}
+
+priv fn delete_fts_track_with(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } {
+    let _ = (try db.exec_params(
+        "DELETE FROM tracks_fts WHERE rowid IN (SELECT rowid FROM tracks WHERE path=?)",
+        [bsqlite.OwnedVal.text(path)],
+    )).is_ok()
+}
+
+priv fn sync_fts_track_with(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } {
+    delete_fts_track_with(mut db, path)
+    let _ = (try db.exec_params(
+        "INSERT INTO tracks_fts(rowid, title, artist, album, genre, year, label) SELECT rowid, COALESCE(title,''), COALESCE(artist,''), COALESCE(album,''), COALESCE(genre,''), COALESCE(year,''), COALESCE(label,'') FROM tracks WHERE path=?",
+        [bsqlite.OwnedVal.text(path)],
+    )).is_ok()
+}
+
+priv fn exec_sql_with(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn exec_sql(db_path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_sql_with(mut db, sql, params)?
+}
+
+priv fn cell_str(row: bsqlite.OutRow, i: u64) -> str {
+    if i >= row.vals.len() {
+        ""
+    } else {
+        row.vals[i].as_str() ?? ""
+    }
+}
+
+priv fn cell_f64(row: bsqlite.OutRow, i: u64) -> f64 {
+    if i >= row.vals.len() {
+        0.0
+    } else {
+        row.vals[i].as_f64() ?? (row.vals[i].as_i64() ?? 0).to_f64()
+    }
+}
+
+priv fn cell_liked(row: bsqlite.OutRow, i: u64) -> bool {
+    if i >= row.vals.len() {
+        false
+    } else {
+        (row.vals[i].as_i64() ?? 0) == 1
+    }
+}
+
+priv fn cell_i64(row: bsqlite.OutRow, i: u64) -> i64 {
+    if i >= row.vals.len() {
+        0
+    } else {
+        row.vals[i].as_i64() ?? (row.vals[i].as_f64() ?? 0.0).to_i64()
+    }
+}
+
+priv fn title_fallback(path: str, title: str) -> str {
+    if title.len() > 0 {
+        return title.clone()
+    }
+    basename(path)
+}
+
+priv fn track_from_row(row: bsqlite.OutRow) -> Track {
+    let path = cell_str(row, 0)
+    Track {
+        path: path.clone(),
+        genre: cell_str(row, 1),
+        title: title_fallback(path, cell_str(row, 2)),
+        artist: cell_str(row, 3),
+        album: cell_str(row, 4),
+        year: cell_str(row, 5),
+        label: cell_str(row, 6),
+        duration: cell_f64(row, 7),
+        art: cell_str(row, 8),
+        thumb: "",
+        waveform: cell_str(row, 9),
+        liked: cell_liked(row, 10),
+        playlist: "",
+    }
+}
+
+priv fn missing_track(path: str) -> Track {
+    Track {
+        path: path.clone(),
+        genre: "",
+        title: title_fallback(path, ""),
+        artist: "",
+        album: "",
+        year: "",
+        label: "",
+        duration: 0.0,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: false,
+        playlist: "",
+    }
+}
+
+priv fn meta_from_db_with(mut db: bsqlite.Database, path: str) -> Option<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "${TRACK_SELECT} WHERE path=? LIMIT 1",
+        [bsqlite.OwnedVal.text(path)],
+    )?
+    match rows.get(0) {
+        .Some(row) => .Some(track_from_row(row)),
+        .None => .None,
+    }
+}
+
+priv fn meta_from_db(db_path: str, path: str) -> Option<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    meta_from_db_with(mut db, path)?
+}
+
+priv fn query_tracks_with(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params)?
+    let out: Vec<Track> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => out.push(track_from_row(row)),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn query_tracks(db_path: str, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    query_tracks_with(mut db, sql, params)?
+}
+
+priv fn query_tracks_in_with(mut db: bsqlite.Database, paths: Vec<str>) -> Map<str, Track> needs { std.sys.Fs } {
+    let found: Map<str, Track> = Map.new()
+    let start: u64 = 0
+    while start < paths.len() {
+        let end = if start + 400 > paths.len() { paths.len() } else { start + 400 }
+        let sql = "${TRACK_SELECT} WHERE path IN ("
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(end - start)
+        for i in start..end {
+            if i > start {
+                sql.push(",")
+            }
+            sql.push("?")
+            params.push(bsqlite.OwnedVal.text(paths[i].clone()))
+        }
+        sql.push(")")
+        if (try db.query_params(sql, params)).ok() is .Some(rows) {
+            for i in 0..rows.len() {
+                match rows.get(i) {
+                    .Some(row) => {
+                        let track = track_from_row(row)
+                        found.insert(track.path.clone(), track)
+                    },
+                    .None => {},
+                }
+            }
+        }
+        start = end
+    }
+    found
+}
+
+priv fn query_tracks_in(db_path: str, paths: Vec<str>) -> Map<str, Track> needs { std.sys.Fs } {
+    let found: Map<str, Track> = Map.new()
+    if paths.len() == 0 {
+        return found
+    }
+    let .Some(db) = open_db_opt(db_path) else { return found }
+    defer bsqlite.Database.close(move db)
+    query_tracks_in_with(mut db, paths)
+}
+
+priv fn tracks_for_paths_with(mut db: bsqlite.Database, paths: Vec<str>) -> Vec<Track> needs { std.sys.Fs } {
+    let found = query_tracks_in_with(mut db, paths)
+    let out: Vec<Track> = Vec.with_capacity(paths.len())
+    for p in paths {
+        match found.get_view(p) {
+            .Some(track) => out.push(track.to_owned()),
+            .None => out.push(missing_track(p)),
+        }
+    }
+    out
+}
+
+/// Track rows for paths, falling back to the filename when the cache misses.
+pub fn tracks_for_paths(db_path: str, paths: Vec<str>) -> Vec<Track> needs { std.sys.Fs } {
+    let found = query_tracks_in(db_path, paths)
+    let out: Vec<Track> = Vec.with_capacity(paths.len())
+    for p in paths {
+        match found.get_view(p) {
+            .Some(track) => out.push(track.to_owned()),
+            .None => out.push(missing_track(p)),
+        }
+    }
+    out
+}
+
+priv fn query_paths_with(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params)?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => out.push(cell_str(row, 0)),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn query_paths(db_path: str, sql: str, params: [bsqlite.OwnedVal]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    query_paths_with(mut db, sql, params)?
+}
+
+priv fn query_pairs_with(mut db: bsqlite.Database, sql: str) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    let out: Vec<(str, i64)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => {
+                let name = cell_str(row, 0)
+                let count = if row.vals.len() > 1 { row.vals[1].as_i64() ?? 0 } else { 0 }
+                if name.len() > 0 {
+                    out.push((name, count))
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn query_pairs(db_path: str, sql: str) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    query_pairs_with(mut db, sql)?
+}
+
+priv fn query_count_with(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    match rows.get(0) {
+        .Some(row) => if row.vals.len() > 0 { row.vals[0].as_i64() ?? 0 } else { 0 },
+        .None => 0,
+    }
+}
+
+priv fn query_count(db_path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    query_count_with(mut db, sql)?
+}
+
+priv fn count_under_with(mut db: bsqlite.Database, dir: str) -> i64 needs { std.sys.Fs } {
+    let base = strip_trailing_slash(clean_path(dir))
+    let lo = "${base}/"
+    let hi = "${base}0"
+    let .Some(rows) = (try db.query_params(
+        "SELECT COUNT(*) FROM tracks WHERE path = ? OR (path >= ? AND path < ?)",
+        [bsqlite.OwnedVal.text(base), bsqlite.OwnedVal.text(lo), bsqlite.OwnedVal.text(hi)],
+    )).ok() else {
+        return 0
+    }
+    match rows.get(0) {
+        .Some(row) => if row.vals.len() > 0 { row.vals[0].as_i64() ?? 0 } else { 0 },
+        .None => 0,
+    }
+}
+
+priv struct CachedTrackRow {
+    path: str,
+    genre: str,
+    title: str,
+    artist: str,
+    album: str,
+    year: str,
+    label: str,
+    duration: f64,
+    liked: bool,
+}
+
+priv fn upsert_cached_with(mut db: bsqlite.Database, row: CachedTrackRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parent = parent_dir(row.path)
+    let (mtime, size) = file_stat(row.path)
+    exec_sql_with(
+        mut db,
+        "INSERT INTO tracks(path,genre,parent_dir,title,artist,album,year,label,duration,liked,mtime,size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET genre=excluded.genre, parent_dir=excluded.parent_dir, title=excluded.title, artist=excluded.artist, album=excluded.album, year=excluded.year, label=excluded.label, duration=excluded.duration, mtime=excluded.mtime, size=excluded.size",
+        [
+            bsqlite.OwnedVal.text(row.path),
+            bsqlite.OwnedVal.text(row.genre),
+            bsqlite.OwnedVal.text(parent),
+            bsqlite.OwnedVal.text(row.title),
+            bsqlite.OwnedVal.text(row.artist),
+            bsqlite.OwnedVal.text(row.album),
+            bsqlite.OwnedVal.text(row.year),
+            bsqlite.OwnedVal.text(row.label),
+            bsqlite.OwnedVal.Real(row.duration),
+            bsqlite.OwnedVal.Int(if row.liked { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(mtime),
+            bsqlite.OwnedVal.Int(size),
+        ],
+    )?
+}
+
+priv fn upsert_cached(db_path: str, row: CachedTrackRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    upsert_cached_with(mut db, row)?
+}
+
+priv fn load_file_stats_with(mut db: bsqlite.Database) -> Map<str, (i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, (i64, i64)> = Map.new()
+    let rows = db.query("SELECT path, mtime, size FROM tracks")?
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => {
+                out.insert(cell_str(row, 0), (cell_i64(row, 1), cell_i64(row, 2)))
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn load_file_stats(db_path: str, music_root: str) -> Option<Vec<(str, i64, i64)>> needs { std.sys.Fs } {
+    let base = strip_trailing_slash(clean_path(music_root))
+    let lo = "${base}/"
+    let hi = "${base}0"
+    let .Some(db) = open_db_opt(db_path) else { return .None }
+    defer bsqlite.Database.close(move db)
+    let .Some(rows) = (try db.query_params(
+        "SELECT path, mtime, size FROM tracks WHERE path = ? OR (path >= ? AND path < ?)",
+        [bsqlite.OwnedVal.text(base), bsqlite.OwnedVal.text(lo), bsqlite.OwnedVal.text(hi)],
+    )).ok() else {
+        return .None
+    }
+    let out: Vec<(str, i64, i64)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => out.push((cell_str(row, 0), cell_i64(row, 1), cell_i64(row, 2))),
+            .None => {},
+        }
+    }
+    .Some(out)
+}
+
+priv fn library_ready(db_path: str) -> bool needs { std.sys.Fs } {
+    if db_path.len() == 0 || !(std.sys.Fs.exists(db_path) ?? false) || is_dir(db_path) {
+        return false
+    }
+    let n = (try query_count(db_path, "SELECT COUNT(*) FROM tracks")).ok() ?? 0
+    n > 0
+}

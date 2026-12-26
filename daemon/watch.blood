@@ -1,0 +1,275 @@
+namespace daemon
+
+priv const WATCH_POLL_NS: u64 = 1000000000u64
+priv const MAX_MPRIS_RESTARTS: u64 = 5u64
+priv const MPRIS_BACKOFF_BASE_NS: u64 = 1000000000u64
+
+@derive(Copy)
+priv struct WatchState {
+    dirty: bool,
+    due_at: i64,
+    last_ns: u64,
+    reattach: bool,
+}
+
+priv fn watch_state_new() -> WatchState {
+    WatchState {
+        dirty: false,
+        due_at: 0,
+        last_ns: 0u64,
+        reattach: false,
+    }
+}
+
+priv linear struct MprisRunner {
+    bin: str,
+    child: Option<std.sys.IoChild>,
+    restarts: u64,
+    next_restart_ns: u64,
+    enabled: bool,
+}
+
+priv fn mpris_spawn(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if bin.len() == 0u64 {
+        return .None
+    }
+    let cmd = std.sys.command(bin)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try {
+        Option.Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.IoChild>.None,
+    }
+}
+
+priv fn mpris_start(blood_bin: str) -> MprisRunner needs { std.sys.Process, std.sys.Fs } {
+    let mpris_bin = blood_bin.clone()
+    mpris_bin.push("-mpris")
+    let exists = std.sys.Fs.exists(mpris_bin) ?? false
+    let child: Option<std.sys.IoChild> = if exists { mpris_spawn(mpris_bin) } else { .None }
+    MprisRunner {
+        bin: mpris_bin,
+        child: move child,
+        restarts: 0u64,
+        next_restart_ns: 0u64,
+        enabled: exists,
+    }
+}
+
+priv fn mpris_close(move m: MprisRunner) needs { std.sys.Process } {
+    let MprisRunner { bin: _, child, restarts: _, next_restart_ns: _, enabled: _ } = move m
+    match move child {
+        .Some(held) => std.sys.IoChild.abort(move held),
+        .None => {},
+    }
+}
+
+priv fn mpris_tick(move m: MprisRunner, now_ns: u64) -> MprisRunner needs { std.sys.Process, std.Log } {
+    let MprisRunner { bin, child, restarts, next_restart_ns, enabled } = move m
+    match move child {
+        .Some(held) => {
+            let done: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut held)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            }
+            match done {
+                .Some(_) => {
+                    let _ = try {
+                        std.sys.IoChild.close_exit(move held)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => std.sys.Exit.Unknown,
+                    }
+                    let next_restarts = restarts + 1u64
+                    if next_restarts <= MAX_MPRIS_RESTARTS {
+                        let shift = if restarts > 4u64 { 4u64 } else { restarts }
+                        let delay_ns = MPRIS_BACKOFF_BASE_NS << shift
+                        std.Log.warn("mpris exited unexpectedly; scheduling restart", [
+                            std.log.Field.Int("attempt", next_restarts.to_i64()),
+                        ])
+                        MprisRunner {
+                            bin: bin,
+                            child: .None,
+                            restarts: next_restarts,
+                            next_restart_ns: now_ns + delay_ns,
+                            enabled: enabled,
+                        }
+                    } else {
+                        std.Log.warn("mpris exited repeatedly; giving up restarts")
+                        MprisRunner {
+                            bin: bin,
+                            child: .None,
+                            restarts: next_restarts,
+                            next_restart_ns: 0u64,
+                            enabled: false,
+                        }
+                    }
+                },
+                .None => MprisRunner {
+                    bin: bin,
+                    child: .Some(held),
+                    restarts: restarts,
+                    next_restart_ns: next_restart_ns,
+                    enabled: enabled,
+                },
+            }
+        },
+        .None => {
+            if enabled && restarts <= MAX_MPRIS_RESTARTS && next_restart_ns > 0u64 && now_ns >= next_restart_ns {
+                let next_child = mpris_spawn(bin)
+                let next_ns = if next_child is .Some(_) { 0u64 } else { now_ns + MPRIS_BACKOFF_BASE_NS * 4u64 }
+                MprisRunner {
+                    bin: bin,
+                    child: move next_child,
+                    restarts: restarts,
+                    next_restart_ns: next_ns,
+                    enabled: enabled,
+                }
+            } else {
+                MprisRunner {
+                    bin: bin,
+                    child: .None,
+                    restarts: restarts,
+                    next_restart_ns: next_restart_ns,
+                    enabled: enabled,
+                }
+            }
+        },
+    }
+}
+
+priv fn is_audio_ext(path: str) -> bool {
+    let low = std.text.lower(path)
+    low.ends_with(".mp3")
+        || low.ends_with(".flac")
+        || low.ends_with(".ogg")
+        || low.ends_with(".opus")
+        || low.ends_with(".m4a")
+        || low.ends_with(".wav")
+        || low.ends_with(".aac")
+        || low.ends_with(".wma")
+        || low.ends_with(".aiff")
+        || low.ends_with(".aif")
+        || low.ends_with(".alac")
+        || low.ends_with(".wv")
+}
+
+priv fn open_music_watcher(music_root: str, incoming_dir: str) -> Option<watch.Watch> needs { std.sys.Fs, std.Log } {
+    let cfg = watch.Config {
+        ignore: [".evoplayer", ".git", ".blood", "*.tmp", "*.part"],
+        coalesce_ms: 800u64,
+        gitignore: false,
+    }
+    let opened: Option<watch.Watch> = try {
+        .Some(watch.Watch.open(move cfg)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match move opened {
+        .None => {
+            std.Log.warn("filesystem watcher unavailable")
+            .None
+        },
+        .Some(held) => {
+            let attached: i64 = 0
+            if music_root.len() > 0u64 && (std.sys.Fs.exists(music_root) ?? false) {
+                if watch.Watch.attach(mut held, music_root) is .Some(_) {
+                    attached += 1
+                }
+            }
+            if incoming_dir.len() > 0u64 && incoming_dir != music_root && (std.sys.Fs.exists(incoming_dir) ?? false) {
+                if watch.Watch.attach(mut held, incoming_dir) is .Some(_) {
+                    attached += 1
+                }
+            }
+            if attached > 0 {
+                std.Log.info("filesystem watcher attached", [std.log.Field.Int("roots", attached), std.log.Field.Str("music_root", music_root)])
+                .Some(held)
+            } else {
+                watch.Watch.close(move held)
+                .None
+            }
+        },
+    }
+}
+
+priv fn close_music_watcher(move w: Option<watch.Watch>) needs { std.sys.Fs } {
+    match move w {
+        .Some(held) => watch.Watch.close(move held),
+        .None => {},
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0u64 {
+        path.clone()
+    } else {
+        parts[parts.len() - 1u64].clone()
+    }
+}
+
+priv fn watch_event_relevant(ev: watch.Event) -> bool needs { std.sys.Fs } {
+    if is_audio_ext(ev.path) {
+        return true
+    }
+    let lower = std.text.lower(ev.path)
+    if lower.ends_with(".tmp")
+        || lower.ends_with(".part")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".sqlite3-wal")
+        || lower.ends_with(".sqlite3-shm")
+        || lower.ends_with(".log")
+        || lower.ends_with(".json")
+        || lower.ends_with(".m3u")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".nfo")
+        || lower.ends_with(".lrc")
+    {
+        return false
+    }
+    if ev.kind is .Delete {
+        // Only treat non-audio deletes as potentially relevant when the path looks like a directory (no file extension).
+        let base = path_basename(ev.path)
+        return base.len() > 0u64 && !base.contains(".")
+    }
+    let is_dir = try {
+        std.sys.Fs.stat(ev.path)?.kind is .Dir
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    is_dir
+}
+
+priv fn poll_music_watcher(move w: Option<watch.Watch>) -> (Option<watch.Watch>, i64) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    match move w {
+        .None => (.None, 0),
+        .Some(held) => {
+            let evs: Vec<watch.Event> = []
+            let _ = try {
+                watch.Watch.next_batch(mut held, mut evs, 0u64)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => 0u64,
+            }
+            let overflows: Vec<watch.Overflow> = []
+            let ov_count = watch.Watch.take_overflow(mut held, mut overflows)
+            let hits: i64 = ov_count.to_i64()
+            for ev in evs {
+                if watch_event_relevant(ev) {
+                    hits += 1
+                }
+            }
+            (.Some(held), hits)
+        },
+    }
+}

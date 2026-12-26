@@ -2,21 +2,31 @@ namespace paths
 
 /// Runtime, cache, and socket locations for the Blood evoplayer.
 pub struct Env {
-    music_root: str,
-    state_dir: str,
-    cache_dir: str,
-    socket_path: str,
-    library_db: str,
-    player_state: str,
-    likes_file: str,
-    playlist_dir: str,
-    incoming_dir: str,
-    music_config: str,
-    blood_bin: str,
+    pub music_root: str,
+    pub state_dir: str,
+    pub cache_dir: str,
+    pub socket_path: str,
+    pub library_db: str,
+    pub player_state: str,
+    pub likes_file: str,
+    pub playlist_dir: str,
+    pub incoming_dir: str,
+    pub music_config: str,
+    pub blood_bin: str,
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
-    std.sys.Env.var(name) ?? fallback
+    env_non_empty(name) ?? fallback.clone()
 }
 
 priv fn home_dir() -> str needs { std.sys.Env } {
@@ -24,16 +34,11 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn xdg_runtime() -> str needs { std.sys.Env } {
-    let from_env = (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").trim()
-    if from_env.len() > 0 {
+    if env_non_empty("XDG_RUNTIME_DIR") is .Some(from_env) {
         return from_env
     }
     match std.os.current_euid() {
-        .Some(uid) => {
-            let dir = "/tmp/evoplayer-"
-            std.text.push_u64(mut dir, uid.to_u64())
-            dir
-        },
+        .Some(uid) => "/tmp/evoplayer-${uid}",
         .None => std.path.join(xdg_cache(), "evoplayer"),
     }
 }
@@ -48,10 +53,78 @@ priv fn xdg_config() -> str needs { std.sys.Env } {
     env_or("XDG_CONFIG_HOME", fallback)
 }
 
+priv fn strip_comment(raw: str) -> str {
+    let bs: [u8] = raw
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return raw[0..i].trim()
+        }
+    }
+    raw.trim()
+}
+
+priv fn unescape_toml_basic(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    loop (i: u64 = 0) {
+        if i >= bs.len() {
+            break
+        }
+        let b = bs[i]
+        if b == '\\' && i + 1 < bs.len() {
+            let next = bs[i + 1]
+            if next == 'n' {
+                out.push_byte('\n')
+            } else if next == 'r' {
+                out.push_byte('\r')
+            } else if next == 't' {
+                out.push_byte('\t')
+            } else if next == '"' {
+                out.push_byte('"')
+            } else if next == '\\' {
+                out.push_byte('\\')
+            } else {
+                out.push_byte(next)
+            }
+            continue(i + 2)
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    std.bytes.Bytes.into_str(move out) ?? raw.clone()
+}
+
 priv fn strip_toml_quotes(raw: str) -> str {
-    let trimmed = raw.trim()
+    let trimmed = strip_comment(raw)
     if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
-        return trimmed[1..trimmed.len() - 1].clone()
+        let inner = trimmed[1..trimmed.len() - 1].clone()
+        return unescape_toml_basic(inner)
     }
     if trimmed.len() >= 2 && trimmed.starts_with("'") && trimmed.ends_with("'") {
         return trimmed[1..trimmed.len() - 1].clone()
@@ -60,45 +133,55 @@ priv fn strip_toml_quotes(raw: str) -> str {
 }
 
 priv fn config_root(music_config: str) -> str needs { std.sys.Fs } {
-    if music_config.len() == 0 {
+    if music_config.is_empty() {
         return ""
     }
     let text = std.sys.Fs.read_text(music_config) ?? ""
+    let bs: [u8] = text
     let in_paths = false
-    for line in text.lines() {
-        let trimmed = line.trim()
-        if trimmed.len() == 0 || trimmed.starts_with("#") {
+    let at: u64 = 0
+    while at < bs.len() {
+        let start = at
+        let end = std.bytes.next_line(bs, mut at)
+        let trimmed = text[start..end].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
             continue
         }
         if trimmed.starts_with("[") {
-            in_paths = trimmed == "[paths]"
+            in_paths = strip_comment(trimmed) == "[paths]"
             continue
         }
         if !in_paths {
             continue
         }
-        let parts = trimmed.split("=")
-        if parts.len() >= 2 && parts[0].trim() == "root" {
-            return strip_toml_quotes(trimmed[parts[0].len() + 1..])
+        let pair: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(trimmed, "=")?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        if pair is .Some(p) {
+            if p.before.trim() == "root" {
+                return strip_toml_quotes(p.after)
+            }
         }
     }
     ""
 }
 
 priv fn music_root(music_config: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let configured = std.sys.Env.var("EVOPLAYER_ROOT") ?? ""
-    if configured.len() > 0 {
+    if env_non_empty("EVOPLAYER_ROOT") is .Some(configured) {
         return configured
     }
     let from_toml = config_root(music_config)
-    if from_toml.len() > 0 && (std.sys.Fs.exists(from_toml) ?? false) {
+    if !from_toml.is_empty() && (std.sys.Fs.exists(from_toml) ?? false) {
         return from_toml
     }
-    let lower = std.path.join(home_dir(), "music")
+    let home = home_dir()
+    let lower = std.path.join(home, "music")
     if std.sys.Fs.exists(lower) ?? false {
         return lower
     }
-    let upper = std.path.join(home_dir(), "Music")
+    let upper = std.path.join(home, "Music")
     if std.sys.Fs.exists(upper) ?? false {
         return upper
     }
@@ -143,26 +226,34 @@ priv fn default_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
 
 /// Loads evoplayer paths. Override the socket with `EVOPLAYER_SOCKET`.
 pub fn load() -> Env needs { std.sys.Env, std.sys.Fs } {
-    let music_config = std.sys.Env.var("EVOPLAYER_MUSIC_CONFIG") ?? std.path.join(xdg_config(), "evoplayer/music.toml")
+    let music_config = env_non_empty("EVOPLAYER_MUSIC_CONFIG")
+        ?? std.path.join(xdg_config(), "evoplayer/music.toml")
     let root = music_root(music_config)
-    let state = std.sys.Env.var("EVO_PLAYER_MUSIC_STATE") ?? std.path.join(root, ".evoplayer")
-    let cache = std.sys.Env.var("EVO_PLAYER_MUSIC_CACHE") ?? std.path.join(xdg_cache(), "evoplayer")
-    let socket = std.sys.Env.var("EVOPLAYER_SOCKET")
-        ?? std.sys.Env.var("EVOPLAYER_BLOOD_SOCKET")
+    let state = env_non_empty("EVO_PLAYER_MUSIC_STATE")
+        ?? std.path.join(root, ".evoplayer")
+    let cache = env_non_empty("EVO_PLAYER_MUSIC_CACHE")
+        ?? std.path.join(xdg_cache(), "evoplayer")
+    let socket = env_non_empty("EVOPLAYER_SOCKET")
+        ?? env_non_empty("EVOPLAYER_BLOOD_SOCKET")
         ?? std.path.join(xdg_runtime(), "evoplayer.sock")
-    let blood_bin = std.sys.Env.var("EVOPLAYER_BIN")
-        ?? std.sys.Env.var("EVOPLAYER_BLOOD_BIN")
+    let blood_bin = env_non_empty("EVOPLAYER_BIN")
+        ?? env_non_empty("EVOPLAYER_BLOOD_BIN")
         ?? default_blood_bin()
+    let library_db = std.path.join(cache, "library.sqlite3")
+    let player_state = std.path.join(state, "player.json")
+    let likes_file = std.path.join(state, "likes.json")
+    let playlist_dir = std.path.join(state, "playlists")
+    let incoming_dir = std.path.join(state, "incoming")
     Env {
         music_root: root,
-        state_dir: state.clone(),
-        cache_dir: cache.clone(),
+        state_dir: state,
+        cache_dir: cache,
         socket_path: socket,
-        library_db: std.path.join(cache, "library.sqlite3"),
-        player_state: std.path.join(state, "player.json"),
-        likes_file: std.path.join(state, "likes.json"),
-        playlist_dir: std.path.join(state, "playlists"),
-        incoming_dir: std.path.join(state, "incoming"),
+        library_db: library_db,
+        player_state: player_state,
+        likes_file: likes_file,
+        playlist_dir: playlist_dir,
+        incoming_dir: incoming_dir,
         music_config: music_config,
         blood_bin: blood_bin,
     }
@@ -187,25 +278,35 @@ test "socket fallback never uses bare /tmp/evoplayer.sock" {
         assert env.socket_path != "/tmp/evoplayer.sock"
         assert env.socket_path.ends_with("/evoplayer.sock")
         match std.os.current_euid() {
-            .Some(uid) => {
-                let want = "/tmp/evoplayer-"
-                std.text.push_u64(mut want, uid.to_u64())
-                want.push("/evoplayer.sock")
-                assert env.socket_path == want
-            },
+            .Some(uid) => assert env.socket_path == "/tmp/evoplayer-${uid}/evoplayer.sock",
             .None => assert env.socket_path.contains("/evoplayer/evoplayer.sock"),
         }
     }
 }
 
-test "music_root reads paths.root from music.toml" {
+test "music_root reads paths.root from music.toml with comments and escapes" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/tester/.config")
         std.sys.Fs.make_dir_all("/home/tester/.config/evoplayer")?
-        std.sys.Fs.make_dir_all("/mnt/custom-music")?
-        std.sys.write_text("/home/tester/.config/evoplayer/music.toml", "[paths]\nroot = \"/mnt/custom-music\"\n")?
+        std.sys.Fs.make_dir_all("/mnt/custom \"music\"\\dir")?
+        std.sys.write_text(
+            "/home/tester/.config/evoplayer/music.toml",
+            "[paths] # header comment\nroot = \"/mnt/custom \\\"music\\\"\\\\dir\" # inline comment\n",
+        )?
         let env = load()
-        assert env.music_root == "/mnt/custom-music"
+        assert env.music_root == "/mnt/custom \"music\"\\dir"
+    }
+}
+
+test "empty env vars are treated as unset" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "   ")
+        std.sys.Env.Test.set("EVOPLAYER_SOCKET", "")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/42")
+        let env = load()
+        assert env.music_config == "/tmp/.config/evoplayer/music.toml"
+        assert env.socket_path == "/run/user/42/evoplayer.sock"
     }
 }

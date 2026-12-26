@@ -1,0 +1,909 @@
+namespace termui
+
+@derive(Copy, Eq)
+pub enum ViewTab {
+    Queue
+    Playlists
+    Genres
+    Mixes
+}
+
+@derive(Copy, Eq)
+pub enum OpenKind {
+    None
+    Playlist
+    Genre
+}
+
+@derive(Copy, Eq)
+pub enum PlayState {
+    Stopped
+    Playing
+    Paused
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Toggle
+    Next
+    Prev
+    Like
+    Shuffle
+    Repeat
+    VolDown
+    VolUp
+    ShowQueue
+    ShowPlaylists
+    ShowGenres
+    ShowMixes
+    NextTab
+    PrevTab
+    OpenSearch
+    CloseSearch
+    SearchBackspace
+    SearchChar { ch: u32 }
+    SearchConfirm
+    ToggleHelp
+    CloseHelp
+    Back
+    StepSel { delta: i64 }
+    SelectFirst
+    SelectLast
+    Activate
+    PlayIndex { index: i64 }
+    LikeIndex { index: i64 }
+    OpenIndex { index: i64 }
+    SeekFraction { permille: i64 }
+    Quit
+}
+
+pub struct TrackRow {
+    pub path: str,
+    pub title: str,
+    pub artist: str,
+    pub album: str,
+    pub genre: str,
+    pub year: str,
+    pub label: str,
+    pub duration: str,
+    pub duration_sec: f64,
+    pub thumb: str,
+    pub art: str,
+    pub liked: bool,
+}
+
+pub struct IndexRow {
+    pub name: str,
+    pub count: i64,
+    pub kind: str,
+    pub thumb: str,
+}
+
+pub struct ArtImage {
+    pub path: str,
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    pub png_b64: str,
+    pub sent: bool,
+    pub failed: bool,
+}
+
+pub struct Model {
+    pub title: str,
+    pub artist: str,
+    pub album: str,
+    pub genre: str,
+    pub year: str,
+    pub label: str,
+    pub state: PlayState,
+    pub path: str,
+    pub art: str,
+    pub liked: bool,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub volume: i64,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub position: str,
+    pub duration: str,
+    pub queue_count: i64,
+    pub playlist_count: i64,
+    pub genre_count: i64,
+    pub mix_count: i64,
+    pub queue_seconds: f64,
+    pub view: ViewTab,
+    pub open_name: str,
+    pub open_kind: OpenKind,
+    pub query: str,
+    pub search_focus: bool,
+    pub help_open: bool,
+    pub tracks: Vec<TrackRow>,
+    pub index_rows: Vec<IndexRow>,
+    pub sel: i64,
+    pub scroll: i64,
+    pub page_size: i64,
+    pub wave: Vec<i64>,
+    pub wave_path: str,
+    pub viz: Vec<f64>,
+    pub arts: Vec<ArtImage>,
+    pub evicted_ids: Vec<u32>,
+    pub art_placed: bool,
+    pub error: str,
+    pub socket: str,
+    pub home: str,
+    pub pal: TuiPalette,
+    pub cols: u16,
+    pub rows: u16,
+    pub kitty: bool,
+    pub art_dirty: bool,
+    pub playing_index: i64,
+}
+
+pub fn blank_model(move socket: str) -> Model {
+    Model {
+        title: "nothing playing",
+        artist: "",
+        album: "",
+        genre: "",
+        year: "",
+        label: "",
+        state: PlayState.Stopped,
+        path: "",
+        art: "",
+        liked: false,
+        shuffle: false,
+        repeat: false,
+        volume: 100,
+        position_sec: 0.0,
+        duration_sec: 0.0,
+        position: "0:00",
+        duration: "0:00",
+        queue_count: 0,
+        playlist_count: 0,
+        genre_count: 0,
+        mix_count: 0,
+        queue_seconds: 0.0,
+        view: ViewTab.Queue,
+        open_name: "",
+        open_kind: OpenKind.None,
+        query: "",
+        search_focus: false,
+        help_open: false,
+        tracks: [],
+        index_rows: [],
+        sel: 0,
+        scroll: 0,
+        page_size: 16,
+        wave: [],
+        wave_path: "",
+        viz: [],
+        arts: [],
+        evicted_ids: [],
+        art_placed: false,
+        error: "",
+        socket: socket,
+        home: "",
+        pal: default_palette(),
+        cols: 80,
+        rows: 24,
+        kitty: false,
+        art_dirty: true,
+        playing_index: -1,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn view_tab_next(tab: ViewTab) -> ViewTab {
+    match tab {
+        .Queue => ViewTab.Playlists,
+        .Playlists => ViewTab.Genres,
+        .Genres => ViewTab.Mixes,
+        .Mixes => ViewTab.Queue,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn view_tab_prev(tab: ViewTab) -> ViewTab {
+    match tab {
+        .Queue => ViewTab.Mixes,
+        .Playlists => ViewTab.Queue,
+        .Genres => ViewTab.Playlists,
+        .Mixes => ViewTab.Genres,
+    }
+}
+
+pub fn parse_play_state(raw: str) -> PlayState {
+    if raw == "playing" {
+        PlayState.Playing
+    } else if raw == "paused" {
+        PlayState.Paused
+    } else {
+        PlayState.Stopped
+    }
+}
+
+pub fn clock_label(sec: f64) -> str {
+    let total = if sec < 0.0 || sec != sec { 0i64 } else { sec.to_i64() }
+    let mins = total / 60
+    let secs = total - mins * 60
+    let out = ""
+    std.text.push_i64(mut out, mins)
+    out.push(":")
+    if secs < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, secs)
+    out
+}
+
+pub fn long_clock(sec: f64) -> str {
+    let total = if sec < 0.0 || sec != sec { 0i64 } else { sec.to_i64() }
+    let hours = total / 3600
+    let mins = (total - hours * 3600) / 60
+    let out = ""
+    if hours > 0 {
+        std.text.push_i64(mut out, hours)
+        out.push("h ")
+    }
+    std.text.push_i64(mut out, mins)
+    out.push("m")
+    out
+}
+
+pub fn display_width(s: str) -> u64 {
+    let w: u64 = 0u64
+    for ch in std.text.chars(s) {
+        w += std.text.char_width(ch)
+    }
+    w
+}
+
+pub fn truncate_utf8(s: str, max_cols: u64) -> str {
+    if max_cols == 0u64 || s.len() == 0u64 {
+        return ""
+    }
+    if display_width(s) <= max_cols {
+        return s.clone()
+    }
+    if max_cols == 1u64 {
+        return "…"
+    }
+    let limit = max_cols - 1u64
+    let b = std.text.Builder.with_capacity(s.len())
+    let used: u64 = 0u64
+    for ch in std.text.chars(s) {
+        let cw = std.text.char_width(ch)
+        if used + cw > limit {
+            break
+        }
+        b.push_char(ch)
+        used += cw
+    }
+    b.push_str("…")
+    b.finish()
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if width == 0u64 { return "" }
+    let t = truncate_utf8(s, width)
+    let w = display_width(t)
+    if w >= width { return t }
+    let b = std.text.Builder.with_capacity(t.len() + (width - w))
+    b.push_str(t)
+    let rem = width - w
+    let i: u64 = 0u64
+    while i < rem {
+        b.push_str(" ")
+        i += 1u64
+    }
+    b.finish()
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    if width == 0u64 { return "" }
+    let t = truncate_utf8(s, width)
+    let w = display_width(t)
+    if w >= width { return t }
+    let b = std.text.Builder.with_capacity(t.len() + (width - w))
+    let rem = width - w
+    let i: u64 = 0u64
+    while i < rem {
+        b.push_str(" ")
+        i += 1u64
+    }
+    b.push_str(t)
+    b.finish()
+}
+
+pub fn sanitize_inline(raw: str) -> str {
+    terminal.sanitize(raw)
+}
+
+pub fn is_search_active(s: Model) -> bool {
+    s.query.trim().len() > 0u64
+}
+
+pub fn showing_index(s: Model) -> bool {
+    !is_search_active(s)
+        && s.open_name.len() == 0u64
+        && (s.view == ViewTab.Playlists || s.view == ViewTab.Genres)
+}
+
+pub fn list_len(s: Model) -> i64 {
+    if showing_index(s) {
+        s.index_rows.len().to_i64()
+    } else {
+        s.tracks.len().to_i64()
+    }
+}
+
+pub fn nav_strip_height(cols: u16, rows: u16) -> u16 {
+    if rows >= 28u16 && cols >= 68u16 { 3u16 } else { 1u16 }
+}
+
+pub fn now_panel_height(rows: u16) -> u16 {
+    if rows >= 32u16 {
+        10u16
+    } else if rows >= 24u16 {
+        8u16
+    } else {
+        6u16
+    }
+}
+
+pub fn compute_page_size(cols: u16, rows: u16) -> i64 {
+    let nav_h = nav_strip_height(cols, rows)
+    let now_h = now_panel_height(rows)
+    let list_h = if rows > nav_h + now_h { rows - nav_h - now_h } else { 3u16 }
+    // 2 border rows + 1 header row when interior >= 4
+    let inner_h = if list_h > 2u16 { list_h - 2u16 } else { 1u16 }
+    let header_h: u16 = if inner_h >= 4u16 { 1u16 } else { 0u16 }
+    let vis = if inner_h > header_h { inner_h - header_h } else { 1u16 }
+    vis.to_i64()
+}
+
+pub fn visible_rows(s: Model) -> i64 {
+    if s.page_size > 0 { s.page_size } else { compute_page_size(s.cols, s.rows) }
+}
+
+pub fn clamp_sel(mut s: Model) {
+    let n = list_len(s)
+    if n <= 0 {
+        s.sel = 0
+        s.scroll = 0
+        return
+    }
+    if s.sel < 0 {
+        s.sel = 0
+    }
+    if s.sel >= n {
+        s.sel = n - 1
+    }
+}
+
+pub fn ensure_visible(mut s: Model) {
+    let n = list_len(s)
+    if n <= 0 {
+        s.sel = 0
+        s.scroll = 0
+        return
+    }
+    clamp_sel(mut s)
+    let vis = visible_rows(s)
+    if s.sel < s.scroll {
+        s.scroll = s.sel
+    }
+    if s.sel >= s.scroll + vis {
+        s.scroll = s.sel - vis + 1
+    }
+    let max_scroll = if n > vis { n - vis } else { 0 }
+    if s.scroll > max_scroll {
+        s.scroll = max_scroll
+    }
+    if s.scroll < 0 {
+        s.scroll = 0
+    }
+}
+
+pub fn sync_layout_metrics(mut s: Model, cols: u16, rows: u16) {
+    s.cols = cols
+    s.rows = rows
+    s.page_size = compute_page_size(cols, rows)
+    ensure_visible(mut s)
+}
+
+pub fn search_backspace(mut s: Model) -> bool {
+    if s.query.len() == 0u64 {
+        return false
+    }
+    let cut = s.query.floor_char_boundary(s.query.len() - 1u64)
+    s.query = s.query[0u64..cut].clone()
+    true
+}
+
+pub fn search_push_char(mut s: Model, ch: u32) -> bool {
+    if ch < 32u32 || ch == 127u32 {
+        return false
+    }
+    match std.text.Char.check(ch) {
+        .Some(c) => {
+            let b = std.text.Builder.with_capacity(s.query.len() + 4u64)
+            b.push_str(s.query)
+            b.push_char(c)
+            s.query = b.finish()
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn search_push_paste(mut s: Model, text: str) -> bool {
+    let cleaned = sanitize_inline(text)
+    if cleaned.len() == 0u64 {
+        return false
+    }
+    let b = std.text.Builder.with_capacity(s.query.len() + cleaned.len())
+    b.push_str(s.query)
+    let added = false
+    for cp in cleaned.chars() {
+        if cp >= 32u32 && cp != 127u32 {
+            match std.text.Char.check(cp) {
+                .Some(ch) => {
+                    b.push_char(ch)
+                    added = true
+                },
+                .None => {},
+            }
+        }
+    }
+    if added {
+        s.query = b.finish()
+    }
+    added
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => match x.as_i64() {
+                .Some(n) => {
+                    let out = ""
+                    std.text.push_i64(mut out, n)
+                    out
+                },
+                .None => match x.as_f64() {
+                    .Some(n) => {
+                        let out = ""
+                        std.text.push_i64(mut out, n.to_i64())
+                        out
+                    },
+                    .None => "",
+                },
+            },
+        },
+        .None => "",
+    }
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn json_f64(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64() ?? (x.as_i64() ?? 0).to_f64(),
+        .None => 0.0,
+    }
+}
+
+priv fn json_i64(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64() ?? (x.as_f64() ?? 0.0).to_i64(),
+        .None => 0,
+    }
+}
+
+pub fn call_daemon(socket: str, method: str, params: std.json.Value) -> ipc.Response needs { std.sys.Unix, std.sys.Net } {
+    try {
+        ipc.call(socket, 1, method, params)?
+    } catch {
+        std.sys.IoError { .. } => ipc.Response { id: 0, ok: false, code: "unavailable", error: "daemon offline", data: std.json.Value.Null },
+        std.Malformed { .. } => ipc.Response { id: 0, ok: false, code: "unavailable", error: "bad daemon reply", data: std.json.Value.Null },
+        ipc.ProtocolError { .. } => ipc.Response { id: 0, ok: false, code: "unavailable", error: "bad daemon reply", data: std.json.Value.Null },
+    }
+}
+
+pub fn row_from(item: std.json.Value) -> TrackRow {
+    let duration_sec = json_f64(item, "duration")
+    let label = json_str(item, "duration_label")
+    let clock = if label.len() > 0u64 && label != "0:00" { label } else { clock_label(duration_sec) }
+    let thumb = json_str(item, "thumb")
+    let art = json_str(item, "art")
+    TrackRow {
+        path: json_str(item, "path"),
+        title: json_str(item, "title"),
+        artist: json_str(item, "artist"),
+        album: json_str(item, "album"),
+        genre: json_str(item, "genre"),
+        year: json_str(item, "year"),
+        label: json_str(item, "label"),
+        duration: clock,
+        duration_sec: duration_sec,
+        thumb: if thumb.len() > 0u64 { thumb } else { art.clone() },
+        art: art,
+        liked: json_bool(item, "liked"),
+    }
+}
+
+pub fn rows_from(data: std.json.Value) -> Vec<TrackRow> {
+    let out: Vec<TrackRow> = []
+    let list = if data.is_array() {
+        data
+    } else {
+        match data.get_view("items") {
+            .Some(v) => v.to_owned(),
+            .None => match data.get_view("tracks") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            },
+        }
+    }
+    if !list.is_array() {
+        return out
+    }
+    loop (i: u64 = 0u64) {
+        if i >= list.len() {
+            break
+        }
+        match list.at_view(i) {
+            .Some(item) => out.push(row_from(item.to_owned())),
+            .None => {},
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn index_from(data: std.json.Value) -> Vec<IndexRow> {
+    let out: Vec<IndexRow> = []
+    if !data.is_array() {
+        return out
+    }
+    loop (i: u64 = 0u64) {
+        if i >= data.len() {
+            break
+        }
+        match data.at_view(i) {
+            .Some(item) => {
+                let owned = item.to_owned()
+                let thumb = json_str(owned, "thumb")
+                let art = json_str(owned, "art")
+                out.push(IndexRow {
+                    name: json_str(owned, "name"),
+                    count: json_i64(owned, "count"),
+                    kind: json_str(owned, "kind"),
+                    thumb: if thumb.len() > 0u64 { thumb } else { art },
+                })
+            },
+            .None => {},
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn apply_state(mut s: Model, data: std.json.Value) needs { std.sys.Fs } {
+    let title = json_str(data, "title")
+    s.title = if title.len() > 0u64 { title } else { "nothing playing" }
+    s.artist = json_str(data, "artist")
+    s.album = json_str(data, "album")
+    s.genre = json_str(data, "genre")
+    s.year = json_str(data, "year")
+    s.label = json_str(data, "label")
+    s.state = parse_play_state(json_str(data, "state"))
+    s.path = json_str(data, "path")
+    let new_art = json_str(data, "art")
+    if new_art != s.art {
+        s.art = new_art
+        s.art_dirty = true
+    }
+    s.liked = json_bool(data, "liked")
+    s.shuffle = json_bool(data, "shuffle")
+    s.repeat = json_bool(data, "repeat")
+    s.volume = json_i64(data, "volume")
+    s.position_sec = json_f64(data, "position")
+    s.duration_sec = json_f64(data, "duration")
+    let pos = json_str(data, "position_label")
+    let dur = json_str(data, "duration_label")
+    s.position = if pos.len() > 0u64 { pos } else { clock_label(s.position_sec) }
+    s.duration = if dur.len() > 0u64 { dur } else { clock_label(s.duration_sec) }
+    let count = json_i64(data, "playlist_count")
+    if count > 0 {
+        s.queue_count = count
+    }
+    let wave = json_str(data, "waveform")
+    if wave != s.wave_path {
+        s.wave_path = wave
+        s.wave = load_wave(s.wave_path)
+    }
+}
+
+pub fn apply_viz(mut s: Model, data: std.json.Value) -> bool {
+    let levels: Vec<f64> = []
+    match data.get_view("levels") {
+        .Some(v) => {
+            if v.is_array() {
+                loop (i: u64 = 0u64) {
+                    if i >= v.len() {
+                        break
+                    }
+                    match v.at_view(i) {
+                        .Some(item) => levels.push(item.as_f64() ?? 0.0),
+                        .None => levels.push(0.0),
+                    }
+                    continue(i + 1u64)
+                }
+            }
+        },
+        .None => {},
+    }
+    let changed = levels.len() != s.viz.len()
+    if !changed {
+        loop (i: u64 = 0u64) {
+            if i >= levels.len() {
+                break
+            }
+            if levels[i] != s.viz[i] {
+                changed = true
+                break
+            }
+            continue(i + 1u64)
+        }
+    }
+    s.viz = levels
+    changed
+}
+
+pub fn load_wave(path: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    if path.len() == 0u64 {
+        return out
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    match parsed.get_view("data") {
+        .Some(data) => {
+            if data.is_array() {
+                loop (i: u64 = 0u64) {
+                    if i >= data.len() {
+                        break
+                    }
+                    match data.at_view(i) {
+                        .Some(item) => out.push(item.as_i64() ?? (item.as_f64() ?? 0.0).to_i64()),
+                        .None => out.push(0),
+                    }
+                    continue(i + 1u64)
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn refresh_counts(mut s: Model) needs { std.sys.Unix, std.sys.Net } {
+    let playlists = call_daemon(s.socket, "library.playlist.list", std.json.Value.Null)
+    if playlists.ok {
+        let rows = index_from(playlists.data)
+        let others: i64 = 0
+        let mixes: i64 = 0
+        loop (i: u64 = 0u64) {
+            if i >= rows.len() {
+                break
+            }
+            if rows[i].name == "mixes" {
+                mixes = rows[i].count
+            } else if rows[i].name != "all" && rows[i].name != "current" && rows[i].name.len() > 0u64 {
+                others += 1
+            }
+            continue(i + 1u64)
+        }
+        s.playlist_count = others
+        s.mix_count = mixes
+    }
+    let genres = std.json.object()
+    genres.push("kind", std.json.Value.Str("genre"))
+    let g_resp = call_daemon(s.socket, "library.index", genres.finish())
+    if g_resp.ok {
+        s.genre_count = index_from(g_resp.data).len().to_i64()
+    }
+}
+
+priv fn filter_playlist_rows(move rows: Vec<IndexRow>) -> Vec<IndexRow> {
+    let out: Vec<IndexRow> = []
+    for row in move rows {
+        if row.name != "current" {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+pub fn load_view(mut s: Model) needs { std.sys.Unix, std.sys.Net } {
+    s.error = ""
+    if is_search_active(s) {
+        let params = std.json.object()
+        params.push("query", std.json.Value.Str(s.query.trim()))
+        let resp = call_daemon(s.socket, "library.track.search", params.finish())
+        if !resp.ok {
+            s.error = resp.error.clone()
+        }
+        s.tracks = rows_from(resp.data)
+        s.index_rows = []
+        s.sel = 0
+        s.scroll = 0
+        ensure_visible(mut s)
+        return
+    }
+    if s.view == ViewTab.Playlists && s.open_name.len() == 0u64 {
+        let resp = call_daemon(s.socket, "library.playlist.list", std.json.Value.Null)
+        if !resp.ok {
+            s.error = resp.error.clone()
+        }
+        s.index_rows = filter_playlist_rows(index_from(resp.data))
+        s.tracks = []
+        ensure_visible(mut s)
+        return
+    }
+    if s.view == ViewTab.Genres && s.open_name.len() == 0u64 {
+        let params = std.json.object()
+        params.push("kind", std.json.Value.Str("genre"))
+        let resp = call_daemon(s.socket, "library.index", params.finish())
+        if !resp.ok {
+            s.error = resp.error.clone()
+        }
+        s.index_rows = index_from(resp.data)
+        s.tracks = []
+        ensure_visible(mut s)
+        return
+    }
+    if s.open_name.len() > 0u64 && s.open_kind == OpenKind.Genre {
+        let params = std.json.object()
+        params.push("kind", std.json.Value.Str("genre"))
+        params.push("name", std.json.Value.Str(s.open_name.clone()))
+        let resp = call_daemon(s.socket, "library.entity", params.finish())
+        if !resp.ok {
+            s.error = resp.error.clone()
+        }
+        s.tracks = rows_from(resp.data)
+        s.index_rows = []
+        ensure_visible(mut s)
+        return
+    }
+    let name = if s.view == ViewTab.Mixes {
+        "mixes"
+    } else if s.open_name.len() > 0u64 {
+        s.open_name.clone()
+    } else {
+        "current"
+    }
+    let params = std.json.object()
+    params.push("name", std.json.Value.Str(name.clone()))
+    params.push("offset", std.json.Value.from_i64(0))
+    params.push("limit", std.json.Value.from_i64(400))
+    let resp = call_daemon(s.socket, "library.playlist.tracks", params.finish())
+    if !resp.ok {
+        s.error = resp.error.clone()
+    }
+    s.tracks = rows_from(resp.data)
+    s.index_rows = []
+    let total = json_i64(resp.data, "total")
+    if name == "current" && total > 0 {
+        s.queue_count = total
+    }
+    s.playing_index = json_i64(resp.data, "playing_index")
+    let seconds = 0.0
+    loop (i: u64 = 0u64) {
+        if i >= s.tracks.len() {
+            break
+        }
+        seconds += s.tracks[i].duration_sec
+        continue(i + 1u64)
+    }
+    if name == "current" {
+        s.queue_seconds = seconds
+    }
+    if s.view == ViewTab.Queue && s.open_name.len() == 0u64 && s.playing_index >= 0 {
+        s.sel = s.playing_index
+    }
+    ensure_visible(mut s)
+}
+
+pub fn paths_value(paths: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    loop (i: u64 = 0u64) {
+        if i >= paths.len() {
+            break
+        }
+        items.push(std.json.Value.Str(paths[i].clone()))
+        continue(i + 1u64)
+    }
+    std.json.Value.List { items: items.items }
+}
+
+pub fn play_path(mut s: Model, path: str) -> ipc.Response needs { std.sys.Unix, std.sys.Net } {
+    if path.len() == 0u64 {
+        return ipc.Response { id: 0, ok: false, code: "invalid", error: "empty track path", data: std.json.Value.Null }
+    }
+    if s.view == ViewTab.Queue && !is_search_active(s) && s.open_name.len() == 0u64 {
+        let params = std.json.object()
+        params.push("path", std.json.Value.Str(path.clone()))
+        let played = call_daemon(s.socket, "queue.play", params.finish())
+        if played.ok {
+            s.error = ""
+            return played
+        }
+    }
+    let paths: Vec<str> = []
+    loop (i: u64 = 0u64) {
+        if i >= s.tracks.len() {
+            break
+        }
+        if s.tracks[i].path.len() > 0u64 {
+            paths.push(s.tracks[i].path.clone())
+        }
+        continue(i + 1u64)
+    }
+    let params = std.json.object()
+    params.push("paths", paths_value(paths))
+    params.push("start_path", std.json.Value.Str(path.clone()))
+    let resp = call_daemon(s.socket, "queue.replace", params.finish())
+    if !resp.ok {
+        s.error = resp.error.clone()
+    } else {
+        s.error = ""
+    }
+    resp
+}
+
+pub fn toggle_like_path(mut s: Model, path: str) -> ipc.Response needs { std.sys.Unix, std.sys.Net } {
+    if path.len() == 0u64 {
+        return ipc.Response { id: 0, ok: false, code: "invalid", error: "no track selected", data: std.json.Value.Null }
+    }
+    let params = std.json.object()
+    params.push("path", std.json.Value.Str(path.clone()))
+    let resp = call_daemon(s.socket, "library.like.toggle", params.finish())
+    if !resp.ok {
+        s.error = resp.error.clone()
+    } else {
+        s.error = ""
+    }
+    resp
+}
+
+pub fn seek_seconds(mut s: Model, seconds: f64) -> ipc.Response needs { std.sys.Unix, std.sys.Net } {
+    let clamped = if seconds < 0.0 || seconds != seconds {
+        0.0
+    } else if s.duration_sec > 0.0 && seconds > s.duration_sec {
+        s.duration_sec
+    } else {
+        seconds
+    }
+    let params = std.json.object()
+    params.push("seconds", std.json.Value.from_f64(clamped))
+    let resp = call_daemon(s.socket, "playback.seek", params.finish())
+    if !resp.ok {
+        s.error = resp.error.clone()
+    } else {
+        s.error = ""
+        s.position_sec = clamped
+        s.position = clock_label(clamped)
+    }
+    resp
+}

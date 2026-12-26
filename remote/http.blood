@@ -1,0 +1,562 @@
+namespace remote
+
+// URL validation, classification, encoding, curl wrappers, and unified yt-dlp runners.
+
+@derive(Copy, Eq)
+priv enum UrlKind {
+    Unknown,
+    YouTube,
+    YouTubePlaylist,
+    ScTrack,
+    ScPlaylist,
+    ScLikes,
+    ScArtist,
+    ScShort,
+}
+
+priv fn url_kind_str(kind: UrlKind) -> str {
+    match kind {
+        .Unknown => "",
+        .YouTube => "youtube",
+        .YouTubePlaylist => "youtube-playlist",
+        .ScTrack => "sc-track",
+        .ScPlaylist => "sc-playlist",
+        .ScLikes => "sc-likes",
+        .ScArtist => "sc-artist",
+        .ScShort => "sc-short",
+    }
+}
+
+priv fn url_kind_is_sc(kind: UrlKind) -> bool {
+    match kind {
+        .ScTrack | .ScPlaylist | .ScLikes | .ScArtist | .ScShort => true,
+        .Unknown | .YouTube | .YouTubePlaylist => false,
+    }
+}
+
+priv fn url_kind_is_sc_playlist(kind: UrlKind) -> bool {
+    match kind {
+        .ScPlaylist | .ScArtist | .ScLikes => true,
+        .Unknown | .YouTube | .YouTubePlaylist | .ScTrack | .ScShort => false,
+    }
+}
+
+/// Strict HTTPS URL validator: requires `https://`, non-empty host, and rejects
+/// `@`, `\`, whitespace, and ASCII control characters (`<= 0x20`, `0x7f`).
+pub fn valid_https_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("https://") || trimmed.len() <= 8 {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 || b == '@' || b == '\\' {
+            return false
+        }
+    }
+    let host_end = for i in 8..bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            break i
+        }
+    } else {
+        bytes.len()
+    }
+    if host_end <= 8 {
+        return false
+    }
+    let first = bytes[8]
+    if first == '-' || first == '.' {
+        return false
+    }
+    true
+}
+
+priv fn url_rest(url: str) -> str {
+    if !valid_https_url(url) {
+        return ""
+    }
+    let trimmed = url.trim()
+    trimmed[8..trimmed.len()].clone()
+}
+
+priv fn cut_at(text: str, marks: str) -> u64 {
+    let at = text.len()
+    for i in 0..marks.len() {
+        let mark = marks[i..i + 1]
+        let found = std.text.find(text, mark) ?? text.len()
+        if found < at {
+            at = found
+        }
+    }
+    at
+}
+
+priv fn url_host(url: str) -> str {
+    let rest = url_rest(url)
+    if rest.len() == 0 {
+        return ""
+    }
+    let end = cut_at(rest, "/?#")
+    let host = rest[0..end].clone()
+    let no_port = try {
+        let at = host.find(":")?
+        host[0..at].clone()
+    } catch {
+        std.NotFound {} => host,
+    }
+    let lower = std.text.lower(no_port)
+    if lower.starts_with("www.") { lower[4..lower.len()].clone() } else { lower }
+}
+
+priv fn url_path(url: str) -> str {
+    let rest = url_rest(url)
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    if slash >= rest.len() {
+        return ""
+    }
+    let path = rest[slash..rest.len()].clone()
+    let end = cut_at(path, "?#")
+    path[0..end].clone()
+}
+
+priv fn url_query(url: str) -> str {
+    let trimmed = url.trim()
+    let at = std.text.find(trimmed, "?") ?? trimmed.len()
+    if at >= trimmed.len() {
+        return ""
+    }
+    let query = trimmed[at + 1..trimmed.len()].clone()
+    let end = std.text.find(query, "#") ?? query.len()
+    query[0..end].clone()
+}
+
+priv fn query_param(url: str, key: str) -> str {
+    let query = url_query(url)
+    let prefix = "$key="
+    for part in query.split("&") {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn path_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in path.split("/") {
+        let part = item.trim()
+        if part.len() > 0 {
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv fn strip_query(url: str) -> str {
+    let trimmed = url.trim()
+    let end = cut_at(trimmed, "?#")
+    trimmed[0..end].clone()
+}
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 55u8 + nibble }
+}
+
+priv fn url_encode_component(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((b >> 4u8) & 0x0fu8))
+            out.push_byte(hex_upper(b & 0x0fu8))
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn is_youtube_host(url: str) -> bool {
+    let host = url_host(url)
+    host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
+}
+
+priv fn yt_safe_id(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len() < 6 || bytes.len() > 64 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn take_yt_id(url: str, start: u64) -> str {
+    let bytes: [u8] = url
+    let end = for j in start..bytes.len() {
+        let b = bytes[j]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            break j
+        }
+    } else {
+        bytes.len()
+    }
+    url[start..end].clone()
+}
+
+/// YouTube video id from a watch or share URL.
+pub fn youtube_id(url: str) -> str {
+    if !is_youtube_host(url) {
+        return ""
+    }
+    let path_markers: Vec<str> = ["youtu.be/", "/shorts/", "/embed/", "/live/", "/v/"]
+    for marker in path_markers {
+        let at = std.text.find_from(url, marker, 0) ?? url.len()
+        if at < url.len() {
+            let id = take_yt_id(url, at + marker.len())
+            if yt_safe_id(id) {
+                return id
+            }
+        }
+    }
+    let q_markers: Vec<str> = ["?v=", "&v="]
+    for marker in q_markers {
+        let at = std.text.find_from(url, marker, 0) ?? url.len()
+        if at < url.len() {
+            let id = take_yt_id(url, at + marker.len())
+            if yt_safe_id(id) {
+                return id
+            }
+        }
+    }
+    ""
+}
+
+priv fn youtube_playlist_id(url: str) -> str {
+    if youtube_id(url).len() > 0 {
+        return ""
+    }
+    let host = url_host(url)
+    if host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" {
+        return query_param(url, "list").trim()
+    }
+    ""
+}
+
+priv fn soundcloud_host(url: str) -> bool {
+    let host = url_host(url)
+    host == "soundcloud.com" || host == "m.soundcloud.com" || host == "on.soundcloud.com" || host == "api.soundcloud.com" || host == "api-v2.soundcloud.com"
+}
+
+priv fn is_soundcloud_auth_url(url: str) -> bool {
+    if !valid_https_url(url) {
+        return false
+    }
+    let lower = std.text.lower(url.trim())
+    lower.starts_with("https://api-v2.soundcloud.com/") || lower.starts_with("https://soundcloud.com/") || lower.starts_with("https://api.soundcloud.com/")
+}
+
+priv fn is_soundcloud_api_v2_url(url: str) -> bool {
+    if !valid_https_url(url) {
+        return false
+    }
+    std.text.lower(url.trim()).starts_with("https://api-v2.soundcloud.com/")
+}
+
+priv fn classify_soundcloud_path(path: str) -> UrlKind {
+    let parts = path_parts(path)
+    if parts.len() == 0 {
+        return .Unknown
+    }
+    if parts.len() == 2 && parts[0] == "you" && parts[1] == "likes" {
+        return .ScLikes
+    }
+    if parts.len() == 2 && (parts[1] == "likes" || parts[1] == "sets" || parts[1] == "albums" || parts[1] == "reposts") {
+        return .ScPlaylist
+    }
+    if parts.len() >= 3 && parts[1] == "sets" {
+        return .ScPlaylist
+    }
+    if parts.len() == 1 || (parts.len() == 2 && parts[1] == "tracks") {
+        return .ScArtist
+    }
+    .ScTrack
+}
+
+priv fn classify_url_kind(url: str) -> UrlKind {
+    let host = url_host(url)
+    if host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" || host == "youtu.be" {
+        if youtube_id(url).len() > 0 {
+            return .YouTube
+        }
+        if youtube_playlist_id(url).len() > 0 {
+            return .YouTubePlaylist
+        }
+        return .Unknown
+    }
+    if host == "on.soundcloud.com" {
+        if path_parts(url_path(url)).len() > 0 {
+            return .ScShort
+        }
+        return .Unknown
+    }
+    if host == "soundcloud.com" || host == "m.soundcloud.com" {
+        return classify_soundcloud_path(url_path(url))
+    }
+    .Unknown
+}
+
+/// Download kind for a YouTube or SoundCloud URL.
+pub fn classify_url(url: str) -> str {
+    url_kind_str(classify_url_kind(url))
+}
+
+priv fn expand_short_link(url: str) -> str needs { std.sys.Process } {
+    if !valid_https_url(url) {
+        return ""
+    }
+    let got = capture_opt("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "20", "--", url.trim()], 4096) ?? ""
+    strip_query(got)
+}
+
+priv fn listing_url(url: str, kind: UrlKind) -> str {
+    if kind != .ScArtist {
+        return url.clone()
+    }
+    let parts = path_parts(url_path(url))
+    if parts.len() != 1 {
+        return url.clone()
+    }
+    let out = strip_query(url)
+    if out.ends_with("/") {
+        "${out}tracks"
+    } else {
+        "$out/tracks"
+    }
+}
+
+priv fn link_source(kind: UrlKind) -> str {
+    if url_kind_is_sc(kind) { "soundcloud" } else { "youtube" }
+}
+
+priv fn capture_opt(program: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(proc.capture(program, args, limit)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn curl_get(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    proc.capture("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "--", url.trim()], 4000000)?
+}
+
+priv fn curl_get_opt(url: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(curl_get(url)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn curl_get_no_redir(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    proc.capture("curl", ["-fsS", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "--", url.trim()], 4000000)?
+}
+
+priv fn curl_get_no_redir_opt(url: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(curl_get_no_redir(url)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn browser_cookie_root(name: str) -> str needs { std.sys.Env } {
+    let cfg = config_dir()
+    if name == "brave" {
+        return std.path.join(cfg, "BraveSoftware/Brave-Browser")
+    }
+    if name == "chromium" {
+        return std.path.join(cfg, "chromium")
+    }
+    ""
+}
+
+priv fn browser_has_cookies(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let root = browser_cookie_root(name)
+    if root.len() == 0 {
+        return false
+    }
+    if std.sys.Fs.exists(std.path.join(root, "Default/Cookies")) ?? false {
+        return true
+    }
+    let entries = std.sys.Fs.list(root) ?? []
+    for entry in entries {
+        if entry.kind is .Dir {
+            let cookies = std.path.join(std.path.join(root, entry.name), "Cookies")
+            if std.sys.Fs.exists(cookies) ?? false {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn push_browser(mut names: Vec<str>, name: str) needs { std.sys.Env, std.sys.Fs } {
+    if names.contains(name) {
+        return
+    }
+    if name.len() > 0 && !browser_has_cookies(name) {
+        return
+    }
+    names.push(name.clone())
+}
+
+priv fn yt_cookie_browsers() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    push_browser(mut names, "")
+    push_browser(mut names, "brave")
+    push_browser(mut names, "chromium")
+    names
+}
+
+priv fn sc_cookie_browsers(oauth_token_value: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    if oauth_token_value.trim().len() == 0 {
+        push_browser(mut names, "brave")
+        push_browser(mut names, "chromium")
+        push_browser(mut names, "")
+    } else {
+        push_browser(mut names, "")
+        push_browser(mut names, "brave")
+        push_browser(mut names, "chromium")
+    }
+    names
+}
+
+priv fn sc_extractor_args(client_id_value: str) -> str {
+    let id = client_id_value.trim()
+    if id.len() == 0 {
+        return "soundcloud:formats=*_aac,*_mp3"
+    }
+    "soundcloud:client_id=$id;formats=*_aac,*_mp3"
+}
+
+priv fn push_sc_auth(mut args: Vec<str>, client_id_value: str, netrc: str) {
+    args.push("--use-extractors")
+    args.push("soundcloud.*")
+    args.push("--extractor-args")
+    args.push(sc_extractor_args(client_id_value))
+    if netrc.len() > 0 {
+        args.push("--netrc")
+        args.push("--netrc-location")
+        args.push(netrc.clone())
+    }
+}
+
+priv fn push_browser_cookies(mut args: Vec<str>, browser: str) {
+    if browser.len() == 0 {
+        return
+    }
+    args.push("--cookies-from-browser")
+    args.push(browser.clone())
+}
+
+priv fn ytdlp_capture(base_args: Vec<str>, url: str, sc: bool, cid: str, token: str, limit: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    let netrc = if sc && token.len() > 0 {
+        write_sc_netrc(token)?
+    } else {
+        ""
+    }
+    defer remove_quiet(netrc)
+    let browsers = if sc { sc_cookie_browsers(token) } else { yt_cookie_browsers() }
+    for browser in browsers {
+        let args: Vec<str> = []
+        for a in base_args {
+            args.push(a.clone())
+        }
+        if sc {
+            push_sc_auth(mut args, cid, netrc)
+        }
+        push_browser_cookies(mut args, browser)
+        args.push("--")
+        args.push(url.trim())
+        let body = capture_opt("yt-dlp", args, limit) ?? ""
+        if body.trim().len() > 0 {
+            return body
+        }
+    }
+    fail std.sys.io(std.sys.IoKind.Other(1), "yt-dlp")
+}
+
+priv fn ytdlp_audio_with(url: str, out_tmpl: str, playlist: bool, cid: str, token: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    let sc = soundcloud_host(url)
+    let netrc = if sc && token.len() > 0 {
+        write_sc_netrc(token)?
+    } else {
+        ""
+    }
+    defer remove_quiet(netrc)
+    let browsers = if sc { sc_cookie_browsers(token) } else { yt_cookie_browsers() }
+    let ok = for browser in browsers {
+        let args: Vec<str> = ["-x", "--audio-format", "mp3", "--audio-quality", "0", "--no-warnings"]
+        if !playlist {
+            args.push("--no-playlist")
+        }
+        if sc {
+            push_sc_auth(mut args, cid, netrc)
+        }
+        push_browser_cookies(mut args, browser)
+        args.push("-o")
+        args.push(out_tmpl.clone())
+        args.push("--")
+        args.push(url.trim())
+        let ran = try {
+            proc.run_timeout("yt-dlp", args, 600_000_000_000)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ran {
+            break true
+        }
+    } else {
+        false
+    }
+    if !ok {
+        fail std.sys.io(std.sys.IoKind.Other(1), "yt-dlp")
+    }
+}
+
+priv fn ytdlp_audio(url: str, out_tmpl: str, playlist: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let sc = soundcloud_host(url)
+    let token = if sc { oauth_token() } else { "" }
+    let cid = if sc { sc_client_id_config() } else { "" }
+    ytdlp_audio_with(url, out_tmpl, playlist, cid, token)?
+}

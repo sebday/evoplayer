@@ -1,0 +1,493 @@
+namespace remote
+
+// Audio downloads, preview cache management, unified sync archive, YouTube thumb/metadata helpers, and likes sync.
+
+priv fn archive_key(prefix: str, id: str) -> str {
+    "$prefix:$id"
+}
+
+priv fn load_archive(state_dir: str) -> Set<str> needs { std.sys.Fs } {
+    let entries: Set<str> = Set.new()
+    if state_dir.len() == 0 {
+        return entries
+    }
+    let path = std.path.join(state_dir, "sync-archive.txt")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            let _ = entries.insert(trimmed)
+        }
+    }
+    entries
+}
+
+priv fn archive_has_key(state_dir: str, key: str) -> bool needs { std.sys.Fs } {
+    if state_dir.len() == 0 || key.len() == 0 {
+        return false
+    }
+    let path = std.path.join(state_dir, "sync-archive.txt")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if line.trim() == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn archive_add_key(state_dir: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state_dir.len() == 0 || key.len() == 0 || archive_has_key(state_dir, key) {
+        return
+    }
+    let path = std.path.join(state_dir, "sync-archive.txt")
+    let prev = std.sys.Fs.read_text(path) ?? ""
+    let out = prev
+    if out.len() > 0 && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(key)
+    out.push("\n")
+    write_text_atomic(path, out)?
+}
+
+priv fn archive_has_sc(state_dir: str, id: i64) -> bool needs { std.sys.Fs } {
+    if id == 0 { false } else { archive_has_key(state_dir, archive_key("sc", "$id")) }
+}
+
+priv fn archive_has_yt(state_dir: str, id: str) -> bool needs { std.sys.Fs } {
+    if id.len() == 0 { false } else { archive_has_key(state_dir, archive_key("yt", id)) }
+}
+
+priv fn archive_add_yt(state_dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if id.len() == 0 {
+        return
+    }
+    archive_add_key(state_dir, archive_key("yt", id))?
+}
+
+/// Records a kept SoundCloud id in the sync archive.
+pub fn archive_sc(state_dir: str, id: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state_dir.len() == 0 || id == 0 {
+        return
+    }
+    archive_add_key(state_dir, archive_key("sc", "$id"))?
+}
+
+/// Cached SoundCloud preview path.
+pub fn sc_preview_path(cache_dir: str, id: i64) -> str {
+    std.path.join(std.path.join(cache_dir, "discover"), "$id.mp3")
+}
+
+/// Cached YouTube preview path.
+pub fn yt_preview_path(cache_dir: str, id: str) -> str {
+    std.path.join(std.path.join(cache_dir, "play"), "$id.mp3")
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn prune_preview_dir(dir: str, keep: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let files: Vec<(i64, str)> = []
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".mp3") {
+            let p = std.path.join(dir, entry.name)
+            let mtime = try {
+                std.sys.Fs.stat(p)?.modified.ns
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            files.push((mtime, p))
+        }
+    }
+    if files.len() <= keep {
+        return
+    }
+    files.sort_by { a, b => cmp_i64(a.0, b.0) }
+    let drop_n = files.len() - keep
+    for i in 0..drop_n {
+        remove_quiet(files[i].1)
+    }
+}
+
+priv fn fetch_youtube_thumb(id: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if id.len() == 0 {
+        return false
+    }
+    let urls: Vec<str> = [
+        "https://i.ytimg.com/vi/$id/maxresdefault.jpg",
+        "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+    ]
+    for url in urls {
+        let got = try {
+            proc.run("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-o", dest.clone(), "--", url.clone()])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if got && file_len(dest) >= 1024 {
+            return true
+        }
+        remove_quiet(dest)
+    }
+    false
+}
+
+priv fn embed_youtube_thumb_inner(path: str, id: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let art = "$path.evo-yt-thumb.jpg"
+    if !fetch_youtube_thumb(id, art) {
+        return
+    }
+    defer remove_quiet(art)
+    let tmp = "$path.evo-art.mp3"
+    errdefer remove_quiet(tmp)
+    proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-i", art.clone(), "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "mjpeg", "-id3v2_version", "3", tmp.clone()])?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn embed_youtube_thumb(path: str, id: str) needs { std.sys.Fs, std.sys.Process } {
+    if path.len() == 0 || id.len() == 0 || !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let _ = try {
+        embed_youtube_thumb_inner(path, id)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn youtube_download_year(title: str, upload_date: str) -> i64 {
+    let year = year_from_text(title)
+    if year == 0 {
+        leading_4_digit_year(upload_date)
+    } else {
+        year
+    }
+}
+
+priv fn youtube_download_genre() -> str needs { std.sys.Fs, std.sys.Env } {
+    config.get(music_config_path(), config.Key { section: "download", key: "youtube_genre" }, "").trim()
+}
+
+priv fn youtube_dump(url: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    let last = ytdlp_capture(["-J", "--skip-download", "--no-playlist", "--no-warnings"], url, false, "", "", 8_000_000)?
+    let parsed = std.json.Value.parse(last) ?? std.json.Value.Null
+    if json_str(parsed, "id").len() == 0 && json_str(parsed, "title").len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Other(1), "youtube metadata")
+    }
+    parsed
+}
+
+priv fn apply_youtube_incoming_meta(path: str, title: str, upload_date: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let year_n = youtube_download_year(title, upload_date)
+    let genre = youtube_download_genre()
+    if year_n == 0 && genre.len() == 0 {
+        return
+    }
+    let tags = library.probe_tags(path)
+    let cur_year = json_str(tags, "year")
+    let cur_genre = json_str(tags, "genre")
+    let year = if cur_year.len() == 0 && year_n > 0 { "$year_n" } else { cur_year.clone() }
+    let use_genre = if genre.len() > 0 { genre } else { cur_genre.clone() }
+    if year == cur_year && use_genre == cur_genre {
+        return
+    }
+    let _ = try {
+        library.write_file_tags(
+            path,
+            library.TrackTags {
+                title: json_str(tags, "title"),
+                artist: json_str(tags, "artist"),
+                album: json_str(tags, "album"),
+                year: year,
+                genre: use_genre,
+                label: json_str(tags, "label"),
+            },
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn download_mp3(url: str, dest: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if !valid_https_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid https url")
+    }
+    let parent = parent_opt(dest) ?? "."
+    let dir = if parent.len() > 0 { parent } else { "." }
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, seq) = std.sys.Fs.temp_seed("evo-mp3")
+    let tmp_dir = std.os.temp_name(dir, ".evo-mp3", pid, seq)
+    std.sys.Fs.create_dir_mode(tmp_dir, 448)?
+    defer remove_tree_quiet(tmp_dir)
+    let tmpl = std.path.join(tmp_dir, "track.%(ext)s")
+    ytdlp_audio(url, tmpl, false)?
+    let tmp_mp3 = std.path.join(tmp_dir, "track.mp3")
+    if !(std.sys.Fs.exists(tmp_mp3) ?? false) {
+        fail std.sys.io(std.sys.IoKind.NotFound, dest)
+    }
+    std.sys.Fs.rename(tmp_mp3, dest)?
+}
+
+/// Downloads a SoundCloud preview into the discover cache.
+pub fn download_sc_preview(music_config: str, cache_dir: str, id: i64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let dest = sc_preview_path(cache_dir, id)
+    if library_ready(dest) {
+        return dest
+    }
+    let (url, _, _) = track_info(music_config, id)
+    if url.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "soundcloud track")
+    }
+    download_mp3(url, dest)?
+    prune_preview_dir(std.path.join(cache_dir, "discover"), 20)
+    dest
+}
+
+/// Downloads a YouTube preview into the play cache.
+pub fn download_yt_preview(cache_dir: str, page_url: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let id = youtube_id(page_url)
+    if !yt_safe_id(id) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "youtube url required")
+    }
+    let dest = yt_preview_path(cache_dir, id)
+    if library_ready(dest) {
+        return dest
+    }
+    download_mp3(page_url, dest)?
+    library.tag_youtube_download(dest)
+    embed_youtube_thumb(dest, id)
+    prune_preview_dir(std.path.join(cache_dir, "play"), 8)
+    dest
+}
+
+priv fn move_file_cross_device(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let renamed = try {
+        std.sys.Fs.rename(src, dest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if renamed {
+        return
+    }
+    let dest_dir = parent_opt(dest) ?? "."
+    let (pid, seq) = std.sys.Fs.temp_seed("evo-keep")
+    let tmp = std.os.temp_name(if dest_dir.len() > 0 { dest_dir } else { "." }, ".evo-keep", pid, seq)
+    errdefer remove_quiet(tmp)
+    let _ = std.sys.Fs.copy_file(src, tmp)?
+    std.sys.Fs.rename(tmp, dest)?
+    std.sys.Fs.remove(src)?
+}
+
+/// Moves a cached preview into incoming, or downloads the permalink there.
+pub fn keep_sc(music_config: str, cache_dir: str, incoming_dir: str, id: i64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(incoming_dir)?
+    let preview = sc_preview_path(cache_dir, id)
+    let (url, artist, title) = track_info(music_config, id)
+    let clean_artist = library.sanitize_filename_part(artist)
+    let clean_title = library.sanitize_filename_part(title)
+    let stem = if clean_artist.len() > 0 && clean_title.len() > 0 {
+        "$clean_artist - $clean_title"
+    } else if clean_artist.len() > 0 {
+        clean_artist
+    } else {
+        clean_title
+    }
+    let name = if stem.trim().len() == 0 {
+        "soundcloud-$id.mp3"
+    } else {
+        "$stem.mp3"
+    }
+    let dest = std.path.join(incoming_dir, name)
+    if library_ready(preview) {
+        if library_ready(dest) {
+            std.sys.Fs.remove(preview)?
+        } else {
+            move_file_cross_device(preview, dest)?
+        }
+        return dest
+    }
+    if url.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "soundcloud track")
+    }
+    download_mp3(url, dest)?
+    dest
+}
+
+priv fn incoming_audio_name(name: str) -> bool {
+    name.ends_with(".mp3") || name.ends_with(".m4a") || name.ends_with(".flac") || name.ends_with(".ogg") || name.ends_with(".opus")
+}
+
+priv fn download_incoming_with(incoming_dir: str, url: str, state_dir: str, auth: ScAuth) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(incoming_dir)?
+    let page = url.trim()
+    let kind = classify_url_kind(page)
+    if kind == .ScShort {
+        page = expand_short_link(page).trim()
+        kind = classify_url_kind(page)
+        if kind == .Unknown || kind == .ScShort {
+            fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud short link did not resolve")
+        }
+    }
+    if kind == .YouTubePlaylist || kind == .Unknown {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unsupported download url (youtube or soundcloud only)")
+    }
+    let yt_id = if kind == .YouTube { youtube_id(page) } else { "" }
+    if kind == .YouTube && archive_has_yt(state_dir, yt_id) {
+        return ""
+    }
+    let yt_title = ""
+    let yt_upload = ""
+    let music_config = music_config_path()
+    if kind == .YouTube {
+        let info = youtube_dump(page)?
+        yt_title = json_str(info, "title")
+        yt_upload = json_str(info, "upload_date")
+        let dumped = json_str(info, "id")
+        if yt_safe_id(dumped) {
+            yt_id = dumped
+        }
+    }
+    let playlist = url_kind_is_sc_playlist(kind)
+    let (pid, seq) = std.sys.Fs.temp_seed("evo-dl")
+    let tmp_dir = std.os.temp_name(incoming_dir, ".evo-dl", pid, seq)
+    std.sys.Fs.create_dir_mode(tmp_dir, 448)?
+    defer remove_tree_quiet(tmp_dir)
+    let tmpl = std.path.join(tmp_dir, "%(artist,uploader)s - %(title)s.%(ext)s")
+    if auth.resolved {
+        ytdlp_audio_with(page, tmpl, playlist, auth.cid, auth.token)?
+    } else {
+        ytdlp_audio(page, tmpl, playlist)?
+    }
+    let downloaded = std.sys.Fs.list(tmp_dir) ?? []
+    let first = ""
+    let found: i64 = 0
+    for entry in downloaded {
+        if entry.kind is .File && incoming_audio_name(entry.name) {
+            let src = std.path.join(tmp_dir, entry.name)
+            if kind == .YouTube {
+                library.tag_youtube_download_with(src, music_config, yt_upload)
+                embed_youtube_thumb(src, yt_id)
+                apply_youtube_incoming_meta(src, yt_title, yt_upload)
+            }
+            let dest = std.path.join(incoming_dir, entry.name)
+            std.sys.Fs.rename(src, dest)?
+            if first.len() == 0 {
+                first = dest
+            }
+            found += 1
+        }
+    }
+    if kind == .YouTube && found > 0 {
+        let _ = try {
+            archive_add_yt(state_dir, yt_id)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if playlist && found != 1 {
+        ""
+    } else {
+        first
+    }
+}
+
+priv fn download_incoming_state(incoming_dir: str, url: str, state_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    download_incoming_with(incoming_dir, url, state_dir, ScAuth { cid: "", token: "", resolved: false })?
+}
+
+/// Downloads a URL into incoming with an artist-title filename.
+pub fn download_incoming(incoming_dir: str, url: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let state_dir = parent_opt(incoming_dir) ?? default_state_dir()
+    download_incoming_state(incoming_dir, url, if state_dir.len() > 0 { state_dir } else { default_state_dir() })?
+}
+
+/// Downloads SoundCloud likes that are not already in the sync archive.
+pub fn sync_likes(music_config: str, state_dir: str, incoming_dir: str) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cid = client_id(music_config)
+    let token = oauth_token()
+    if cid.len() == 0 || token.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud oauth required")
+    }
+    let me = curl_auth(api_url("/me", cid), token)?
+    let parsed_me = std.json.Value.parse(me) ?? std.json.Value.Null
+    let user_id = json_i64(parsed_me, "id")
+    if user_id == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud /me")
+    }
+    let auth = ScAuth { cid: cid.clone(), token: token.clone(), resolved: true }
+    let archived = load_archive(state_dir)
+    let first = api_url("/users/$user_id/track_likes?limit=50&linked_partitioning=1", cid)
+    let pager = sc_pager_new(first, cid, MAX_SC_PAGES)
+    let downloaded: i64 = 0
+    loop {
+        let .Some(page_url) = sc_pager_next_url(mut pager) else { break downloaded }
+        let body = curl_auth(page_url, token)?
+        let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+        if parsed.get_view("collection") is .Some(list) {
+            if list.is_array() {
+                for i in 0..list.len() {
+                    if list.at_view(i) is .Some(item) {
+                        let track = track_view(item)
+                        let id = json_i64(track, "id")
+                        let url = json_str(track, "permalink_url")
+                        let key = archive_key("sc", "$id")
+                        if id != 0 && url.len() > 0 && !archived.contains(key) {
+                            let got = try {
+                                let _ = download_incoming_with(incoming_dir, url, state_dir, auth)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if got {
+                                archive_add_key(state_dir, key)?
+                                let _ = archived.insert(key)
+                                downloaded += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sc_pager_advance(mut pager, parsed)
+        continue
+    }
+}
+
+/// Re-fetches SoundCloud artwork for dump-folder tracks that share a cover.
+pub fn refresh_dump_art(db_path: str, cache_dir: str, music_root: str, limit: i64) -> (i64, i64, i64) needs { std.sys.Fs, std.sys.Process } {
+    let dump = std.path.join(music_root, "soundcloud")
+    let files = library.list_audio(dump)
+    let queued: i64 = 0
+    let updated: i64 = 0
+    let failed: i64 = 0
+    let take = if limit <= 0 { files.len() } else { limit.to_u64() }
+    for file in files {
+        if queued.to_u64() >= take {
+            break
+        }
+        queued += 1
+        let art = library.ensure_art(library.Paths { db: db_path.clone(), cache_dir: cache_dir.clone(), music_root: music_root.clone() }, file)
+        if art.len() > 0 {
+            updated += 1
+        } else {
+            failed += 1
+        }
+    }
+    (queued, updated, failed)
+}

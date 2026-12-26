@@ -1,0 +1,281 @@
+namespace library
+
+/// Appends one Last.fm history row to scrobble.jsonl.
+pub fn record_scrobble(path: str, event: str, track: ScrobbleTrack, started: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if path.len() == 0 || event.len() == 0 {
+        return
+    }
+    let parent = parent_dir(path)
+    if parent.len() > 0 {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    let o = std.json.object()
+    o.push("event", std.json.Value.Str(event.clone()))
+    o.push("path", std.json.Value.Str(track.path.clone()))
+    o.push("artist", std.json.Value.Str(track.artist.clone()))
+    o.push("title", std.json.Value.Str(track.title.clone()))
+    o.push("album", std.json.Value.Str(track.album.clone()))
+    o.push("at", std.json.Value.Str(std.time.format_rfc3339(std.sys.Clock.wall())))
+    if started > 0 {
+        o.push("started", std.json.Value.from_i64(started))
+    }
+    let _ = try {
+        append_jsonl(path, o.finish().encode())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn append_jsonl(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_dir(path)
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+    buf.push_str(line)
+    if !line.ends_with("\n") {
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write_all(fd, buf.view_of())?
+}
+
+/// Appends one scrobble-touch row.
+pub fn scrobble_touch(log_path: str, track: ScrobbleTrack) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let row = std.json.object()
+    row.push("event", std.json.Value.Str("nowplaying"))
+    row.push("path", std.json.Value.Str(track.path.clone()))
+    row.push("artist", std.json.Value.Str(track.artist.clone()))
+    row.push("title", std.json.Value.Str(track.title.clone()))
+    row.push("album", std.json.Value.Str(track.album.clone()))
+    append_jsonl(log_path, row.finish().encode())?
+}
+
+priv fn json_rows(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let parsed = std.json.Value.parse(trimmed) ?? std.json.Value.Null
+        if parsed.is_object() {
+            out.push(parsed)
+        }
+    }
+    out
+}
+
+priv fn encode_values(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+/// Recent unique scrobble rows, newest first.
+pub fn jsonlog_recent(log_path: str, limit: i64) -> std.json.Value needs { std.sys.Fs } {
+    let rows = json_rows(std.sys.Fs.read_text(log_path) ?? "")
+    let seen: Set<str> = Set.new()
+    let out: Vec<std.json.Value> = []
+    let take = if limit <= 0 { 12 } else { limit.to_u64() }
+    for n in 0..rows.len() {
+        if out.len() >= take {
+            break
+        }
+        let i = rows.len() - 1 - n
+        let row = rows[i].clone()
+        let path = json_tag(row, "path")
+        let key = if path.len() > 0 {
+            path
+        } else {
+            "${json_tag(row, "artist")}|${json_tag(row, "title")}"
+        }
+        if seen.insert(key) {
+            out.push(row)
+        }
+    }
+    encode_values(move out)
+}
+
+/// Tracks after `current` in a tracks JSON array.
+pub fn jsonlog_up_next(tracks_path: str, current: str, limit: i64) -> std.json.Value needs { std.sys.Fs } {
+    let parsed = std.json.Value.parse(std.sys.Fs.read_text(tracks_path) ?? "[]") ?? std.json.Value.Null
+    let out: Vec<std.json.Value> = []
+    if !parsed.is_array() {
+        return encode_values(move out)
+    }
+    let idx: i64 = for i in 0..parsed.len() {
+        match parsed.at_view(i) {
+            .Some(item) => {
+                if json_tag(item, "path") == current {
+                    break i.to_i64()
+                }
+            },
+            .None => {},
+        }
+    } else {
+        -1
+    }
+    if idx < 0 {
+        return encode_values(move out)
+    }
+    let take = if limit <= 0 { 8 } else { limit.to_u64() }
+    for i in (idx.to_u64() + 1)..parsed.len() {
+        if out.len() >= take {
+            break
+        }
+        match parsed.at_view(i) {
+            .Some(item) => out.push(item.to_owned()),
+            .None => {},
+        }
+    }
+    encode_values(move out)
+}
+
+priv fn placement_rows(log_path: str, undoable: bool) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let rows = json_rows(std.sys.Fs.read_text(log_path) ?? "")
+    let undone: Set<str> = Set.new()
+    for row in rows {
+        if json_tag(row, "event") == "undo" {
+            let ref_id = match row.get_view("ref") {
+                .Some(v) => {
+                    let s = v.as_str() ?? ""
+                    if s.len() > 0 {
+                        s
+                    } else {
+                        let n = v.as_i64() ?? 0
+                        if n != 0 {
+                            let text = ""
+                            std.text.push_i64(mut text, n)
+                            text
+                        } else {
+                            ""
+                        }
+                    }
+                },
+                .None => "",
+            }
+            if ref_id.len() > 0 {
+                let _ = undone.insert(ref_id)
+            }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for row in move rows {
+        let event = json_tag(row, "event")
+        let from = json_tag(row, "from")
+        let to = json_tag(row, "to")
+        if event == "undo" || from.len() == 0 || to.len() == 0 {
+            continue
+        }
+        if undoable {
+            let id = json_tag(row, "id")
+            if id.len() > 0 && undone.contains(id) {
+                continue
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Placement log rows, newest first.
+pub fn placement_log(log_path: str, limit: i64, undoable: bool) -> std.json.Value needs { std.sys.Fs } {
+    let rows = placement_rows(log_path, undoable)
+    let take = if limit <= 0 { rows.len() } else { limit.to_u64() }
+    let start = if rows.len() > take { rows.len() - take } else { 0 }
+    let out: Vec<std.json.Value> = []
+    for n in 0..rows.len() {
+        if start + n >= rows.len() {
+            break
+        }
+        let i = rows.len() - 1 - n
+        if i < start {
+            break
+        }
+        out.push(rows[i].clone())
+    }
+    encode_values(move out)
+}
+
+/// Undo plan for the last placement rows.
+pub fn placement_undo(log_path: str, last: i64) -> std.json.Value needs { std.sys.Fs } {
+    placement_log(log_path, last, true)
+}
+
+/// Local history report from the scrobble log.
+priv fn history_local(log_path: str, limit: i64) -> std.json.Value needs { std.sys.Fs } {
+    let rows = json_rows(std.sys.Fs.read_text(log_path) ?? "")
+    let artists: Set<str> = Set.new()
+    let tracks: Set<str> = Set.new()
+    let scrobbles: i64 = 0
+    for row in rows {
+        let event = json_tag(row, "event")
+        if event != "submit" && event != "scrobble" {
+            continue
+        }
+        let artist = json_tag(row, "artist")
+        let title = json_tag(row, "title")
+        if artist.len() == 0 || title.len() == 0 {
+            continue
+        }
+        scrobbles += 1
+        let _ = artists.insert(artist.clone())
+        let _ = tracks.insert("${artist} — ${title}")
+    }
+    let recent = jsonlog_recent(log_path, limit)
+    let totals = std.json.object()
+    totals.push("scrobbles", std.json.Value.from_i64(scrobbles))
+    totals.push("artists", std.json.Value.from_u64(artists.len()))
+    totals.push("tracks", std.json.Value.from_u64(tracks.len()))
+    let o = std.json.object()
+    o.push("source", std.json.Value.Str("local"))
+    o.push("totals", totals.finish())
+    o.push("recent", recent)
+    o.finish()
+}
+
+/// Records a dismissed SoundCloud id in discover-dismissed.json.
+pub fn discover_dismiss(state_dir: str, id: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if id == 0 || state_dir.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "missing track id")
+    }
+    std.sys.Fs.make_dir_all(state_dir)?
+    let path = std.path.join(state_dir, "discover-dismissed.json")
+    let parsed = load_json_file(path)
+    let ids: Vec<i64> = []
+    match parsed.get_view("ids") {
+        .Some(list) => {
+            if list.is_array() {
+                for i in 0..list.len() {
+                    match list.at_view(i) {
+                        .Some(item) => {
+                            let cur = item.as_i64() ?? 0
+                            if cur != 0 && cur != id {
+                                ids.push(cur)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    ids.push(id)
+    ids.sort()
+    let id_vals: Vec<std.json.Value> = Vec.with_capacity(ids.len())
+    for cur in ids {
+        id_vals.push(std.json.Value.from_i64(cur))
+    }
+    let o = std.json.object()
+    o.push("ids", std.json.Value.List { items: id_vals.items })
+    let encoded = o.finish().encode()
+    encoded.push("\n")
+    write_atomic_text(path, encoded)?
+}

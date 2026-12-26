@@ -2,10 +2,11 @@
 Version=1.0
 Type=Application
 Name=Evoplayer
-Comment=Music library and playback
-Exec=evoplayer
+Comment=Native Blood terminal music player and library
+Exec=ghostty --gtk-single-instance=false --class=evoplayer --title=Evoplayer -e evoplayer
 Terminal=false
 Icon=audio-headphones
 Categories=Audio;AudioVideo;Player;Music;
-Keywords=music;player;evoplayer;library;
+Keywords=music;player;evoplayer;library;tui;
+StartupWMClass=evoplayer
 StartupNotify=true

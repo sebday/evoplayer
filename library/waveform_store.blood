@@ -1,21 +1,21 @@
 namespace library
 
 /// Encodes integer peaks (0..=255) into a compact comma-separated string for SQLite storage.
-pub fn encode_peaks_csv(peaks: Vec<i64>) -> str {
-    let out = ""
+priv fn encode_peaks_csv(peaks: Vec<i64>) -> str {
+    let out = std.bytes.Bytes.with_capacity(peaks.len() * 4)
     for i in 0..peaks.len() {
         if i > 0 {
-            out.push(",")
+            out.push_byte(',')
         }
         let v = peaks[i]
         let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
-        std.text.push_i64(mut out, clamped)
+        out.push_i64(clamped)
     }
-    out
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
 }
 
 /// Decodes a compact comma-separated peak list stored in SQLite.
-pub fn decode_peaks_csv(raw: str) -> Vec<i64> {
+priv fn decode_peaks_csv(raw: str) -> Vec<i64> {
     let out: Vec<i64> = []
     if raw.trim().len() == 0 {
         return out
@@ -38,7 +38,7 @@ pub fn decode_peaks_csv(raw: str) -> Vec<i64> {
 }
 
 /// Parses peaks from a legacy audiowaveform JSON file (`{"data":[...]}`).
-pub fn parse_waveform_json(text: str) -> Vec<i64> {
+priv fn parse_waveform_json(text: str) -> Vec<i64> {
     let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
     let out: Vec<i64> = []
     match parsed.get_view("data") {
@@ -62,31 +62,23 @@ pub fn parse_waveform_json(text: str) -> Vec<i64> {
 
 priv fn store_waveform_peaks_db(db_path: str, path: str, peaks: Vec<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_rw(db_path)?
-    let res = try {
-        ensure_schema_with(mut db)?
-        let (mtime, _) = file_stat(path)
-        let csv = encode_peaks_csv(peaks)
-        exec_sql_with(
-            mut db,
-            "INSERT INTO waveforms(path,mtime,peaks) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, peaks=excluded.peaks",
-            [
-                bsqlite.OwnedVal.text(path),
-                bsqlite.OwnedVal.Int(mtime),
-                bsqlite.OwnedVal.text(csv),
-            ],
-        )?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    let _ = res
-    bsqlite.Database.close(move db)
+    defer bsqlite.Database.close(move db)
+    ensure_schema_with(mut db)?
+    let (mtime, _) = file_stat(path)
+    let csv = encode_peaks_csv(peaks)
+    exec_sql_with(
+        mut db,
+        "INSERT INTO waveforms(path,mtime,peaks) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, peaks=excluded.peaks",
+        [
+            bsqlite.OwnedVal.text(path),
+            bsqlite.OwnedVal.Int(mtime),
+            bsqlite.OwnedVal.text(csv),
+        ],
+    )?
 }
 
 /// Stores waveform peaks canonically in SQLite WAL (`waveforms` table).
-pub fn store_waveform_peaks(db_path: str, path: str, peaks: Vec<i64>) needs { std.sys.Fs } {
+priv fn store_waveform_peaks(db_path: str, path: str, peaks: Vec<i64>) needs { std.sys.Fs } {
     if db_path.len() == 0 || path.len() == 0 || peaks.len() == 0 {
         return
     }
@@ -106,16 +98,9 @@ pub fn store_waveform_peaks(db_path: str, path: str, peaks: Vec<i64>) needs { st
 }
 
 priv fn load_waveform_peaks_db(db_path: str, path: str) -> Option<Vec<i64>> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = open_rw(db_path)?
-    let rows = try {
-        db.query_params("SELECT peaks FROM waveforms WHERE path = ?1 LIMIT 1", [bsqlite.OwnedVal.text(path)])?
-    } catch {
-        err => {
-            bsqlite.Database.close(move db)
-            fail err
-        },
-    }
-    bsqlite.Database.close(move db)
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT peaks FROM waveforms WHERE path = ?1 LIMIT 1", [bsqlite.OwnedVal.text(path)])?
     match rows.get(0) {
         .Some(row) => {
             let raw = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
@@ -147,4 +132,195 @@ pub fn load_waveform_peaks(db_path: str, path: str, fallback_json: str) -> Vec<i
         }
     }
     []
+}
+
+priv fn waveform_candidate(cache_dir: str, key: str) -> str needs { std.sys.Fs } {
+    if key.len() == 0 {
+        return ""
+    }
+    let path = std.path.join(std.path.join(cache_dir, "waveforms"), "$key.json")
+    if file_ready(path) { path } else { "" }
+}
+
+/// Existing waveform JSON for a track, without generating a new file.
+pub fn resolve_waveform(paths: Paths, path: str, stored: str) -> str needs { std.sys.Fs } {
+    if file_ready(stored) {
+        return stored.clone()
+    }
+    let mixed = cache_key(paths.music_root, path)
+    let hit = waveform_candidate(paths.cache_dir, mixed)
+    if hit.len() > 0 {
+        return hit
+    }
+    let lower = waveform_candidate(paths.cache_dir, std.text.lower(mixed))
+    if lower.len() > 0 {
+        return lower
+    }
+    waveform_candidate(paths.cache_dir, legacy_cache_key(paths.music_root, path))
+}
+
+priv struct WaveIndexContext {
+    wave_root: str,
+    wave_files: Set<str>,
+}
+
+priv fn resolve_waveform_indexed(q: ArtLookup, idx: WaveIndexContext) -> str needs { std.sys.Fs } {
+    if q.stored.len() > 0 && in_dir_set(idx.wave_root, idx.wave_files, q.stored) {
+        return q.stored.clone()
+    }
+    let mixed = cache_key(q.music_root, q.path)
+    if mixed.len() > 0 {
+        let p1 = "$mixed.json"
+        if idx.wave_files.contains(p1) {
+            return std.path.join(idx.wave_root, p1)
+        }
+        let low = std.text.lower(mixed)
+        if low != mixed {
+            let p2 = "$low.json"
+            if idx.wave_files.contains(p2) {
+                return std.path.join(idx.wave_root, p2)
+            }
+        }
+    }
+    let leg = legacy_cache_key(q.music_root, q.path)
+    if leg.len() > 0 {
+        let p3 = "$leg.json"
+        if idx.wave_files.contains(p3) {
+            return std.path.join(idx.wave_root, p3)
+        }
+    }
+    ""
+}
+
+priv fn peak_to_byte(peak: i64) -> i64
+    ensures { v => v >= 0 && v <= 255 }
+{
+    let val = (peak.to_f64() / 32768.0 * 255.0).to_i64()
+    if val > 255 { 255 } else if val < 0 { 0 } else { val }
+}
+
+priv fn mix_peak_rms(peak: i64, sum_sq: f64, n: i64) -> i64 {
+    if n < 1 {
+        return peak_to_byte(peak)
+    }
+    let rms = std.f64.sqrt(sum_sq / n.to_f64()).to_i64()
+    peak_to_byte((peak.to_f64() * 0.25 + rms.to_f64() * 0.75).to_i64())
+}
+
+priv fn downsample_peaks(data: Vec<i64>, n: u64) -> Vec<i64> {
+    if n < 1 || data.len() <= n {
+        return data.clone()
+    }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let start = i * data.len() / n
+        let end_raw = (i + 1) * data.len() / n
+        let end = if end_raw <= start { start + 1 } else { end_raw }
+        let stop = if end > data.len() { data.len() } else { end }
+        let mx: i64 = 0
+        let sum: i64 = 0
+        for j in start..stop {
+            if data[j] > mx {
+                mx = data[j]
+            }
+            sum = sum + data[j]
+        }
+        let cnt = if stop > start { (stop - start).to_i64() } else { 1 }
+        let peak = (mx.to_f64() * 0.25 + (sum.to_f64() / cnt.to_f64()) * 0.75).to_i64()
+        let clamped = if peak < 0 { 0 } else if peak > 255 { 255 } else { peak }
+        out.push(clamped)
+    }
+    out
+}
+
+/// Builds a Go-compatible waveform JSON cache file when one is missing.
+pub fn ensure_waveform(paths: Paths, path: str, stored: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let existing = resolve_waveform(paths, path, stored)
+    if file_ready(existing) {
+        return existing
+    }
+    if !file_ready(path) {
+        return ""
+    }
+    let wave_dir = std.path.join(paths.cache_dir, "waveforms")
+    let _ = try {
+        std.sys.Fs.make_dir_all(wave_dir)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let key = cache_key(paths.music_root, path)
+    let out = std.path.join(wave_dir, "$key.json")
+    let pcm = unique_temp_path(wave_dir, "wave.pcm")
+    defer { std.sys.Fs.remove(pcm) ?? () }
+    let built = try {
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-ac", "1", "-ar", "8000", "-f", "s16le", pcm.clone()])?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !built {
+        return ""
+    }
+    let bytes = std.sys.Fs.read(pcm) ?? []
+    let group: i64 = 8000 * 240 / 256
+    let data: Vec<i64> = []
+    let samples_in_group: i64 = 0
+    let group_peak: i64 = 0
+    let group_sum_sq = 0.0
+    let total_samples: i64 = 0
+    loop (i: u64 = 0) {
+        if i + 1 >= bytes.len() {
+            break
+        }
+        let lo = bytes[i].to_i64()
+        let hi = bytes[i + 1].to_i64()
+        let raw = lo + hi * 256
+        let sample = if raw >= 32768 { raw - 65536 } else { raw }
+        let abs = if sample < 0 { 0 - sample } else { sample }
+        if abs > group_peak {
+            group_peak = abs
+        }
+        group_sum_sq = group_sum_sq + abs.to_f64() * abs.to_f64()
+        samples_in_group = samples_in_group + 1
+        total_samples = total_samples + 1
+        if samples_in_group >= group {
+            data.push(mix_peak_rms(group_peak, group_sum_sq, samples_in_group))
+            samples_in_group = 0
+            group_peak = 0
+            group_sum_sq = 0.0
+        }
+        continue(i + 2)
+    }
+    if samples_in_group > 0 || group_peak > 0 {
+        data.push(mix_peak_rms(group_peak, group_sum_sq, samples_in_group))
+    }
+    if data.len() == 0 {
+        return ""
+    }
+    let peaks = downsample_peaks(data, 256)
+    let spp = if peaks.len() == 0 { 1 } else {
+        let n = total_samples / peaks.len().to_i64()
+        if n < 1 { 1 } else { n }
+    }
+    let peak_vals: Vec<std.json.Value> = Vec.with_capacity(peaks.len())
+    for peak in peaks {
+        peak_vals.push(std.json.Value.from_i64(peak))
+    }
+    let obj = std.json.object()
+    obj.push("version", std.json.Value.from_i64(3))
+    obj.push("channels", std.json.Value.from_i64(1))
+    obj.push("sample_rate", std.json.Value.from_i64(8000))
+    obj.push("samples_per_pixel", std.json.Value.from_i64(spp))
+    obj.push("bits", std.json.Value.from_i64(8))
+    obj.push("length", std.json.Value.from_i64(peaks.len().to_i64()))
+    obj.push("data", std.json.Value.List { items: peak_vals.items })
+    let encoded = obj.finish().encode()
+    let wrote = try {
+        write_atomic_text(out, encoded)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if wrote && file_ready(out) { out } else { "" }
 }

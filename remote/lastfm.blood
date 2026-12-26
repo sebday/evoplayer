@@ -1,0 +1,1029 @@
+namespace remote
+
+// Last.fm scrobbling, authentication, API queries, and listening history reports.
+
+@derive(Copy, Eq)
+priv enum ScrobbleOutcome {
+    Ok,
+    Failed,
+    Ignored,
+}
+
+priv struct LastfmQuery {
+    method: str,
+    api_key: str,
+    user: str,
+    extra: str,
+}
+
+priv struct ScrobbleRequest {
+    method: str,
+    artist: str,
+    title: str,
+    album: str,
+    duration: f64,
+    timestamp: i64,
+}
+
+@derive(Eq, Hash)
+priv struct TrackKey {
+    artist: str,
+    title: str,
+}
+
+priv struct TrackTally {
+    artist: str,
+    title: str,
+    count: i64,
+}
+
+priv fn lastfm_curl(extra_flags: Vec<str>, move cfg_bytes: std.bytes.Bytes, max_bytes: u64) -> (bool, str) needs { std.sys.Process } {
+    let secret_cfg = std.crypto.Secret.new(move cfg_bytes)
+    defer std.crypto.Secret.wipe(move secret_cfg)
+    let args: Vec<str> = ["-fsS", "--proto", "=https", "--proto-redir", "=https", "-g"]
+    for flag in extra_flags {
+        args.push(flag.clone())
+    }
+    args.push("-K")
+    args.push("-")
+    args.push("--")
+    args.push("https://ws.audioscrobbler.com/2.0/")
+    let (ok, body, _) = try {
+        proc.run_stdin("curl", args, std.crypto.Secret.expose_bytes(secret_cfg), max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    (ok, body)
+}
+
+priv fn cursor_code_nonzero(cur: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    match cur.get_field(key)? {
+        .Some(v) => match v.kind()? {
+            .Str => {
+                let s = v.as_str()?
+                s.len() > 0 && s != "0"
+            },
+            .Number => (v.as_i64() ?? 0) != 0,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn lastfm_ignored(body: str) -> bool {
+    try {
+        let root = std.json.Cursor.new(body)
+        let .Some(scrobbles) = root.get_field("scrobbles")? else { return false }
+        if scrobbles.get_field("@attr")? is .Some(attr) {
+            if cursor_code_nonzero(attr, "ignored")? {
+                return true
+            }
+        }
+        let .Some(row) = scrobbles.get_field("scrobble")? else { return false }
+        if row.kind()? is .Array {
+            let iter = row
+            loop {
+                let .Some(item) = iter.next_elem()? else { break false }
+                if item.get_field("ignoredMessage")? is .Some(msg) {
+                    if cursor_code_nonzero(msg, "code")? {
+                        break true
+                    }
+                }
+                continue
+            }
+        } else {
+            match row.get_field("ignoredMessage")? {
+                .Some(msg) => cursor_code_nonzero(msg, "code")?,
+                .None => false,
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn build_scrobble_params(req: ScrobbleRequest, api_key: str, session: str) -> (Vec<str>, Vec<str>) {
+    let scrobble = req.method == "track.scrobble"
+    let keys: Vec<str> = if scrobble {
+        ["album", "api_key", "artist", "chosenByUser", "duration", "method", "sk", "timestamp", "track"]
+    } else {
+        ["album", "api_key", "artist", "duration", "method", "sk", "timestamp", "track"]
+    }
+    let duration_v = if req.duration >= 1.0 { "${req.duration.to_i64()}" } else { "" }
+    let ts_v = if req.timestamp > 0 { "${req.timestamp}" } else { "" }
+    let values: Vec<str> = if scrobble {
+        [req.album.clone(), api_key.clone(), req.artist.clone(), "1", duration_v, req.method.clone(), session.clone(), ts_v, req.title.clone()]
+    } else {
+        [req.album.clone(), api_key.clone(), req.artist.clone(), duration_v, req.method.clone(), session.clone(), ts_v, req.title.clone()]
+    }
+    (keys, values)
+}
+
+priv fn scrobble_param_included(key: str, value: str) -> bool {
+    value.len() > 0 || key == "api_key" || key == "artist" || key == "method" || key == "sk" || key == "track" || key == "chosenByUser"
+}
+
+priv fn lastfm_call(req: ScrobbleRequest) -> ScrobbleOutcome needs { std.sys.Env, std.sys.Process } {
+    if req.artist.len() == 0 || req.title.len() == 0 {
+        return .Failed
+    }
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let secret_key = secret("LASTFM_API_SECRET", "lastfm/api-secret")
+    let session = secret("LASTFM_SESSION_KEY", "lastfm/session-key")
+    if api_key.len() == 0 || secret_key.len() == 0 || session.len() == 0 {
+        return .Ok
+    }
+    let (keys, values) = build_scrobble_params(req, api_key, session)
+    let sig_src = ""
+    for i in 0..keys.len() {
+        if scrobble_param_included(keys[i], values[i]) {
+            sig_src.push(keys[i])
+            sig_src.push(values[i])
+        }
+    }
+    sig_src.push(secret_key)
+    let sig = hex_md5(sig_src)
+    if sig.len() == 0 {
+        return .Failed
+    }
+    let cfg_bytes = std.bytes.Bytes.with_capacity(512)
+    for i in 0..keys.len() {
+        if scrobble_param_included(keys[i], values[i]) {
+            cfg_bytes.push_str("data-urlencode = \"")
+            cfg_bytes.push_str(curl_config_escape("${keys[i]}=${values[i]}"))
+            cfg_bytes.push_str("\"\n")
+        }
+    }
+    cfg_bytes.push_str("data-urlencode = \"api_sig=")
+    cfg_bytes.push_str(curl_config_escape(sig))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"format=json\"\n")
+    let (ok, body) = lastfm_curl(["--max-time", "20", "-X", "POST"], move cfg_bytes, 65536)
+    if !ok || body.len() == 0 {
+        return .Failed
+    }
+    let parsed_resp = std.json.Value.parse(body) ?? std.json.Value.Null
+    if !parsed_resp.is_object() || parsed_resp.get_view("error") is .Some(_) {
+        return .Failed
+    }
+    if req.method == "track.scrobble" && lastfm_ignored(body) {
+        return .Ignored
+    }
+    .Ok
+}
+
+pub fn scrobble_now_playing(artist: str, title: str, album: str, duration: f64) -> bool needs { std.sys.Env, std.sys.Process } {
+    lastfm_call(ScrobbleRequest { method: "track.updateNowPlaying", artist: artist.clone(), title: title.clone(), album: album.clone(), duration: duration, timestamp: 0 }) == .Ok
+}
+
+/// 1 success, 0 failure, -1 ignored. Missing creds return 1.
+pub fn scrobble_submit(artist: str, title: str, album: str, duration: f64, timestamp: i64) -> i64 needs { std.sys.Env, std.sys.Process } {
+    match lastfm_call(ScrobbleRequest { method: "track.scrobble", artist: artist.clone(), title: title.clone(), album: album.clone(), duration: duration, timestamp: timestamp }) {
+        .Ok => 1,
+        .Failed => 0,
+        .Ignored => -1,
+    }
+}
+
+/// True when Last.fm API key, secret, and session key are all present.
+pub fn scrobble_ready() -> bool needs { std.sys.Env, std.sys.Process } {
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let secret_key = secret("LASTFM_API_SECRET", "lastfm/api-secret")
+    let session = secret("LASTFM_SESSION_KEY", "lastfm/session-key")
+    api_key.len() > 0 && secret_key.len() > 0 && session.len() > 0
+}
+
+priv fn scrobble_pending_load(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().len() == 0 {
+        return empty_json_list()
+    }
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    if parsed.is_array() {
+        parsed
+    } else {
+        empty_json_list()
+    }
+}
+
+priv fn scrobble_pending_save(path: str, rows: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !rows.is_array() || rows.len() == 0 {
+        if std.sys.Fs.exists(path) ?? false {
+            std.sys.Fs.remove(path)?
+        }
+        return
+    }
+    write_text_atomic(path, rows.encode())?
+}
+
+/// Last.fm browser auth URL, or empty when the API key is missing.
+pub fn lastfm_auth_url() -> str needs { std.sys.Env, std.sys.Process } {
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    if api_key.len() == 0 {
+        return ""
+    }
+    "https://www.last.fm/api/auth/?api_key=$api_key&cb=http%3A%2F%2Flocalhost"
+}
+
+priv fn lastfm_session_key_opt(body: str) -> Option<str> {
+    try {
+        let cur = std.json.Cursor.new(body)
+        .Some(cur.field("session")?.str_or("key", "")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Exchanges a Last.fm auth token for a session key.
+pub fn lastfm_session(token: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let secret_key = secret("LASTFM_API_SECRET", "lastfm/api-secret")
+    if token.len() == 0 || api_key.len() == 0 || secret_key.len() == 0 {
+        return ""
+    }
+    let sig = hex_md5("api_key${api_key}methodauth.getSessiontoken${token}${secret_key}")
+    if sig.len() == 0 {
+        return ""
+    }
+    let cfg_bytes = std.bytes.Bytes.with_capacity(256)
+    cfg_bytes.push_str("data-urlencode = \"method=auth.getSession\"\ndata-urlencode = \"api_key=")
+    cfg_bytes.push_str(curl_config_escape(api_key))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"token=")
+    cfg_bytes.push_str(curl_config_escape(token))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"api_sig=")
+    cfg_bytes.push_str(curl_config_escape(sig))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"format=json\"\n")
+    let (ok, body) = lastfm_curl(["--max-time", "20", "-X", "POST"], move cfg_bytes, 65536)
+    if !ok {
+        return ""
+    }
+    lastfm_session_key_opt(body) ?? ""
+}
+
+priv fn lastfm_get(query: LastfmQuery) -> std.json.Value needs { std.sys.Process } {
+    let cfg_bytes = std.bytes.Bytes.with_capacity(256)
+    cfg_bytes.push_str("data-urlencode = \"method=")
+    cfg_bytes.push_str(curl_config_escape(query.method))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"api_key=")
+    cfg_bytes.push_str(curl_config_escape(query.api_key))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"user=")
+    cfg_bytes.push_str(curl_config_escape(query.user))
+    cfg_bytes.push_str("\"\ndata-urlencode = \"format=json\"\n")
+    if query.extra.len() > 0 {
+        for pair in query.extra.split("&") {
+            if pair.len() > 0 {
+                cfg_bytes.push_str("data-urlencode = \"")
+                cfg_bytes.push_str(curl_config_escape(pair))
+                cfg_bytes.push_str("\"\n")
+            }
+        }
+    }
+    let (ok, body) = lastfm_curl(["-G", "-A", "evo-player/1.0", "--max-time", "25"], move cfg_bytes, 4_000_000)
+    if !ok {
+        return std.json.Value.Null
+    }
+    std.json.Value.parse(body) ?? std.json.Value.Null
+}
+
+priv fn lastfm_failed(data: std.json.Value) -> bool {
+    data.is_null() || data.get_view("error") is .Some(_)
+}
+
+priv fn lastfm_rows(list: std.json.Value) -> std.json.Value {
+    if list.is_array() {
+        return list.clone()
+    }
+    if list.is_object() {
+        let rows: Vec<std.json.Value> = [list.clone()]
+        return json_list(move rows)
+    }
+    empty_json_list()
+}
+
+priv fn lastfm_chart_rows(data: std.json.Value, outer: str, inner: str) -> std.json.Value {
+    match data.get_view(outer) {
+        .Some(v) => match v.get_view(inner) {
+            .Some(rows) => lastfm_rows(rows),
+            .None => empty_json_list(),
+        },
+        .None => empty_json_list(),
+    }
+}
+
+priv fn lastfm_field(item: std.json.Value, key: str) -> str {
+    match item.get_view(key) {
+        .Some(v) => {
+            if v.as_str() is .Some(text) {
+                return text.trim()
+            }
+            match v.get_view("#text") {
+                .Some(inner) => inner.as_str() ?? "",
+                .None => match v.get_view("name") {
+                    .Some(inner) => inner.as_str() ?? "",
+                    .None => "",
+                },
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn lastfm_named(list: std.json.Value, key: str, limit: i64) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let take = if limit <= 0 { 12u64 } else { limit.to_u64() }
+    if list.is_array() {
+        for i in 0..list.len() {
+            if i >= take {
+                break
+            }
+            if list.at_view(i) is .Some(item) {
+                let name = lastfm_field(item, "name")
+                let count = json_count(item, "playcount")
+                let row = std.json.object()
+                row.push("name", std.json.Value.Str(name.clone()))
+                row.push("count", std.json.Value.from_i64(count))
+                if key == "track" {
+                    row.push("artist", std.json.Value.Str(lastfm_field(item, "artist")))
+                    row.push("title", std.json.Value.Str(name))
+                }
+                rows.push(row.finish())
+            }
+        }
+    }
+    json_list(move rows)
+}
+
+priv fn history_round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+priv fn history_totals(scrobbles: i64, artists: i64, albums: i64, tracks: i64, hours: f64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("scrobbles", std.json.Value.from_i64(scrobbles))
+    o.push("artists", std.json.Value.from_i64(artists))
+    o.push("albums", std.json.Value.from_i64(albums))
+    o.push("tracks", std.json.Value.from_i64(tracks))
+    o.push("hours", std.json.Value.from_f64(history_round1(hours)))
+    o.finish()
+}
+
+priv fn history_week(from: i64, to: i64, label: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("from", std.json.Value.from_i64(from))
+    o.push("to", std.json.Value.from_i64(to))
+    o.push("label", std.json.Value.Str(label.clone()))
+    o.finish()
+}
+
+priv fn history_daily_row(day: str, count: i64) -> std.json.Value {
+    let row = std.json.object()
+    row.push("day", std.json.Value.Str(day.clone()))
+    row.push("count", std.json.Value.from_i64(count))
+    row.finish()
+}
+
+priv fn history_empty_daily() -> std.json.Value {
+    let days: Vec<str> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let out: Vec<std.json.Value> = []
+    for day in days {
+        out.push(history_daily_row(day, 0))
+    }
+    json_list(move out)
+}
+
+priv fn history_tracks_from_rows(rows: std.json.Value, limit: i64) -> (std.json.Value, i64, i64) {
+    let out: Vec<std.json.Value> = []
+    let take = if limit <= 0 { 12u64 } else { limit.to_u64() }
+    let scrobbles: i64 = 0
+    let total: i64 = 0
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            if rows.at_view(i) is .Some(item) {
+                let title = lastfm_field(item, "name")
+                let artist = lastfm_field(item, "artist")
+                let count = json_count(item, "playcount")
+                if artist.len() > 0 && title.len() > 0 {
+                    total += 1
+                    scrobbles += count
+                    if out.len() < take {
+                        let row = std.json.object()
+                        row.push("artist", std.json.Value.Str(artist))
+                        row.push("title", std.json.Value.Str(title))
+                        row.push("count", std.json.Value.from_i64(count))
+                        out.push(row.finish())
+                    }
+                }
+            }
+        }
+    }
+    (json_list(move out), scrobbles, total)
+}
+
+priv fn history_recent(api_key: str, user: str, limit: i64) -> std.json.Value needs { std.sys.Process } {
+    let take = if limit <= 0 { 12 } else if limit > 50 { 50 } else { limit }
+    let data = lastfm_get(LastfmQuery { method: "user.getRecentTracks", api_key: api_key.clone(), user: user.clone(), extra: "limit=$take" })
+    let list = lastfm_chart_rows(data, "recenttracks", "track")
+    let out: Vec<std.json.Value> = []
+    if list.is_array() {
+        for i in 0..list.len() {
+            if out.len() >= take.to_u64() {
+                break
+            }
+            if list.at_view(i) is .Some(item) {
+                let artist = lastfm_field(item, "artist")
+                let title = lastfm_field(item, "name")
+                if artist.len() > 0 && title.len() > 0 {
+                    let at = match item.get_view("date") {
+                        .Some(date) => lastfm_field(date, "#text"),
+                        .None => "",
+                    }
+                    let row = std.json.object()
+                    row.push("artist", std.json.Value.Str(artist))
+                    row.push("title", std.json.Value.Str(title))
+                    row.push("album", std.json.Value.Str(lastfm_field(item, "album")))
+                    row.push("at", std.json.Value.Str(at))
+                    out.push(row.finish())
+                }
+            }
+        }
+    }
+    json_list(move out)
+}
+
+priv fn history_week_label(start_ts: i64, end_ts: i64) -> str needs { std.sys.Clock } {
+    let safe_start = clamp_unix_ts(start_ts)
+    let end_minus_one = clamp_unix_ts(if end_ts > MIN_UNIX_TS { end_ts - 1 } else { MIN_UNIX_TS })
+    let start = local_time_or_utc(std.time.Timestamp { ns: safe_start * NS_PER_SEC })
+    let end = local_time_or_utc(std.time.Timestamp { ns: end_minus_one * NS_PER_SEC })
+    let s_day = start.date.day.to_u64()
+    let s_mon = std.time.month_short(start.date.month)
+    let e_day = end.date.day.to_u64()
+    let e_mon = std.time.month_short(end.date.month)
+    let e_year = end.date.year.to_i64()
+    if start.date.year != end.date.year {
+        "$s_day $s_mon ${start.date.year.to_i64()} – $e_day $e_mon $e_year"
+    } else {
+        "$s_day $s_mon – $e_day $e_mon $e_year"
+    }
+}
+
+priv fn history_cache_fresh(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(info) => {
+            let now = std.sys.Clock.wall().ns
+            let mtime = info.modified.ns
+            if mtime >= now {
+                true
+            } else if mtime < 0 && now > 0 {
+                false
+            } else {
+                now - mtime < 15 * 60 * NS_PER_SEC
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn history_cache_root(cache_dir: str) -> str {
+    if cache_dir.len() == 0 {
+        return ""
+    }
+    if cache_dir.ends_with("/history") || cache_dir == "history" {
+        return cache_dir.clone()
+    }
+    std.path.join(cache_dir, "history")
+}
+
+priv fn history_current_week_start() -> i64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let now_unix = clamp_unix_ts(wall.ns / NS_PER_SEC)
+    let local = local_time_or_utc(wall)
+    let secs = local.time.hour.to_i64() * 3600 + local.time.minute.to_i64() * 60 + local.time.second.to_i64()
+    let offset = match std.time.weekday(local.date) {
+        .Mon => 0,
+        .Tue => 1,
+        .Wed => 2,
+        .Thu => 3,
+        .Fri => 4,
+        .Sat => 5,
+        .Sun => 6,
+    }
+    clamp_unix_ts(now_unix - secs - offset * 86_400)
+}
+
+priv fn history_load_json(path: str) -> std.json.Value needs { std.sys.Fs } {
+    load_json_opt(path) ?? std.json.Value.Null
+}
+
+priv fn history_top_item(report: std.json.Value, key: str) -> std.json.Value {
+    let empty = std.json.object()
+    empty.push("count", std.json.Value.from_i64(0))
+    if report.get_view(key) is .Some(list) {
+        if list.is_array() && list.len() > 0 {
+            if list.at_view(0) is .Some(item) {
+                let o = std.json.object()
+                if key == "top_tracks" {
+                    let artist = json_str(item, "artist")
+                    let title = json_str(item, "title")
+                    let name = if artist.len() > 0 && title.len() > 0 {
+                        "$artist — $title"
+                    } else if artist.len() > 0 {
+                        artist.clone()
+                    } else {
+                        title.clone()
+                    }
+                    o.push("name", std.json.Value.Str(name))
+                    o.push("artist", std.json.Value.Str(artist))
+                    o.push("title", std.json.Value.Str(title))
+                    o.push("count", std.json.Value.from_i64(json_count(item, "count")))
+                } else {
+                    o.push("name", std.json.Value.Str(json_str(item, "name")))
+                    o.push("count", std.json.Value.from_i64(json_count(item, "count")))
+                }
+                return o.finish()
+            }
+        }
+    }
+    empty.finish()
+}
+
+priv fn history_recap_item(count: i64, prev: i64, peak: bool, all_time: bool, top: std.json.Value) -> std.json.Value {
+    let delta = if all_time {
+        0
+    } else if prev <= 0 {
+        if count > 0 { 100 } else { 0 }
+    } else {
+        (((count - prev).to_f64() / prev.to_f64()) * 100.0).round().to_i64()
+    }
+    let o = std.json.object()
+    o.push("count", std.json.Value.from_i64(count))
+    o.push("prev", std.json.Value.from_i64(prev))
+    o.push("delta_pct", std.json.Value.from_i64(delta))
+    o.push("up", std.json.Value.Bool(delta >= 0))
+    o.push("peak", std.json.Value.Bool(peak))
+    if all_time {
+        o.push("all_time", std.json.Value.Bool(true))
+    }
+    o.push("top", top)
+    o.finish()
+}
+
+priv fn history_peaks(cache_dir: str, artists: i64, albums: i64, tracks: i64, current_start: i64) -> (bool, bool, bool) needs { std.sys.Fs } {
+    if artists <= 0 && albums <= 0 && tracks <= 0 {
+        return (false, false, false)
+    }
+    let entries = std.sys.Fs.list(cache_dir) ?? []
+    let weeks: Vec<(i64, str)> = []
+    for entry in entries {
+        if entry.name.starts_with("week-") && entry.name.ends_with(".json") && entry.name.len() > 10 {
+            let stem = entry.name[5..entry.name.len() - 5].clone()
+            let ts = parse_i64_opt(stem) ?? 0
+            if ts > 0 && ts != current_start {
+                weeks.push((ts, entry.name.clone()))
+            }
+        }
+    }
+    if weeks.len() == 0 {
+        return (false, false, false)
+    }
+    // Sort numerically descending by week timestamp (newest first).
+    weeks.sort_by { a, b => cmp_i64(b.0, a.0) }
+    let artists_peak = artists > 0
+    let albums_peak = albums > 0
+    let tracks_peak = tracks > 0
+    let seen: u64 = 0
+    for item in weeks {
+        if seen >= 12 {
+            break
+        }
+        let cached = history_load_json(std.path.join(cache_dir, item.1))
+        if cached.get_view("totals") is .Some(totals) {
+            if json_count(totals, "artists") > artists {
+                artists_peak = false
+            }
+            if json_count(totals, "albums") > albums {
+                albums_peak = false
+            }
+            if json_count(totals, "tracks") > tracks {
+                tracks_peak = false
+            }
+        }
+        seen += 1
+        if !artists_peak && !albums_peak && !tracks_peak {
+            break
+        }
+    }
+    if seen == 0 {
+        return (false, false, false)
+    }
+    (artists_peak, albums_peak, tracks_peak)
+}
+
+priv fn history_attach_recap(move report: std.json.Value, cache_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let period = json_str(report, "period")
+    let (artists_n, albums_n, tracks_n) = match report.get_view("totals") {
+        .Some(t) => (json_count(t, "artists"), json_count(t, "albums"), json_count(t, "tracks")),
+        .None => (0i64, 0i64, 0i64),
+    }
+    let top_artists = history_top_item(report, "top_artists")
+    let top_albums = history_top_item(report, "top_albums")
+    let top_tracks = history_top_item(report, "top_tracks")
+    let recap = std.json.object()
+    if period == "overall" {
+        recap.push("artists", history_recap_item(artists_n, 0, false, true, top_artists))
+        recap.push("albums", history_recap_item(albums_n, 0, false, true, top_albums))
+        recap.push("tracks", history_recap_item(tracks_n, 0, false, true, top_tracks))
+    } else {
+        let start = match report.get_view("week") {
+            .Some(w) => json_count(w, "from"),
+            .None => 0i64,
+        }
+        let (prev_artists, prev_albums, prev_tracks) = if start >= MIN_UNIX_TS + WEEK_SECS && start <= MAX_UNIX_TS {
+            let prev = history_load_json(std.path.join(cache_dir, "week-${start - WEEK_SECS}.json"))
+            match prev.get_view("totals") {
+                .Some(pt) => (json_count(pt, "artists"), json_count(pt, "albums"), json_count(pt, "tracks")),
+                .None => (0i64, 0i64, 0i64),
+            }
+        } else {
+            (0i64, 0i64, 0i64)
+        }
+        let (art_peak, alb_peak, trk_peak) = history_peaks(cache_dir, artists_n, albums_n, tracks_n, start)
+        recap.push("artists", history_recap_item(artists_n, prev_artists, art_peak, false, top_artists))
+        recap.push("albums", history_recap_item(albums_n, prev_albums, alb_peak, false, top_albums))
+        recap.push("tracks", history_recap_item(tracks_n, prev_tracks, trk_peak, false, top_tracks))
+    }
+    json_obj_set(move report, "recap", recap.finish())
+}
+
+priv fn history_available_weeks(api_key: str, user: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let data = lastfm_get(LastfmQuery { method: "user.getWeeklyChartList", api_key: api_key.clone(), user: user.clone(), extra: "" })
+    let list = lastfm_chart_rows(data, "weeklychartlist", "chart")
+    let out: Vec<std.json.Value> = []
+    if list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let from = json_count(item, "from")
+                let to = json_count(item, "to")
+                if valid_unix_ts(from) && valid_unix_ts(to) && to > from {
+                    out.push(history_week(from, to, history_week_label(from, to)))
+                }
+            }
+        }
+    }
+    json_list(move out)
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn bump_map_count(mut counts: Map<str, i64>, key: str) {
+    let _ = counts.update_or_insert(key.clone(), || 1i64, |mut c| { c += 1 })
+}
+
+priv fn sorted_named_counts(move counts: Map<str, i64>, limit: u64) -> std.json.Value {
+    let rows = counts.into_entries()
+    rows.sort_by { a, b =>
+        let by_count = cmp_i64(b.1, a.1)
+        if by_count != .Equal { by_count } else { cmp_str(a.0, b.0) }
+    }
+    let out: Vec<std.json.Value> = []
+    let take = std.num.min(rows.len(), limit)
+    for i in 0..take {
+        let row = std.json.object()
+        row.push("name", std.json.Value.Str(rows[i].0.clone()))
+        row.push("count", std.json.Value.from_i64(rows[i].1))
+        out.push(row.finish())
+    }
+    json_list(move out)
+}
+
+priv fn history_local_report(log_path: str, start_ts: i64, end_ts: i64, limit: i64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let overall = end_ts == 0
+    let take = if limit <= 0 { 12u64 } else { limit.to_u64() }
+    let text = std.sys.Fs.read_text(log_path) ?? ""
+    let artist_counts: Map<str, i64> = Map.new()
+    let album_counts: Map<str, i64> = Map.new()
+    let track_counts: Map<TrackKey, i64> = Map.new()
+    let day_counts: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
+    let recent_rows: Vec<std.json.Value> = []
+    let scrobbles: i64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let row = std.json.Value.parse(trimmed) ?? std.json.Value.Null
+        let event = json_str(row, "event")
+        if event != "submit" && event != "scrobble" {
+            continue
+        }
+        let artist = json_str(row, "artist").trim()
+        let title = json_str(row, "title").trim()
+        if artist.len() == 0 || title.len() == 0 {
+            continue
+        }
+        let at = json_str(row, "at")
+        let parsed_ts: Option<std.time.Timestamp> = try {
+            .Some(std.time.parse_rfc3339(at)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let unix = match parsed_ts {
+            .Some(ts) => ts.ns / NS_PER_SEC,
+            .None => 0,
+        }
+        if !overall && (unix == 0 || unix < start_ts || unix >= end_ts) {
+            continue
+        }
+        scrobbles += 1
+        if valid_unix_ts(unix) {
+            let local = local_time_or_utc(std.time.Timestamp { ns: unix * NS_PER_SEC })
+            let day: u64 = match std.time.weekday(local.date) {
+                .Mon => 0,
+                .Tue => 1,
+                .Wed => 2,
+                .Thu => 3,
+                .Fri => 4,
+                .Sat => 5,
+                .Sun => 6,
+            }
+            day_counts[day] += 1
+        }
+        bump_map_count(mut artist_counts, artist)
+        let raw_album = json_str(row, "album")
+        let album = raw_album.trim()
+        if album.len() > 0 {
+            bump_map_count(mut album_counts, "$artist — $album")
+        }
+        let tkey = TrackKey { artist: artist.clone(), title: title.clone() }
+        let _ = track_counts.update_or_insert(move tkey, || 1i64, |mut c| { c += 1 })
+        let recent = std.json.object()
+        recent.push("artist", std.json.Value.Str(artist))
+        recent.push("title", std.json.Value.Str(title))
+        recent.push("album", std.json.Value.Str(raw_album))
+        recent.push("at", std.json.Value.Str(at))
+        recent_rows.push(recent.finish())
+    }
+    let artist_n = artist_counts.len().to_i64()
+    let album_n = album_counts.len().to_i64()
+    let track_n = track_counts.len().to_i64()
+    let tallies: Vec<TrackTally> = []
+    for entry in move track_counts.into_entries() {
+        let (tk, count) = move entry
+        tallies.push(TrackTally { artist: tk.artist, title: tk.title, count: count })
+    }
+    tallies.sort_by { a, b =>
+        let by_count = cmp_i64(b.count, a.count)
+        if by_count != .Equal {
+            by_count
+        } else {
+            let by_artist = cmp_str(a.artist, b.artist)
+            if by_artist != .Equal { by_artist } else { cmp_str(a.title, b.title) }
+        }
+    }
+    let top_tracks: Vec<std.json.Value> = []
+    let track_take = std.num.min(tallies.len(), 10u64)
+    for i in 0..track_take {
+        let row = std.json.object()
+        row.push("artist", std.json.Value.Str(tallies[i].artist.clone()))
+        row.push("title", std.json.Value.Str(tallies[i].title.clone()))
+        row.push("count", std.json.Value.from_i64(tallies[i].count))
+        top_tracks.push(row.finish())
+    }
+    let recent_out: Vec<std.json.Value> = []
+    let recent_take = std.num.min(recent_rows.len(), take)
+    for n in 0..recent_take {
+        recent_out.push(recent_rows[recent_rows.len() - 1 - n].clone())
+    }
+    let daily = if overall {
+        empty_json_list()
+    } else {
+        let days: Vec<str> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        let items: Vec<std.json.Value> = []
+        for i in 0..days.len() {
+            items.push(history_daily_row(days[i], day_counts[i]))
+        }
+        json_list(move items)
+    }
+    let o = std.json.object()
+    o.push("source", std.json.Value.Str("local"))
+    if overall {
+        o.push("period", std.json.Value.Str("overall"))
+        o.push("week", history_week(0, 0, "All time"))
+    } else {
+        o.push("week", history_week(start_ts, end_ts, history_week_label(start_ts, end_ts)))
+    }
+    o.push("totals", history_totals(scrobbles, artist_n, album_n, track_n, scrobbles.to_f64() * 3.5 / 60.0))
+    o.push("daily", daily)
+    o.push("top_artists", sorted_named_counts(move artist_counts, 10))
+    o.push("top_albums", sorted_named_counts(move album_counts, 10))
+    o.push("top_tracks", json_list(move top_tracks))
+    o.push("recent", json_list(move recent_out))
+    o.finish()
+}
+
+priv fn build_lastfm_report(
+    user: str,
+    overall: bool,
+    week: std.json.Value,
+    totals: std.json.Value,
+    daily: std.json.Value,
+    top_artists: std.json.Value,
+    top_albums: std.json.Value,
+    top_tracks: std.json.Value,
+    recent: std.json.Value,
+) -> std.json.Value {
+    let o = std.json.object()
+    o.push("source", std.json.Value.Str("lastfm"))
+    if overall {
+        o.push("period", std.json.Value.Str("overall"))
+    }
+    o.push("user", std.json.Value.Str(user.clone()))
+    o.push("week", week)
+    o.push("totals", totals)
+    o.push("daily", daily)
+    o.push("top_artists", top_artists)
+    o.push("top_albums", top_albums)
+    o.push("top_tracks", top_tracks)
+    o.push("recent", recent)
+    o.finish()
+}
+
+priv fn lastfm_overall_report(api_key: str, user: str, limit: i64) -> std.json.Value needs { std.sys.Process } {
+    let info = lastfm_get(LastfmQuery { method: "user.getInfo", api_key: api_key.clone(), user: user.clone(), extra: "" })
+    if lastfm_failed(info) {
+        return std.json.Value.Null
+    }
+    let (playcount, artists_n, albums_n, tracks_n) = match info.get_view("user") {
+        .Some(u) => (json_count(u, "playcount"), json_count(u, "artist_count"), json_count(u, "album_count"), json_count(u, "track_count")),
+        .None => (0i64, 0i64, 0i64, 0i64),
+    }
+    let extra = "period=overall&limit=${if limit <= 0 { 12 } else { limit }}"
+    let artists = lastfm_get(LastfmQuery { method: "user.getTopArtists", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let albums = lastfm_get(LastfmQuery { method: "user.getTopAlbums", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let tracks = lastfm_get(LastfmQuery { method: "user.getTopTracks", api_key: api_key.clone(), user: user.clone(), extra: extra })
+    if lastfm_failed(artists) || lastfm_failed(albums) || lastfm_failed(tracks) {
+        return std.json.Value.Null
+    }
+    let artist_list = lastfm_chart_rows(artists, "topartists", "artist")
+    let album_list = lastfm_chart_rows(albums, "topalbums", "album")
+    let track_list = lastfm_chart_rows(tracks, "toptracks", "track")
+    let (top_tracks, _, track_rows) = history_tracks_from_rows(track_list, limit)
+    let totals = history_totals(
+        playcount,
+        if artists_n == 0 { artist_list.len().to_i64() } else { artists_n },
+        if albums_n == 0 { album_list.len().to_i64() } else { albums_n },
+        if tracks_n == 0 { track_rows } else { tracks_n },
+        playcount.to_f64() * 3.5 / 60.0,
+    )
+    build_lastfm_report(
+        user,
+        true,
+        history_week(0, 0, "All time"),
+        totals,
+        empty_json_list(),
+        lastfm_named(artist_list, "artist", limit),
+        lastfm_named(album_list, "album", limit),
+        top_tracks,
+        history_recent(api_key, user, limit),
+    )
+}
+
+priv fn lastfm_week_report(api_key: str, user: str, start_ts: i64, end_ts: i64, limit: i64) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let extra = "from=$start_ts&to=$end_ts"
+    let artists = lastfm_get(LastfmQuery { method: "user.getWeeklyArtistChart", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let albums = lastfm_get(LastfmQuery { method: "user.getWeeklyAlbumChart", api_key: api_key.clone(), user: user.clone(), extra: extra.clone() })
+    let tracks = lastfm_get(LastfmQuery { method: "user.getWeeklyTrackChart", api_key: api_key.clone(), user: user.clone(), extra: extra })
+    if lastfm_failed(artists) || lastfm_failed(albums) || lastfm_failed(tracks) {
+        return std.json.Value.Null
+    }
+    let artist_list = lastfm_chart_rows(artists, "weeklyartistchart", "artist")
+    let album_list = lastfm_chart_rows(albums, "weeklyalbumchart", "album")
+    let track_list = lastfm_chart_rows(tracks, "weeklytrackchart", "track")
+    let (top_tracks, scrobbles, track_n) = history_tracks_from_rows(track_list, 10)
+    let totals = history_totals(scrobbles, artist_list.len().to_i64(), album_list.len().to_i64(), track_n, scrobbles.to_f64() * 3.5 / 60.0)
+    build_lastfm_report(
+        user,
+        false,
+        history_week(start_ts, end_ts, history_week_label(start_ts, end_ts)),
+        totals,
+        history_empty_daily(),
+        lastfm_named(artist_list, "artist", 10),
+        lastfm_named(album_list, "album", 10),
+        top_tracks,
+        history_recent(api_key, user, limit),
+    )
+}
+
+priv fn lastfm_user() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let from_env = (std.sys.Env.var("LASTFM_USER") ?? "").trim()
+    if from_env.len() > 0 {
+        return from_env
+    }
+    let from_cfg = config.get(music_config_path(), config.Key { section: "lastfm", key: "user" }, "").trim()
+    if from_cfg.len() > 0 {
+        return from_cfg
+    }
+    secret("LASTFM_USER", "lastfm/user").trim()
+}
+
+priv fn valid_week_start(ts: i64) -> bool {
+    ts >= MIN_UNIX_TS && ts <= MAX_UNIX_TS - WEEK_SECS
+}
+
+/// Last.fm overall or weekly history, falling back to the local scrobble log.
+pub fn history_report(cache_dir: str, log_path: str, week: str, limit: i64) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let take = if limit <= 0 { 12 } else { limit }
+    let api_key = secret("LASTFM_API_KEY", "lastfm/api-key")
+    let user = lastfm_user()
+    let hist = history_cache_root(cache_dir)
+    let all_time = week.len() == 0 || week == "0" || week == "overall"
+    if all_time {
+        let cache_path = std.path.join(hist, "overall.json")
+        if history_cache_fresh(cache_path) {
+            let cached = history_load_json(cache_path)
+            if json_str(cached, "period") == "overall" {
+                return history_attach_recap(move cached, hist)
+            }
+        }
+        let report = std.json.Value.Null
+        let cacheable = true
+        if api_key.len() > 0 && user.len() > 0 {
+            report = lastfm_overall_report(api_key, user, take)
+            cacheable = !report.is_null()
+        }
+        if report.is_null() {
+            report = history_local_report(log_path, 0, 0, take)
+        }
+        report = history_attach_recap(move report, hist)
+        if cacheable {
+            history_write_cache(hist, cache_path, report)
+        }
+        return report
+    }
+    let weeks = if api_key.len() > 0 && user.len() > 0 { history_available_weeks(api_key, user) } else { empty_json_list() }
+    let parsed_start = parse_i64_opt(week) ?? 0
+    let start_ts = if valid_week_start(parsed_start) { parsed_start } else { 0 }
+    if start_ts == 0 && weeks.is_array() && weeks.len() > 0 {
+        if weeks.at_view(0) is .Some(item) {
+            let cand = json_count(item, "from")
+            if valid_week_start(cand) {
+                start_ts = cand
+            }
+        }
+    }
+    if start_ts == 0 {
+        start_ts = std.num.clamp(history_current_week_start(), MIN_UNIX_TS, MAX_UNIX_TS - WEEK_SECS)
+    }
+    let end_ts = start_ts + WEEK_SECS
+    let cache_path = std.path.join(hist, "week-$start_ts.json")
+    let now = std.sys.Clock.wall().ns / NS_PER_SEC
+    if end_ts <= now || history_cache_fresh(cache_path) {
+        let cached = history_load_json(cache_path)
+        let cached_from = match cached.get_view("week") {
+            .Some(w) => json_count(w, "from"),
+            .None => 0i64,
+        }
+        if cached_from != 0 {
+            let with_weeks = json_obj_set(move cached, "available_weeks", move weeks)
+            return history_attach_recap(move with_weeks, hist)
+        }
+    }
+    let report = std.json.Value.Null
+    let cacheable = true
+    if api_key.len() > 0 && user.len() > 0 {
+        report = lastfm_week_report(api_key, user, start_ts, end_ts, take)
+        cacheable = !report.is_null()
+    }
+    if report.is_null() {
+        report = history_local_report(log_path, start_ts, end_ts, take)
+    }
+    report = json_obj_set(move report, "available_weeks", move weeks)
+    report = history_attach_recap(move report, hist)
+    if cacheable {
+        history_write_cache(hist, cache_path, report)
+    }
+    report
+}
+
+/// Writes `{cache}/history/overall.json` or `week-N.json` after a cacheable report.
+priv fn history_write_cache(hist: str, cache_path: str, report: std.json.Value) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(hist)?
+        write_text_atomic(cache_path, report.encode())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

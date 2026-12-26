@@ -1,0 +1,884 @@
+namespace library
+
+priv fn art_dir(cache_dir: str) -> str {
+    std.path.join(cache_dir, "art")
+}
+
+priv fn art_track_path(cache_dir: str, music_root: str, path: str) -> str {
+    let name = cache_key(music_root, path)
+    name.push(".jpg")
+    std.path.join(art_dir(cache_dir), name)
+}
+
+priv fn art_folder_path(cache_dir: str, music_root: str, path: str) -> str {
+    let parent = parent_dir(path)
+    let croot = strip_trailing_slash(clean_path(music_root))
+    let cparent = strip_trailing_slash(clean_path(parent))
+    if parent.len() == 0 || cparent == croot {
+        return art_track_path(cache_dir, music_root, path)
+    }
+    let key = match rel_under(parent, music_root) {
+        .Some(rel) => cache_slug(rel),
+        .None => cache_slug(basename(parent)),
+    }
+    std.path.join(art_dir(cache_dir), "${key}.jpg")
+}
+
+priv fn legacy_art_path(cache_dir: str, key: str) -> str {
+    if key.len() == 0 {
+        return ""
+    }
+    std.path.join(art_dir(cache_dir), "${key}.jpg")
+}
+
+priv fn dump_folder(dir: str) -> bool {
+    std.text.lower(basename(dir)) == "soundcloud"
+}
+
+priv fn folder_art_allowed(path: str) -> bool needs { std.sys.Fs } {
+    let dir = parent_dir(path)
+    if dir.len() == 0 || dump_folder(dir) {
+        return false
+    }
+    let files = list_audio_dir(dir)
+    if files.len() == 0 {
+        return false
+    }
+    let album = file_album(files[0])
+    if album.len() == 0 {
+        return false
+    }
+    for i in 1..files.len() {
+        if !std.text.eq_fold(file_album(files[i]), album) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn folder_art_allowed_cached(path: str, mut cache: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    let dir = parent_dir(path)
+    match cache.get_view(dir) {
+        .Some(allowed) => allowed.to_owned(),
+        .None => {
+            let allowed = folder_art_allowed(path)
+            cache.insert(dir, allowed)
+            allowed
+        },
+    }
+}
+
+priv fn same_art_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let left = try {
+        Option.Some(std.sys.Fs.stat(a)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    let right = try {
+        Option.Some(std.sys.Fs.stat(b)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match left {
+        .Some(sa) => match right {
+            .Some(sb) => sa.inode == sb.inode && sa.dev == sb.dev && sa.inode != 0,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn art_link_alias(dest: str, content: str) -> bool needs { std.sys.Fs } {
+    if !file_ready(content) {
+        return false
+    }
+    if same_art_file(dest, content) {
+        return file_ready(dest)
+    }
+    std.sys.Fs.remove(dest) ?? ()
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(content), std.path.OsPath.from_str(dest))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if linked && file_ready(dest) {
+        return true
+    }
+    if same_art_file(dest, content) {
+        return true
+    }
+    std.sys.Fs.remove(dest) ?? ()
+    let linked_again = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(content), std.path.OsPath.from_str(dest))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if linked_again && file_ready(dest) {
+        return true
+    }
+    let parent = parent_opt(dest) ?? "."
+    let tmp = unique_temp_path(parent, "artlink")
+    let copied = try {
+        let _ = std.sys.Fs.copy_file(content, tmp)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !copied || !file_ready(tmp) {
+        std.sys.Fs.remove(tmp) ?? ()
+        return false
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp, dest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !renamed {
+        std.sys.Fs.remove(tmp) ?? ()
+        return false
+    }
+    file_ready(dest)
+}
+
+priv fn promote_legacy_art(current: str, legacy: str) -> str needs { std.sys.Fs } {
+    if art_link_alias(current, legacy) && file_ready(current) {
+        return current.clone()
+    }
+    legacy.clone()
+}
+
+priv struct ArtLookup {
+    cache_dir: str,
+    music_root: str,
+    path: str,
+    stored: str,
+}
+
+/// Existing cover art for a track, without extracting or writing the cache.
+pub fn resolve_art(paths: Paths, path: str, stored: str) -> str needs { std.sys.Fs } {
+    let cache: Map<str, bool> = Map.new()
+    resolve_art_cached(ArtLookup {
+        cache_dir: paths.cache_dir.clone(),
+        music_root: paths.music_root.clone(),
+        path: path.clone(),
+        stored: stored.clone(),
+    }, mut cache)
+}
+
+priv fn resolve_art_cached(q: ArtLookup, mut cache: Map<str, bool>) -> str needs { std.sys.Fs } {
+    if q.stored.len() > 0 && file_ready(q.stored) {
+        return q.stored.clone()
+    }
+    let track_art = art_track_path(q.cache_dir, q.music_root, q.path)
+    if file_ready(track_art) {
+        return track_art
+    }
+    let legacy_track = legacy_art_path(q.cache_dir, legacy_cache_key(q.music_root, q.path))
+    if file_ready(legacy_track) {
+        return promote_legacy_art(track_art, legacy_track)
+    }
+    if !folder_art_allowed_cached(q.path, mut cache) {
+        return ""
+    }
+    let folder = art_folder_path(q.cache_dir, q.music_root, q.path)
+    if folder != track_art && file_ready(folder) {
+        return folder
+    }
+    let legacy_folder_art = legacy_art_path(q.cache_dir, legacy_folder_cache_key(q.music_root, q.path))
+    if legacy_folder_art.len() > 0 && legacy_folder_art != folder && file_ready(legacy_folder_art) {
+        return promote_legacy_art(folder, legacy_folder_art)
+    }
+    ""
+}
+
+priv struct ArtIndexContext {
+    art_root: str,
+    art_files: Set<str>,
+}
+
+priv fn resolve_art_indexed(q: ArtLookup, idx: ArtIndexContext, mut cache: Map<str, bool>) -> str needs { std.sys.Fs } {
+    if q.stored.len() > 0 && in_dir_set(idx.art_root, idx.art_files, q.stored) {
+        return q.stored.clone()
+    }
+    let track_art = art_track_path(q.cache_dir, q.music_root, q.path)
+    if in_dir_set(idx.art_root, idx.art_files, track_art) {
+        return track_art
+    }
+    let legacy_track = legacy_art_path(q.cache_dir, legacy_cache_key(q.music_root, q.path))
+    if in_dir_set(idx.art_root, idx.art_files, legacy_track) {
+        return promote_legacy_art(track_art, legacy_track)
+    }
+    if !folder_art_allowed_cached(q.path, mut cache) {
+        return ""
+    }
+    let folder = art_folder_path(q.cache_dir, q.music_root, q.path)
+    if folder != track_art && in_dir_set(idx.art_root, idx.art_files, folder) {
+        return folder
+    }
+    let legacy_folder_art = legacy_art_path(q.cache_dir, legacy_folder_cache_key(q.music_root, q.path))
+    if legacy_folder_art.len() > 0 && legacy_folder_art != folder && in_dir_set(idx.art_root, idx.art_files, legacy_folder_art) {
+        return promote_legacy_art(folder, legacy_folder_art)
+    }
+    ""
+}
+
+priv fn thumb_file(cache_dir: str, art: str, size: i64) -> str needs { std.sys.Fs } {
+    if !file_ready(art) {
+        return ""
+    }
+    let (ns, len) = file_stat(art)
+    let payload = art.clone()
+    payload.push("\n")
+    std.text.push_i64(mut payload, ns)
+    payload.push("\n")
+    std.text.push_i64(mut payload, len)
+    let hex = sha256_hex(payload)
+    if hex.len() < 20 {
+        return ""
+    }
+    let key = hex[0..20].clone()
+    let name = if size == 72 { "$key.jpg" } else { "$key@$size.jpg" }
+    std.path.join(std.path.join(cache_dir, "thumbs"), name)
+}
+
+/// Builds a 72px thumb for a cover when the cache file is missing.
+pub fn ensure_thumb(cache_dir: str, art: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if cache_dir.len() == 0 || !file_ready(art) {
+        return ""
+    }
+    let dest = thumb_file(cache_dir, art, 72)
+    if dest.len() == 0 {
+        return ""
+    }
+    if file_ready(dest) {
+        return dest
+    }
+    let dir = std.path.join(cache_dir, "thumbs")
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let tmp = unique_temp_path(dir, "thumb.jpg")
+    let wrote = try {
+        proc.run("ffmpeg", ["-y", "-loglevel", "error", "-i", art.clone(), "-vf", "scale=72:72:force_original_aspect_ratio=increase,crop=72:72", "-q:v", "4", tmp.clone()])?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !wrote || !file_ready(tmp) {
+        let magick = try {
+            proc.run("magick", [art.clone(), "-thumbnail", "72x72^", "-gravity", "center", "-extent", "72x72", "-quality", "85", tmp.clone()])?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !magick || !file_ready(tmp) {
+            std.sys.Fs.remove(tmp) ?? ()
+            return ""
+        }
+    }
+    let moved = try {
+        std.sys.Fs.rename(tmp, dest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !moved {
+        std.sys.Fs.remove(tmp) ?? ()
+        return ""
+    }
+    if file_ready(dest) { dest } else { "" }
+}
+
+priv fn resolve_thumb(cache_dir: str, art: str) -> str needs { std.sys.Fs } {
+    let dest = thumb_file(cache_dir, art, 72)
+    if file_ready(dest) { dest } else { "" }
+}
+
+priv fn resolve_thumb_cached(cache_dir: str, art: str, mut thumbs: Map<str, str>) -> str needs { std.sys.Fs } {
+    if art.len() == 0 {
+        return ""
+    }
+    match thumbs.get_view(art) {
+        .Some(thumb) => thumb.to_owned(),
+        .None => {
+            let thumb = resolve_thumb(cache_dir, art)
+            thumbs.insert(art.clone(), thumb.clone())
+            thumb
+        },
+    }
+}
+
+priv fn resolve_thumb_indexed(cache_dir: str, thumb_root: str, thumb_files: Set<str>, art: str, mut thumbs: Map<str, str>) -> str needs { std.sys.Fs } {
+    if art.len() == 0 {
+        return ""
+    }
+    match thumbs.get_view(art) {
+        .Some(thumb) => thumb.to_owned(),
+        .None => {
+            let dest = thumb_file(cache_dir, art, 72)
+            let thumb = if in_dir_set(thumb_root, thumb_files, dest) { dest } else { "" }
+            thumbs.insert(art.clone(), thumb.clone())
+            thumb
+        },
+    }
+}
+
+priv fn resolve_index_thumb(cache_dir: str, art: str) -> str needs { std.sys.Fs } {
+    let cover = thumb_file(cache_dir, art, 256)
+    if file_ready(cover) {
+        return cover
+    }
+    resolve_thumb(cache_dir, art)
+}
+
+/// Fills empty art, thumb, and waveform fields from the existing cache.
+pub fn fill_assets(move track: Track, cache_dir: str, music_root: str) -> Track needs { std.sys.Fs } {
+    let cache: Map<str, bool> = Map.new()
+    let thumbs: Map<str, str> = Map.new()
+    fill_assets_cached(move track, cache_dir, music_root, mut cache, mut thumbs)
+}
+
+priv fn fill_assets_cached(move track: Track, cache_dir: str, music_root: str, mut cache: Map<str, bool>, mut thumbs: Map<str, str>) -> Track needs { std.sys.Fs } {
+    let art = resolve_art_cached(ArtLookup {
+        cache_dir: cache_dir.clone(),
+        music_root: music_root.clone(),
+        path: track.path.clone(),
+        stored: track.art.clone(),
+    }, mut cache)
+    let thumb = resolve_thumb_cached(cache_dir, art, mut thumbs)
+    let waveform = resolve_waveform(Paths { cache_dir: cache_dir.clone(), music_root: music_root.clone() }, track.path, track.waveform)
+    Track {
+        path: track.path,
+        genre: track.genre,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        year: track.year,
+        label: track.label,
+        duration: track.duration,
+        art: art,
+        thumb: thumb,
+        waveform: waveform,
+        liked: track.liked,
+        playlist: track.playlist,
+    }
+}
+
+pub fn fill_tracks(move tracks: Vec<Track>, cache_dir: str, music_root: str) -> Vec<Track> needs { std.sys.Fs } {
+    let cache: Map<str, bool> = Map.new()
+    let thumbs: Map<str, str> = Map.new()
+    let out: Vec<Track> = Vec.with_capacity(tracks.len())
+    if tracks.len() <= 8 {
+        for track in move tracks {
+            out.push(fill_assets_cached(move track, cache_dir, music_root, mut cache, mut thumbs))
+        }
+        return out
+    }
+    let art_root = art_dir(cache_dir)
+    let thumb_root = std.path.join(cache_dir, "thumbs")
+    let wave_root = std.path.join(cache_dir, "waveforms")
+    let art_idx = ArtIndexContext {
+        art_root: art_root.clone(),
+        art_files: list_file_names(art_root),
+    }
+    let thumb_files = list_file_names(thumb_root)
+    let wave_idx = WaveIndexContext {
+        wave_root: wave_root.clone(),
+        wave_files: list_file_names(wave_root),
+    }
+    for track in move tracks {
+        let art = resolve_art_indexed(ArtLookup {
+            cache_dir: cache_dir.clone(),
+            music_root: music_root.clone(),
+            path: track.path.clone(),
+            stored: track.art.clone(),
+        }, art_idx, mut cache)
+        let thumb = resolve_thumb_indexed(cache_dir, thumb_root, thumb_files, art, mut thumbs)
+        let waveform = resolve_waveform_indexed(ArtLookup {
+            cache_dir: cache_dir.clone(),
+            music_root: music_root.clone(),
+            path: track.path.clone(),
+            stored: track.waveform.clone(),
+        }, wave_idx)
+        out.push(Track {
+            path: track.path,
+            genre: track.genre,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            year: track.year,
+            label: track.label,
+            duration: track.duration,
+            art: art,
+            thumb: thumb,
+            waveform: waveform,
+            liked: track.liked,
+            playlist: track.playlist,
+        })
+    }
+    out
+}
+
+priv fn fill_tracks_db(move tracks: Vec<Track>, db_path: str, music_root: str) -> Vec<Track> needs { std.sys.Fs } {
+    fill_tracks(move tracks, cache_dir_of(db_path), music_root)
+}
+
+priv fn remember_art_with(mut db: bsqlite.Database, path: str, art: str) needs { std.sys.Fs } {
+    let _ = (try exec_sql_with(mut db, "UPDATE tracks SET art=? WHERE path=?", [bsqlite.OwnedVal.text(art), bsqlite.OwnedVal.text(path)])).is_ok()
+}
+
+priv fn remember_art(db_path: str, path: str, art: str) needs { std.sys.Fs } {
+    let .Some(db) = open_rw_opt(db_path) else { return }
+    defer bsqlite.Database.close(move db)
+    remember_art_with(mut db, path, art)
+}
+
+priv fn extract_embedded_art(path: str, dest: str) -> bool needs { std.sys.Process } {
+    try {
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-an", "-vcodec", "copy", dest.clone()])?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-frames:v", "1", dest.clone()])?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+/// Extracts and caches embedded art without touching SQLite. Returns `(art_path, alias_linked)`.
+priv fn ensure_art_extract(cache_dir: str, music_root: str, path: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
+    let track_art = art_track_path(cache_dir, music_root, path)
+    if file_ready(track_art) {
+        return (track_art, true)
+    }
+    if !file_ready(path) {
+        return ("", false)
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(art_dir(cache_dir))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let tmp = unique_temp_path(art_dir(cache_dir), "art-extract.jpg")
+    if !extract_embedded_art(path, tmp) || !file_ready(tmp) {
+        std.sys.Fs.remove(tmp) ?? ()
+        return ("", false)
+    }
+    let hash = sha256_file(tmp)
+    if hash.len() == 0 {
+        std.sys.Fs.remove(tmp) ?? ()
+        return ("", false)
+    }
+    let content = std.path.join(art_dir(cache_dir), "$hash.jpg")
+    if !file_ready(content) {
+        let moved = try {
+            std.sys.Fs.rename(tmp, content)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !moved {
+            std.sys.Fs.remove(tmp) ?? ()
+            return ("", false)
+        }
+    } else {
+        std.sys.Fs.remove(tmp) ?? ()
+    }
+    if art_link_alias(track_art, content) {
+        (track_art, true)
+    } else {
+        (content, false)
+    }
+}
+
+priv fn ensure_art_with(mut db: bsqlite.Database, cache_dir: str, music_root: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let existing = match (try meta_from_db_with(mut db, path)).ok() {
+        .Some(.Some(t)) => t.art,
+        .Some(.None) | .None => "",
+    }
+    if file_ready(existing) {
+        return existing
+    }
+    let (art, linked) = ensure_art_extract(cache_dir, music_root, path)
+    if art.len() > 0 && linked {
+        remember_art_with(mut db, path, art)
+    }
+    art
+}
+
+/// Cached cover for a track, extracting embedded art when needed.
+pub fn ensure_art(paths: Paths, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if paths.db.len() > 0 && (std.sys.Fs.exists(paths.db) ?? false) {
+        if open_rw_opt(paths.db) is .Some(db) {
+            defer bsqlite.Database.close(move db)
+            return ensure_art_with(mut db, paths.cache_dir, paths.music_root, path)
+        }
+    }
+    ensure_art_extract(paths.cache_dir, paths.music_root, path).0
+}
+
+priv fn normalize_jpg(src: str, dest: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-i", src.clone(), "-frames:v", "1", dest.clone()])?
+}
+
+priv struct ArtInstallSpec {
+    cache_dir: str,
+    music_root: str,
+    track_path: str,
+    image_path: str,
+}
+
+priv fn install_art_files(spec: ArtInstallSpec) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !file_ready(spec.track_path) || !file_ready(spec.image_path) {
+        fail std.sys.io(std.sys.IoKind.NotFound, spec.track_path)
+    }
+    std.sys.Fs.make_dir_all(art_dir(spec.cache_dir))?
+    let tmp = unique_temp_path(art_dir(spec.cache_dir), "install.jpg")
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    normalize_jpg(spec.image_path, tmp)?
+    let hash = sha256_file(tmp)
+    if hash.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Other(1), spec.image_path)
+    }
+    let content = std.path.join(art_dir(spec.cache_dir), "$hash.jpg")
+    if !file_ready(content) {
+        std.sys.Fs.rename(tmp, content)?
+    } else {
+        std.sys.Fs.remove(tmp) ?? ()
+    }
+    let track_art = art_track_path(spec.cache_dir, spec.music_root, spec.track_path)
+    if !art_link_alias(track_art, content) {
+        fail std.sys.io(std.sys.IoKind.Other(1), track_art)
+    }
+    embed_art(spec.track_path, track_art)?
+    track_art
+}
+
+/// Installs a cover image onto one track and embeds it.
+pub fn install_art(paths: Paths, track_path: str, image_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let track_art = install_art_files(ArtInstallSpec {
+        cache_dir: paths.cache_dir.clone(),
+        music_root: paths.music_root.clone(),
+        track_path: track_path.clone(),
+        image_path: image_path.clone(),
+    })?
+    remember_art(paths.db, track_path, track_art)
+    track_art
+}
+
+/// Publishes one folder cover and aliases it onto each album track.
+pub fn install_folder_art(paths: Paths, track_path: str, image_path: str, track_paths: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if track_paths.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "path required")
+    }
+    let art = install_art_files(ArtInstallSpec {
+        cache_dir: paths.cache_dir.clone(),
+        music_root: paths.music_root.clone(),
+        track_path: track_path.clone(),
+        image_path: image_path.clone(),
+    })?
+    let folder_art = art_folder_path(paths.cache_dir, paths.music_root, track_path)
+    if folder_art.len() > 0 && folder_art != art {
+        if !art_link_alias(folder_art, art) {
+            fail std.sys.io(std.sys.IoKind.Other(1), folder_art)
+        }
+    }
+    match open_rw_opt(paths.db) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            remember_art_with(mut db, track_path, art)
+            for p in track_paths {
+                if p != track_path {
+                    let installed = install_art_files(ArtInstallSpec {
+                        cache_dir: paths.cache_dir.clone(),
+                        music_root: paths.music_root.clone(),
+                        track_path: p.clone(),
+                        image_path: art.clone(),
+                    })?
+                    remember_art_with(mut db, p, installed)
+                }
+                if folder_art.len() > 0 {
+                    remember_art_with(mut db, p, folder_art)
+                }
+            }
+        },
+        .None => {
+            for p in track_paths {
+                if p != track_path {
+                    let _ = install_art_files(ArtInstallSpec {
+                        cache_dir: paths.cache_dir.clone(),
+                        music_root: paths.music_root.clone(),
+                        track_path: p.clone(),
+                        image_path: art.clone(),
+                    })?
+                }
+            }
+        },
+    }
+    if folder_art.len() > 0 { folder_art } else { art }
+}
+
+priv fn valid_cover_https_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("https://") || trimmed.len() <= 8 {
+        return false
+    }
+    let b: [u8] = trimmed
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch <= 32u8 || ch == 127u8 || ch == '@' || ch == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Downloads a cover URL (`https://` only), then installs it on the track.
+pub fn apply_art_url(paths: Paths, track_path: str, url: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let trimmed = url.trim()
+    if !valid_cover_https_url(trimmed) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "cover url must use valid https")
+    }
+    std.sys.Fs.make_dir_all(art_dir(paths.cache_dir))?
+    let tmp = unique_temp_path(art_dir(paths.cache_dir), "fetch.jpg")
+    defer { std.sys.Fs.remove(tmp) ?? () }
+    let args: Vec<str> = ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "evoplayer/1.0", "--max-time", "20"]
+    if trimmed.contains("discogs.com") {
+        args.push("-e")
+        args.push("https://www.discogs.com/")
+    }
+    args.push("-o")
+    args.push(tmp.clone())
+    args.push("--")
+    args.push(trimmed)
+    proc.run("curl", args)?
+    install_art(paths, track_path, tmp)?
+}
+
+/// Strips embedded art and clears the cached cover.
+pub fn clear_art(paths: Paths, track_path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !file_ready(track_path) {
+        fail std.sys.io(std.sys.IoKind.NotFound, track_path)
+    }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", track_path.clone(), "-map", "0:a", "-c", "copy"]
+    run_ffmpeg_inplace(track_path, "evo-clear", move args)?
+    let track_art = art_track_path(paths.cache_dir, paths.music_root, track_path)
+    let folder_art = art_folder_path(paths.cache_dir, paths.music_root, track_path)
+    if file_ready(folder_art) && (same_art_file(track_art, folder_art) || !file_ready(track_art)) {
+        std.sys.Fs.remove(folder_art) ?? ()
+    }
+    if file_ready(track_art) {
+        std.sys.Fs.remove(track_art) ?? ()
+    }
+    remember_art(paths.db, track_path, "")
+}
+
+/// Copies the track cover into the display-art cache and returns that path.
+pub fn notify_display_art(paths: Paths, path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let art = ensure_art(paths, path)
+    if !file_ready(art) {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    let hash = sha256_file(art)
+    if hash.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Other(1), art)
+    }
+    let dir = std.path.join(paths.cache_dir, "display-art")
+    std.sys.Fs.make_dir_all(dir)?
+    let dest = std.path.join(dir, "$hash.jpg")
+    if !file_ready(dest) {
+        let _ = std.sys.Fs.copy_file(art, dest)?
+    }
+    dest
+}
+
+/// Removes folder-alias art files when a per-track cover already exists.
+pub fn prune_art(music_root: str, cache_dir: str) -> i64 needs { std.sys.Fs } {
+    let files = list_audio(music_root)
+    let pruned: i64 = 0
+    for file in files {
+        let track_art = art_track_path(cache_dir, music_root, file)
+        let folder = art_folder_path(cache_dir, music_root, file)
+        if track_art != folder && file_ready(track_art) && file_ready(folder) {
+            let _ = std.sys.Fs.remove(folder) ?? ()
+            pruned += 1
+        }
+    }
+    pruned
+}
+
+priv fn embed_art(audio_path: str, art_path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !file_ready(audio_path) || !file_ready(art_path) {
+        fail std.sys.io(std.sys.IoKind.NotFound, audio_path)
+    }
+    let ext = std.text.lower(file_ext(audio_path))
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", audio_path.clone(), "-i", art_path.clone()]
+    if ext == ".mp3" {
+        args.push("-map")
+        args.push("0:a")
+        args.push("-map")
+        args.push("1:v")
+        args.push("-c:a")
+        args.push("copy")
+        args.push("-c:v")
+        args.push("mjpeg")
+        args.push("-id3v2_version")
+        args.push("3")
+    } else {
+        args.push("-map")
+        args.push("0")
+        args.push("-map")
+        args.push("1")
+        args.push("-c")
+        args.push("copy")
+        args.push("-disposition:v:0")
+        args.push("attached_pic")
+    }
+    run_ffmpeg_inplace(audio_path, "evo-art", move args)?
+}
+
+priv fn infer_music_root(hint: str) -> str needs { std.sys.Fs } {
+    let cur = if is_dir(hint) { hint.clone() } else { parent_dir(hint) }
+    loop {
+        if cur.len() == 0 {
+            break ""
+        }
+        if is_dir(std.path.join(cur, ".evoplayer")) {
+            break cur.clone()
+        }
+        let parent = parent_dir(cur)
+        if parent.len() == 0 || parent == cur {
+            break ""
+        }
+        cur = parent
+    }
+}
+
+priv fn embed_folder_art(cache_dir: str, music_root: str, dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !is_dir(dir) {
+        fail std.sys.io(std.sys.IoKind.NotFound, dir)
+    }
+    let files = list_audio_dir(dir)
+    if files.len() == 0 || music_root.len() == 0 {
+        return
+    }
+    if !folder_art_allowed(files[0]) {
+        return
+    }
+    let art = art_folder_path(cache_dir, music_root, files[0])
+    if !file_ready(art) {
+        return
+    }
+    for file in files {
+        let _ = try {
+            embed_art(file, art)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+}
+
+priv fn meta_art_opt(move db_opt: Option<bsqlite.Database>, path: str) -> (str, Option<bsqlite.Database>) needs { std.sys.Fs } {
+    match move db_opt {
+        .Some(db) => {
+            let stored = match (try meta_from_db_with(mut db, path)).ok() {
+                .Some(.Some(t)) => t.art,
+                .Some(.None) | .None => "",
+            }
+            (stored, .Some(db))
+        },
+        .None => ("", .None),
+    }
+}
+
+/// Embeds cached covers listed in art-dirty.json.
+pub fn art_maintain(db_path: str) -> i64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cache = parent_dir(db_path)
+    if cache.len() == 0 {
+        return 0
+    }
+    let dirty_path = std.path.join(cache, "art-dirty.json")
+    let text = std.sys.Fs.read_text(dirty_path) ?? ""
+    if text.trim().len() == 0 {
+        return 0
+    }
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    let kept_dirs = std.json.object()
+    let kept = std.json.object()
+    let done: i64 = 0
+    if parsed.get_view("dirs") is .Some(dirs) {
+        match dirs.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let dir = keys[i].clone()
+                    let music_root = infer_music_root(dir)
+                    let ok = try {
+                        embed_folder_art(cache, music_root, dir)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => false,
+                    }
+                    if ok {
+                        done += 1
+                    } else if i < values.len() {
+                        kept_dirs.push(dir, values[i].clone())
+                    } else {
+                        kept_dirs.push(dir, std.json.Value.Bool(true))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if parsed.get_view("tracks") is .Some(tracks) {
+        match tracks.to_owned() {
+            .Object { keys, values: _ } => {
+                let db_opt = open_db_opt(db_path)
+                for i in 0..keys.len() {
+                    let path = keys[i].clone()
+                    let (stored, next_db) = meta_art_opt(move db_opt, path)
+                    db_opt = next_db
+                    let music_root = infer_music_root(path)
+                    let art = if file_ready(stored) {
+                        stored
+                    } else if music_root.len() > 0 {
+                        resolve_art(Paths { cache_dir: cache.clone(), music_root: music_root.clone() }, path, stored)
+                    } else {
+                        stored
+                    }
+                    let ok = try {
+                        embed_art(path, art)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => false,
+                    }
+                    if ok {
+                        done += 1
+                    } else {
+                        kept.push(path, std.json.Value.Bool(true))
+                    }
+                }
+                close_db_opt(move db_opt)
+            },
+            _ => {},
+        }
+    }
+    let out = std.json.object()
+    out.push("dirs", kept_dirs.finish())
+    out.push("tracks", kept.finish())
+    write_atomic_text(dirty_path, out.finish().encode())?
+    done
+}

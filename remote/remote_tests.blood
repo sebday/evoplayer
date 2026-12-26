@@ -1,0 +1,429 @@
+namespace remote
+
+// Unit tests for the remote package.
+
+test "curl_config_escape handles multi-byte UTF-8 and quotes without trapping" {
+    let escaped = curl_config_escape("DÊTRE — \"2025\" \\ mix\nline2\r")
+    assert escaped == "DÊTRE — \\\"2025\\\" \\\\ mix line2 "
+}
+
+test "valid_https_url enforces strict https and rejects injection vectors" {
+    assert valid_https_url("https://soundcloud.com/artist/track")
+    assert valid_https_url("https://on.soundcloud.com/abc")
+    assert !valid_https_url("http://soundcloud.com/artist/track")
+    assert !valid_https_url("-K@on.soundcloud.com/x")
+    assert !valid_https_url("file:///etc/passwd@soundcloud.com/a/b")
+    assert !valid_https_url("https://user@soundcloud.com/a/b")
+    assert !valid_https_url("https://evil.com\\@soundcloud.com/a/b")
+    assert !valid_https_url("https://evil.com\\soundcloud.com/a/b")
+    assert !valid_https_url("https://soundcloud.com/a b")
+    assert !valid_https_url("https://soundcloud.com/a\nb")
+    assert !valid_https_url("https://-flag/a")
+    assert !valid_https_url("https://:443/a")
+}
+
+test "FIPS-197 Appendix C.1 AES-128 block decrypt and Chromium PBKDF2+CBC decrypt match OpenSSL" {
+    let fips_key: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8]
+    let fips_ct: Vec<u8> = [0x69u8, 0xc4u8, 0xe0u8, 0xd8u8, 0x6au8, 0x7bu8, 0x04u8, 0x30u8, 0xd8u8, 0xcdu8, 0xb7u8, 0x80u8, 0x70u8, 0xb4u8, 0xc5u8, 0x5au8]
+    let fips_pt: [u8; 16] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8]
+    let rk = aes128_expand_key(fips_key)
+    let got_block = aes128_decrypt_block(rk, fips_ct)
+    for i in 0..16u64 {
+        assert got_block[i] == fips_pt[i]
+    }
+    // Chromium Linux "peanuts" key: fd621fe5a2b402539dfa147ca9272778
+    let key = chromium_cookie_key("peanuts")
+    let want_key: [u8; 16] = [0xfdu8, 0x62u8, 0x1fu8, 0xe5u8, 0xa2u8, 0xb4u8, 0x02u8, 0x53u8, 0x9du8, 0xfau8, 0x14u8, 0x7cu8, 0xa9u8, 0x27u8, 0x27u8, 0x78u8]
+    assert key.len() == 16
+    for i in 0..16u64 {
+        assert key[i] == want_key[i]
+    }
+    // OpenSSL-generated v10 cookie encrypting ("X"*32 + "2-123456-987654-abcdef0123456789")
+    let cookie: Vec<u8> = [
+        0x76u8, 0x31u8, 0x30u8,
+        0xa8u8, 0xdeu8, 0x0eu8, 0x4fu8, 0xc7u8, 0x04u8, 0xcfu8, 0xc5u8, 0x5cu8, 0xc5u8, 0x42u8, 0x1eu8, 0xc8u8, 0x9bu8, 0x9au8, 0x38u8,
+        0xd8u8, 0x98u8, 0xd2u8, 0x41u8, 0x81u8, 0x20u8, 0x41u8, 0x03u8, 0x07u8, 0xf0u8, 0x35u8, 0x30u8, 0xffu8, 0xf6u8, 0x83u8, 0x79u8,
+        0x33u8, 0xe5u8, 0x62u8, 0xe2u8, 0x39u8, 0x6du8, 0x69u8, 0xa3u8, 0xd4u8, 0x68u8, 0xfeu8, 0xbdu8, 0xdau8, 0x92u8, 0x6fu8, 0xd3u8,
+        0x3fu8, 0x88u8, 0x70u8, 0x2bu8, 0x25u8, 0x42u8, 0xc0u8, 0xf5u8, 0xf8u8, 0x12u8, 0x32u8, 0xc0u8, 0xa8u8, 0x0cu8, 0x30u8, 0xa9u8,
+        0x79u8, 0x6au8, 0x72u8, 0x9au8, 0x55u8, 0x92u8, 0xf7u8, 0x94u8, 0xecu8, 0xb0u8, 0xe2u8, 0xfbu8, 0xa2u8, 0x75u8, 0xc6u8, 0x60u8,
+    ]
+    assert decrypt_cookie(cookie, "peanuts") == "2-123456-987654-abcdef0123456789"
+    // v20 cookies and bad lengths must return empty cleanly.
+    let v20: Vec<u8> = [0x76u8, 0x32u8, 0x30u8, 0x00u8, 0x01u8]
+    assert decrypt_cookie(v20, "peanuts") == ""
+}
+
+test "youtube id reads watch urls" {
+    assert youtube_id("https://www.youtube.com/watch?v=dQw4w9wgGcQ") == "dQw4w9wgGcQ"
+    assert youtube_id("https://youtu.be/dQw4w9wgGcQ") == "dQw4w9wgGcQ"
+}
+
+test "classify url matches youtube and soundcloud kinds" {
+    assert classify_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "youtube"
+    assert classify_url("https://youtu.be/dQw4w9WgXcQ") == "youtube"
+    assert classify_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ") == "youtube"
+    assert classify_url("https://www.youtube.com/playlist?list=PLxxxx") == "youtube-playlist"
+    assert classify_url("https://soundcloud.com/artist/track") == "sc-track"
+    assert classify_url("https://soundcloud.com/artist/sets/name") == "sc-playlist"
+    assert classify_url("https://soundcloud.com/you/likes") == "sc-likes"
+    assert classify_url("https://soundcloud.com/artist") == "sc-artist"
+    assert classify_url("https://on.soundcloud.com/abc") == "sc-short"
+    assert classify_url("https://open.spotify.com/track/abc") == ""
+    assert classify_url("https://www.youtube.com/") == ""
+}
+
+test "match queries include dashed title token and dotted artist" {
+    let queries = match_queries("DJ Hatcha", "Song")
+    assert queries.contains("DJ Hatcha Song")
+    assert queries.contains("DJ Hatcha - Song")
+    assert queries.contains("Song hatcha")
+    assert queries.contains("Song")
+    let dotted = match_queries("A.B.C", "Song")
+    assert dotted.contains("A.B.C Song")
+    assert dotted.contains("A B C Song")
+}
+
+test "track match prefers duration and name overlap" {
+    let item = std.json.Value.parse("{\"id\":11,\"title\":\"Song Name\",\"duration\":180000,\"permalink_url\":\"https://soundcloud.com/artist/song\",\"user\":{\"username\":\"Artist\"}}") ?? std.json.Value.Null
+    let tracks: Vec<std.json.Value> = [item]
+    assert pick_match(tracks, "Artist", "Song Name", 181.0) == 11
+    assert pick_match(tracks, "Artist", "Song Name", 200.0) == 0
+    assert pick_match(tracks, "Artist", "Song Name", 0.0) == 11
+    assert pick_match(tracks, "Other", "Song Name", 0.0) == 0
+}
+
+test "artist user pick needs exact slug overlap" {
+    let users: Vec<std.json.Value> = []
+    users.push(std.json.Value.parse("{\"id\":1,\"username\":\"DJHatcha\",\"followers_count\":10}") ?? std.json.Value.Null)
+    users.push(std.json.Value.parse("{\"id\":2,\"username\":\"Hatcha Extra\",\"followers_count\":99}") ?? std.json.Value.Null)
+    assert pick_artist_user(users, "DJ Hatcha") == 1
+}
+
+test "archive sc writes a temp state dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-archive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        archive_sc(dir.path(), 42)?
+        assert archive_has_sc(dir.path(), 42)
+        archive_sc(dir.path(), 42)?
+        let text = std.sys.Fs.read_text(std.path.join(dir.path(), "sync-archive.txt")) ?? ""
+        assert text.contains("sc:42")
+    }
+}
+
+test "archive yt writes a temp state dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-archive-yt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        archive_add_yt(dir.path(), "dQw4w9WgXcQ")?
+        assert archive_has_yt(dir.path(), "dQw4w9WgXcQ")
+        archive_add_yt(dir.path(), "dQw4w9WgXcQ")?
+        let text = std.sys.Fs.read_text(std.path.join(dir.path(), "sync-archive.txt")) ?? ""
+        assert text.contains("yt:dQw4w9WgXcQ")
+    }
+}
+
+test "soundcloud extractor args include client id when present" {
+    assert sc_extractor_args("") == "soundcloud:formats=*_aac,*_mp3"
+    assert sc_extractor_args("abc123") == "soundcloud:client_id=abc123;formats=*_aac,*_mp3"
+}
+
+test "pending scrobble helpers round trip a temp file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-scrobble")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "scrobble-pending.json")
+        let empty = scrobble_pending_load(path)
+        assert empty.is_array() && empty.len() == 0
+        let rows = std.json.Value.parse("[{\"artist\":\"A\",\"title\":\"B\"}]") ?? std.json.Value.Null
+        scrobble_pending_save(path, rows)?
+        let loaded = scrobble_pending_load(path)
+        assert loaded.is_array() && loaded.len() == 1
+        scrobble_pending_save(path, std.json.Value.parse("[]") ?? std.json.Value.Null)?
+        assert !(std.sys.Fs.exists(path) ?? false)
+    }
+}
+
+test "history totals include scrobbles and artists" {
+    let totals = history_totals(12, 4, 3, 8, 0.7)
+    assert json_count(totals, "scrobbles") == 12
+    assert json_count(totals, "artists") == 4
+    assert json_count(totals, "albums") == 3
+    assert json_count(totals, "tracks") == 8
+}
+
+test "lastfm rows wrap a single chart object" {
+    let one = std.json.Value.parse("{\"name\":\"A\",\"playcount\":\"2\"}") ?? std.json.Value.Null
+    let rows = lastfm_rows(one)
+    assert rows.is_array() && rows.len() == 1
+}
+
+test "client id scrape finds query form" {
+    assert extract_client_id("foo client_id=abc123XYZ0123456789abcd&bar") == "abc123XYZ0123456789abcd"
+}
+
+test "client id scrape skips short false matches" {
+    assert extract_client_id("client_id=x client_id:\"abc123XYZ0123456789abcd\"") == "abc123XYZ0123456789abcd"
+}
+
+test "oauth matcher reads jwt and legacy cookies" {
+    assert match_oauth("xx aa.bbbbbbbb.cccccccc yy") == "aa.bbbbbbbb.cccccccc"
+    assert match_oauth("tok 2-12345-67890-abcdefzz") == "2-12345-67890-abcdefzz"
+}
+
+test "youtube id validates host and delimiters" {
+    assert youtube_id("https://youtu.be/REALID12345?v=FAKEID67890") == "REALID12345"
+    assert youtube_id("https://www.youtube.com/watch?prev=abcdef12345&v=GOODID12345") == "GOODID12345"
+    assert youtube_id("https://www.youtube.com/live/LIVEID12345") == "LIVEID12345"
+    assert youtube_id("https://evil.test/?v=abcdef12345") == ""
+}
+
+test "browser cookie oauth token reads via bsqlite and cleans up temp files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-cookie-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "Cookies")
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            db.exec("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB)")?
+            db.exec("INSERT INTO cookies VALUES ('.soundcloud.com', 'oauth_token', '2-123456-987654-abcdef0123456789', X'')")?
+        }
+        let got = cookie_token(db_path, "Brave")
+        assert got == "2-123456-987654-abcdef0123456789"
+    }
+}
+
+test "youtube download year prefers title then upload_date" {
+    assert youtube_download_year("Song 2019", "20180315") == 2019
+    assert youtube_download_year("Song", "20180315") == 2018
+    assert youtube_download_year("Song", "") == 0
+}
+
+test "history report reads a fresh overall cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hist = std.path.join(dir.path(), "history")
+        std.sys.Fs.make_dir_all(hist)?
+        let body = "{\"source\":\"lastfm\",\"period\":\"overall\",\"user\":\"u\",\"week\":{\"from\":0,\"to\":0,\"label\":\"All time\"},\"totals\":{\"scrobbles\":42,\"artists\":7,\"albums\":3,\"tracks\":9,\"hours\":2.5},\"daily\":[],\"top_artists\":[{\"name\":\"A\",\"count\":4}],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}"
+        write_text_atomic(std.path.join(hist, "overall.json"), body)?
+        let report = history_report(dir.path(), std.path.join(dir.path(), "missing.jsonl"), "", 12)
+        assert match report.get_view("totals") {
+            .Some(totals) => json_count(totals, "scrobbles") == 42 && json_count(totals, "artists") == 7,
+            .None => false,
+        }
+        assert json_str(report, "period") == "overall"
+    }
+}
+
+test "history local fallback counts scrobbles and artists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-history-local")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "scrobble.jsonl")
+        write_text_atomic(log, "{\"event\":\"submit\",\"artist\":\"A\",\"title\":\"One\",\"album\":\"LP\",\"at\":\"2026-12-21T12:00:00Z\"}\n{\"event\":\"submit\",\"artist\":\"B\",\"title\":\"Two\",\"at\":\"2026-12-22T12:00:00Z\"}\n")?
+        let report = history_local_report(log, 0, 0, 12)
+        assert match report.get_view("totals") {
+            .Some(totals) => json_count(totals, "scrobbles") == 2 && json_count(totals, "artists") == 2,
+            .None => false,
+        }
+    }
+}
+
+test "history lastfm report writes a temp cache even on a live-looking path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-history-write")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hist = std.path.join(std.path.join(std.path.join(dir.path(), ".cache"), "evoplayer"), "history")
+        let cache_path = std.path.join(hist, "overall.json")
+        let report = std.json.Value.parse("{\"source\":\"lastfm\",\"period\":\"overall\",\"user\":\"u\",\"week\":{\"from\":0,\"to\":0,\"label\":\"All time\"},\"totals\":{\"scrobbles\":9,\"artists\":2,\"albums\":1,\"tracks\":3,\"hours\":0.5},\"daily\":[],\"top_artists\":[],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}") ?? std.json.Value.Null
+        history_write_cache(hist, cache_path, report)
+        assert std.sys.Fs.exists(cache_path) ?? false
+        let loaded = history_load_json(cache_path)
+        assert json_str(loaded, "source") == "lastfm"
+        assert json_str(loaded, "period") == "overall"
+        let week_path = std.path.join(hist, "week-1700000000.json")
+        let week = std.json.Value.parse("{\"source\":\"lastfm\",\"user\":\"u\",\"week\":{\"from\":1700000000,\"to\":1700604800,\"label\":\"week\"},\"totals\":{\"scrobbles\":1,\"artists\":1,\"albums\":0,\"tracks\":1,\"hours\":0.1},\"daily\":[],\"top_artists\":[],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}") ?? std.json.Value.Null
+        history_write_cache(hist, week_path, week)
+        assert std.sys.Fs.exists(week_path) ?? false
+    }
+}
+
+test "classify_url rejects non-https, userinfo, backslash, and control-char URLs" {
+    assert classify_url("http://soundcloud.com/artist/track") == ""
+    assert classify_url("-K@on.soundcloud.com/x") == ""
+    assert classify_url("file:///etc/passwd@soundcloud.com/a/b") == ""
+    assert classify_url("https://evil@soundcloud.com/artist/track") == ""
+    assert classify_url("https://evil.com\\@soundcloud.com/artist/track") == ""
+    assert classify_url("https://soundcloud.com/artist/track\n--config") == ""
+    assert classify_url("https://soundcloud.com/artist/track with space") == ""
+    assert youtube_id("http://youtu.be/REALID12345") == ""
+    assert youtube_id("https://evil@youtu.be/REALID12345") == ""
+}
+
+test "sc_resolve_url percent-encodes parameters and rejects invalid URLs" {
+    assert sc_resolve_url("https://soundcloud.com/a/b?x=1&y=2", "cid_123") == "https://api-v2.soundcloud.com/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fa%2Fb%3Fx%3D1%26y%3D2&client_id=cid_123"
+    assert sc_resolve_url("-K@on.soundcloud.com/x", "cid_123") == ""
+    assert sc_resolve_url("http://soundcloud.com/a/b", "cid_123") == ""
+    assert sc_resolve_url("https://soundcloud.com/a/b", "") == ""
+}
+
+test "lastfm_user reads config and env without hardcoded fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/tester/.config")
+        std.sys.Fs.make_dir_all("/home/tester/.config/evoplayer")?
+        std.sys.write_text("/home/tester/.config/evoplayer/music.toml", "[lastfm]\nuser = \"cfguser\"\n")?
+        assert config.get(music_config_path(), config.Key { section: "lastfm", key: "user" }, "") == "cfguser"
+    }
+}
+
+test "history local fallback writes a temp cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-history-local-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hist = std.path.join(dir.path(), "history")
+        let cache_path = std.path.join(hist, "overall.json")
+        let report = std.json.Value.parse("{\"source\":\"local\",\"period\":\"overall\",\"week\":{\"from\":0,\"to\":0,\"label\":\"All time\"},\"totals\":{\"scrobbles\":2,\"artists\":2,\"albums\":1,\"tracks\":2,\"hours\":0.1},\"daily\":[],\"top_artists\":[],\"top_albums\":[],\"top_tracks\":[],\"recent\":[]}") ?? std.json.Value.Null
+        history_write_cache(hist, cache_path, report)
+        assert std.sys.Fs.exists(cache_path) ?? false
+        assert json_str(history_load_json(cache_path), "source") == "local"
+    }
+}
+
+test "hex_md5 matches RFC 1321 test vectors without openssl subprocess" {
+    assert hex_md5("") == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hex_md5("a") == "0cc175b9c0f1b6a831c399e269772661"
+    assert hex_md5("abc") == "900150983cd24fb0d6963f7d28e17f72"
+    assert hex_md5("message digest") == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert hex_md5("hello") == "5d41402abc4b2a76b9719d911017c592"
+}
+
+test "remote date parsers handle non-ASCII strings without utf8_boundary traps" {
+    assert youtube_download_year("DÊTRE — Mix", "年2024") == 0
+    assert youtube_download_year("DÊTRE — Mix", "🎵2024") == 0
+    assert youtube_download_year("DÊTRE — Mix", "20240501") == 2024
+    let item = std.json.Value.parse("{\"created_at\":\"année2024\",\"upload_date\":\"🎵2023\",\"title\":\"T\"}") ?? std.json.Value.Null
+    assert created_year(item) == 0
+    let tr = link_track(item, "soundcloud")
+    assert json_str(tr, "year") == ""
+}
+
+test "history timestamp helpers clamp extreme values without integer overflow" {
+    provide { std.sys.Clock.Fixed } {
+        let huge: i64 = 9_223_372_036_854_775_807
+        let neg: i64 = -9_223_372_036_854_775_807
+        assert history_week_label(huge, huge).len() > 0
+        assert history_week_label(neg, neg).len() > 0
+        assert history_week_label(0, 0).len() > 0
+        assert !valid_week_start(huge)
+        assert !valid_week_start(neg)
+        assert valid_week_start(1_700_000_000)
+    }
+    provide { std.sys.MemFs } {
+        let huge_report = std.json.Value.parse("{\"week\":{\"from\":-9223372036854775807,\"to\":0,\"label\":\"x\"},\"totals\":{\"artists\":1,\"albums\":1,\"tracks\":1}}") ?? std.json.Value.Null
+        let attached = history_attach_recap(move huge_report, "/missing")
+        assert attached.get_view("recap") is .Some(_)
+    }
+}
+
+test "write_sc_netrc rejects newlines, whitespace, and empty tokens" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run")
+        std.sys.Fs.make_dir_all("/run")?
+        let bad_tokens: Vec<str> = [
+            "",
+            "abc\nmachine evil login x password y",
+            "abc\rmachine evil",
+            "abc def",
+            "abc\tdef",
+            "abc\n",
+        ]
+        for bad in bad_tokens {
+            let ok = try {
+                let _ = write_sc_netrc(bad)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            assert !ok
+        }
+        let good = write_sc_netrc("2-123456-987654-abcdef")?
+        assert std.sys.Fs.exists(good) ?? false
+        remove_quiet(good)
+    }
+}
+
+test "sc_next_url and sc_pager reject non-api-v2 hosts, cycles, and cap pages" {
+    assert sc_next_url("https://evil.com/steal", "cid123") == ""
+    assert sc_next_url("https://soundcloud.com/foo", "cid123") == ""
+    assert sc_next_url("http://api-v2.soundcloud.com/users/1/tracks", "cid123") == ""
+    assert sc_next_url("https://api-v2.soundcloud.com/users/1/tracks?offset=50", "cid123") == "https://api-v2.soundcloud.com/users/1/tracks?offset=50&client_id=cid123"
+    // Cycle detection
+    let pager = sc_pager_new("https://api-v2.soundcloud.com/a?client_id=cid", "cid", 10)
+    assert sc_pager_next_url(mut pager) is .Some(_)
+    let cycle_resp = std.json.Value.parse("{\"next_href\":\"https://api-v2.soundcloud.com/a\"}") ?? std.json.Value.Null
+    sc_pager_advance(mut pager, cycle_resp)
+    assert sc_pager_next_url(mut pager) is .None
+    // Page cap
+    let capped = sc_pager_new("https://api-v2.soundcloud.com/p0?client_id=cid", "cid", 3)
+    let count: u64 = 0
+    loop {
+        let .Some(_) = sc_pager_next_url(mut capped) else { break }
+        count += 1
+        let next_resp = std.json.Value.parse("{\"next_href\":\"https://api-v2.soundcloud.com/p$count\"}") ?? std.json.Value.Null
+        sc_pager_advance(mut capped, next_resp)
+        continue
+    }
+    assert count == 3
+}
+
+test "history_peaks sorts week timestamps numerically and returns false when seen == 0" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-peaks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // No cached weeks -> seen == 0 -> all false
+        let (a0, al0, t0) = history_peaks(dir.path(), 5, 5, 5, 1_700_000_000)
+        assert !a0 && !al0 && !t0
+        // Old 9-digit timestamp (999999999) has huge counts, whereas 12 newer 10-digit weeks have small counts.
+        // Lexicographical sort would wrongly place "week-999999999.json" before "week-1700000001.json"!
+        write_text_atomic(std.path.join(dir.path(), "week-999999999.json"), "{\"totals\":{\"artists\":999,\"albums\":999,\"tracks\":999}}")?
+        for i in 1..13i64 {
+            let ts = 1_700_000_000 + i * 604_800
+            write_text_atomic(std.path.join(dir.path(), "week-$ts.json"), "{\"totals\":{\"artists\":3,\"albums\":2,\"tracks\":5}}")?
+        }
+        let (ap, alp, tp) = history_peaks(dir.path(), 4, 2, 4, 1_800_000_000)
+        assert ap
+        assert alp
+        assert !tp
+    }
+}
+
+test "history_local_report preserves tab characters in artist and title" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-tab-track")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "scrobble.jsonl")
+        write_text_atomic(log, "{\"event\":\"submit\",\"artist\":\"A\\tB\",\"title\":\"C\\tD\",\"at\":\"2026-12-21T12:00:00Z\"}\n")?
+        let report = history_local_report(log, 0, 0, 12)
+        assert match report.get_view("top_tracks") {
+            .Some(list) => match list.at_view(0) {
+                .Some(row) => json_str(row, "artist") == "A\tB" && json_str(row, "title") == "C\tD",
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+}
+
+test "lastfm_call omits duration under 1 second and lastfm_ignored parses with Cursor" {
+    let (_, vals_short) = build_scrobble_params(ScrobbleRequest { method: "track.scrobble", artist: "A", title: "T", album: "", duration: 0.5, timestamp: 1_700_000_000 }, "k", "s")
+    assert vals_short[4] == ""
+    let (_, vals_ok) = build_scrobble_params(ScrobbleRequest { method: "track.scrobble", artist: "A", title: "T", album: "", duration: 125.9, timestamp: 1_700_000_000 }, "k", "s")
+    assert vals_ok[4] == "125"
+    assert lastfm_ignored("{\"scrobbles\":{\"@attr\":{\"ignored\":\"1\"}}}")
+    assert lastfm_ignored("{\"scrobbles\":{\"@attr\":{\"ignored\":0},\"scrobble\":{\"ignoredMessage\":{\"code\":\"2\"}}}}")
+    assert lastfm_ignored("{\"scrobbles\":{\"@attr\":{\"ignored\":0},\"scrobble\":[{\"ignoredMessage\":{\"code\":\"0\"}},{\"ignoredMessage\":{\"code\":\"1\"}}]}}")
+    assert !lastfm_ignored("{\"scrobbles\":{\"@attr\":{\"ignored\":0},\"scrobble\":{\"ignoredMessage\":{\"code\":\"0\"}}}}")
+}

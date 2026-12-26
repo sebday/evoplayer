@@ -1,0 +1,213 @@
+namespace remote
+
+// Incoming track review and tagging from SoundCloud likes and playlists.
+
+priv struct LikedEntry {
+    id: i64,
+    key: str,
+    genre: str,
+    folder: str,
+}
+
+priv struct LikesIndex {
+    entries: Vec<LikedEntry>,
+    id_to_indices: Map<i64, Vec<u64>>,
+    key_to_idx: Map<str, u64>,
+}
+
+priv fn match_key(artist: str, title: str) -> str {
+    "${std.text.lower(artist.trim())}|${std.text.lower(title.trim())}"
+}
+
+priv fn basename_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn fetch_sc_likes_index(user_id: i64, cid: str, token: str) -> LikesIndex needs { std.sys.Process } fails { std.sys.IoError } {
+    let entries: Vec<LikedEntry> = []
+    let id_to_indices: Map<i64, Vec<u64>> = Map.new()
+    let key_to_idx: Map<str, u64> = Map.new()
+    let first = api_url("/users/$user_id/track_likes?limit=50&linked_partitioning=1", cid)
+    let pager = sc_pager_new(first, cid, MAX_SC_PAGES)
+    loop {
+        let .Some(page_url) = sc_pager_next_url(mut pager) else { break }
+        let body = curl_auth(page_url, token)?
+        let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+        if parsed.get_view("collection") is .Some(list) {
+            if list.is_array() {
+                for i in 0..list.len() {
+                    if list.at_view(i) is .Some(item) {
+                        let track = track_view(item)
+                        let artist = json_username(track)
+                        let title = json_str(track, "title")
+                        let genre = json_str(track, "genre")
+                        let id = json_i64(track, "id")
+                        let key = match_key(artist, title)
+                        let idx = entries.len()
+                        entries.push(LikedEntry { id: id, key: key.clone(), genre: genre, folder: "" })
+                        if id != 0 {
+                            id_to_indices.push_entry(id, idx)
+                        }
+                        if !key_to_idx.contains(key) {
+                            key_to_idx.insert(key, idx)
+                        }
+                    }
+                }
+            }
+        }
+        sc_pager_advance(mut pager, parsed)
+        continue
+    }
+    LikesIndex { entries: entries, id_to_indices: id_to_indices, key_to_idx: key_to_idx }
+}
+
+priv fn apply_playlist_folders(mut index: LikesIndex, user_id: i64, auth: ScAuth, music_config: str, music_root: str) needs { std.sys.Fs, std.sys.Process } {
+    let first = api_url("/users/$user_id/playlists?limit=50&linked_partitioning=1", auth.cid)
+    let pager = sc_pager_new(first, auth.cid, MAX_SC_PAGES)
+    loop {
+        let .Some(page_url) = sc_pager_next_url(mut pager) else { break }
+        let body = curl_auth_opt(page_url, auth.token) ?? ""
+        if body.len() == 0 {
+            break
+        }
+        let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+        if parsed.get_view("collection") is .Some(list) {
+            if list.is_array() {
+                for p in 0..list.len() {
+                    if list.at_view(p) is .Some(item) {
+                        let title = json_str(item, "title")
+                        let folder = config.playlist_folder(music_config, title)
+                        if folder.len() == 0 {
+                            folder = library.match_library_genre(music_root, title)
+                        }
+                        if folder.len() == 0 {
+                            continue
+                        }
+                        let pid = json_i64(item, "id")
+                        let inline_tracks = match item.get_view("tracks") {
+                            .Some(tr) => tr.is_array() && tr.len() > 0,
+                            .None => false,
+                        }
+                        if inline_tracks {
+                            if item.get_view("tracks") is .Some(tracks) {
+                                mark_playlist_track_folders(mut index, tracks, folder)
+                            }
+                        } else if pid != 0 {
+                            let detail = curl_auth_opt(api_url("/playlists/$pid?representation=full", auth.cid), auth.token) ?? ""
+                            let parsed_detail = std.json.Value.parse(detail) ?? std.json.Value.Null
+                            if parsed_detail.get_view("tracks") is .Some(tracks) {
+                                mark_playlist_track_folders(mut index, tracks, folder)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sc_pager_advance(mut pager, parsed)
+        continue
+    }
+}
+
+priv fn mark_playlist_track_folders(mut index: LikesIndex, tracks: std.json.Value, folder: str) {
+    if !tracks.is_array() {
+        return
+    }
+    for t in 0..tracks.len() {
+        if tracks.at_view(t) is .Some(track) {
+            let id = json_i64(track, "id")
+            if id != 0 {
+                if index.id_to_indices.get_view(id) is .Some(idxs) {
+                    for i in 0..idxs.len() {
+                        let k = idxs[i]
+                        if index.entries[k].folder.len() == 0 {
+                            index.entries[k].folder = folder.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_incoming_tags(index: LikesIndex, music_config: str, music_root: str, incoming_dir: str, dry_run: bool) -> (i64, i64, str) needs { std.sys.Fs, std.sys.Process } {
+    let files = library.incoming_files(incoming_dir)
+    let tagged: i64 = 0
+    let skipped: i64 = 0
+    let review = ""
+    for path in files {
+        let tags = library.probe_tags(path)
+        let artist = json_str(tags, "artist")
+        let title = json_str(tags, "title")
+        let key = match_key(artist, title)
+        let folder = match index.key_to_idx.get_view(key) {
+            .Some(k) => {
+                let entry_folder = index.entries[k].folder.clone()
+                if entry_folder.len() > 0 {
+                    entry_folder
+                } else {
+                    let matched = library.match_library_genre(music_root, index.entries[k].genre)
+                    if matched.len() > 0 { matched } else { index.entries[k].genre.clone() }
+                }
+            },
+            .None => "",
+        }
+        if folder.len() == 0 {
+            skipped += 1
+            continue
+        }
+        review.push("${basename_of(path)} -> $folder\n")
+        if !dry_run {
+            let wrote = try {
+                library.set_incoming_genre(library.Paths { incoming_dir: incoming_dir.clone(), music_root: music_root.clone(), music_config: music_config.clone() }, path, folder)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                library.Missing { .. } => false,
+            }
+            if !wrote {
+                skipped += 1
+                continue
+            }
+        }
+        tagged += 1
+    }
+    (tagged, skipped, review)
+}
+
+/// Writes incoming/import-review.txt from SoundCloud likes.
+pub fn incoming_review(music_config: str, music_root: str, incoming_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let (tagged, skipped) = incoming_apply(music_config, music_root, incoming_dir, true)?
+    let path = std.path.join(incoming_dir, "import-review.txt")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0 {
+        write_text_atomic(path, "tagged $tagged skipped $skipped\n")?
+    }
+    path
+}
+
+/// Tags incoming files from SoundCloud likes. Dry-run writes the review file only.
+pub fn incoming_apply(music_config: str, music_root: str, incoming_dir: str, dry_run: bool) -> (i64, i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cid = client_id(music_config)
+    let token = oauth_token()
+    if cid.len() == 0 || token.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud oauth required")
+    }
+    let me = curl_auth(api_url("/me", cid), token)?
+    let parsed_me = std.json.Value.parse(me) ?? std.json.Value.Null
+    let user_id = json_i64(parsed_me, "id")
+    if user_id == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud /me")
+    }
+    let index = fetch_sc_likes_index(user_id, cid, token)?
+    apply_playlist_folders(mut index, user_id, ScAuth { cid: cid, token: token, resolved: true }, music_config, music_root)
+    let (tagged, skipped, review) = apply_incoming_tags(index, music_config, music_root, incoming_dir, dry_run)
+    if dry_run {
+        write_text_atomic(std.path.join(incoming_dir, "import-review.txt"), review)?
+    }
+    (tagged, skipped)
+}

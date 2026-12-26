@@ -2,7 +2,7 @@
 
 Inspired by Bjarne's terminal music player, I made a local player with just the features I want and use. I used SoundCloud for years and ignored my local collection — this is so I enjoy my local library again.
 
-Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`): a headless native music daemon, CLI, DSP/EQ engine, SQLite library, and MPRIS2 bridge. The native GPU desktop panel (`evoplayer-panel`) lives in [sebday/evoshell](https://github.com/sebday/evoshell) (`evoplayer/`) so it shares the desktop theme package and `pkg/ui` + `wgpu-native` build. The previous Go + Quickshell implementation is preserved on the [`quickshell`](https://github.com/sebday/evoplayer/tree/quickshell) branch.
+Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`): a native music daemon, CLI, embedded terminal UI (`pkg/tui` + Kitty/half-block artwork + Braille waveform), DSP/EQ engine, SQLite library, and MPRIS2 bridge. The previous GPU desktop panel (`evoplayer-panel`) is archived on the `evoplayer-gui` branch in [sebday/evoshell](https://github.com/sebday/evoshell), and the previous Go + Quickshell implementation is preserved on the [`quickshell`](https://github.com/sebday/evoplayer/tree/quickshell) branch.
 
 - Related tracks are pulled from SoundCloud and can be added to the local library.
 - Genres, Artists, Albums, Labels, and Years are all linked into their own pages.
@@ -14,8 +14,8 @@ Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`):
 ## Layout
 
 ```
-workspace.blood    Blood workspace manifest (10 headless packages)
-player/            CLI & daemon entry point (evoplayer)
+workspace.blood    Blood workspace manifest (11 workspace packages)
+player/            Unified CLI, daemon & default TUI entry point (evoplayer)
 daemon/            Unix socket server, event push, watcher, FFT viz, job dispatch
 playback/          Queue state, ffmpeg -> PCM -> pacat engine, 10-band biquad EQ
 library/           Pure-Blood SQLite (bsqlite) + FTS5 index, parallel scan, tags, playlists
@@ -25,6 +25,7 @@ remote/            SoundCloud, YouTube, Discogs, and Last.fm integrations
 config/            music.toml, EQ presets, and visualizer settings
 paths/             XDG / runtime / state / socket path resolution
 proc/              Bounded subprocess execution
+termui/            Native Blood terminal UI (pkg/tui fieldsets, Braille waveform, Kitty art)
 mpris/             D-Bus MPRIS2 bridge (org.mpris.MediaPlayer2.evoplayer)
 scripts/           install (builds --release --lto thin binaries & symlinks)
 share/             evoplayer.desktop entry
@@ -37,13 +38,12 @@ The panel, CLI, and MPRIS bridge all talk to one single-threaded daemon over `$X
 - **Playback & DSP (`playback/`)**: Decodes with `ffmpeg` to 48 kHz PCM, runs an in-process 10-band stereo biquad EQ (verified zero-heap-alloc via `@budget(max_heap_allocs: 0)`), keeps a real-time paced sample ring (`~15 ms` A/V sync) for the 4096-point FFT visualizer, and outputs through low-latency `pacat`.
 - **Library (`library/`)**: Pure-Blood `bsqlite` SQLite store under `~/.cache/evoplayer/library.sqlite3` with FTS5 full-text search, automatic WAL checkpointing, and parallel multi-core metadata scanning via `std.tasks.par_map`.
 - **Live auto-indexing & logging (`daemon/`)**: Native `inotify` watching on the music library and incoming folder via `pkg/watch` (debounced auto-scan on audio changes), plus structured rotating JSON logs at `<state_dir>/daemon-blood.log` via `pkg/log`.
-- **Desktop UI panel**: Lives in [sebday/evoshell](https://github.com/sebday/evoshell) (`evoplayer/`) and connects to this daemon over the same Unix JSON-RPC socket.
+- **Terminal UI (`termui/`)**: Embedded directly into `evoplayer` (`evoplayer` with no args or `evoplayer tui`), featuring live theme loading, btop-style rounded fieldset borders and notched labels, a 2×4 Braille waveform/spectrum seekbar, Kitty & half-block cover art, and a centered `?` help modal.
 - **Jobs & remote (`jobs/`, `remote/`)**: Downloads (`yt-dlp`), SoundCloud likes sync & discovery, Discogs artwork, Last.fm scrobbling (`pass` secrets), and cache rebuilds run via `evoplayer _job`.
 
 ```mermaid
 flowchart TB
-  cli["CLI (evoplayer)"]
-  panel["GPU Panel (evoplayer-panel)"]
+  cli["CLI & TUI (evoplayer)"]
   mpris["MPRIS2 Bridge"]
 
   subgraph daemon ["Daemon (evoplayer serve)"]
@@ -56,7 +56,6 @@ flowchart TB
   end
 
   cli --> ipc
-  panel --> ipc
   mpris --> ipc
   ipc --> play
   ipc --> lib
@@ -91,7 +90,7 @@ Measured on Linux (4-monitor RX 7600) comparing the previous Go + Quickshell sta
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `v0.0.21+` on `PATH`
+- [Blood](https://github.com/anomalyco/blood) `v0.0.22+` on `PATH`
 - Clang 19+, `libdbus-1` (`pkg-config`), `ffmpeg`, `pacat`, `yt-dlp`
 
 ### Build & link
@@ -100,38 +99,43 @@ Measured on Linux (4-monitor RX 7600) comparing the previous Go + Quickshell sta
 bash scripts/install
 ```
 
-Builds the headless daemon/CLI (`evoplayer`) and MPRIS2 bridge (`evoplayer-mpris`) with `--release --lto thin` into `.build/` and links them to `~/.local/bin/evoplayer`, `~/.local/lib/evoplayer/`, and `~/.local/share/applications/evoplayer.desktop`.
+Builds the unified Blood binary (`evoplayer`, containing the daemon, CLI, and embedded TUI) and MPRIS2 bridge (`evoplayer-mpris`) with `--release --lto thin` into `.build/` and links them to `~/.local/bin/evoplayer`, `~/.local/lib/evoplayer/`, and `~/.local/share/applications/evoplayer.desktop`.
 
 ## Testing & Benchmarks
 
 ```bash
 blood check                                               # typecheck, ownership & capabilities
-blood test                                                # 124 tests (unit, pkg/verify model checks, PBT, @budget)
+blood lint                                                # lexicon & style checks
+blood test                                                # unit, pkg/verify model checks, PBT, @budget
 blood test --engine vm -k "deterministic concurrency"     # deterministic fiber + SimClock test
 blood bench -k bench_                                     # -O3 DSP & FFT benchmarks
 ```
 
-Pure headless workspace (5 verified dependencies — no `pkg/ui`, `wgpu-native`, or `BLOOD_CC` required).
+Pure Blood workspace (11 workspace packages with 12 locked dependencies — no `pkg/ui`, `wgpu-native`, or `BLOOD_CC` required).
 
-## Panel Shortcuts (`evoplayer-panel` in `sebday/evoshell`)
+## TUI Shortcuts (`evoplayer`)
 
-- `/` — focus search (tracks, artists, albums, labels, or YouTube/SoundCloud URLs)
-- `Space` — play / pause
-- `Up` / `Down` — move selection (`Shift` extends multi-select)
-- `Enter` / double-click — play track or open entity
-- `l` — like / unlike
-- `e` — open floating tag editor modal
-- `Esc` — close modal / clear search / navigate back
-- `q` — close panel
+- `Space` — play / pause (or click `▶`)
+- `n` / `p` — next / previous track
+- `j` / `k` / `↑` / `↓` — move selection (`PgUp`/`PgDn`, `Ctrl+d`/`Ctrl+u`, `g`/`G`, mouse wheel)
+- `Enter` / click — play track or open playlist / genre
+- Click waveform — seek directly to clicked position
+- `1`–`4` / `Tab` — switch view (`Queue`, `Playlists`, `Genres`, `Mixes`)
+- `/` — search library (`Enter` apply, `Esc` clear)
+- `l` / click `♥` — like / unlike track
+- `s` / `r` — toggle shuffle / repeat
+- `-` / `+` `=` — volume down / up
+- `?` / `Esc` / `q` — toggle help / go back / quit
 
 ## CLI
 
-With no arguments, `evoplayer` starts the daemon if needed and opens `evoplayer-panel`.
+With no arguments (or `evoplayer tui`), `evoplayer` starts the daemon if needed and opens the terminal UI.
 
 ### Player and daemon
 
 ```bash
-evoplayer                    # start daemon if needed and open panel
+evoplayer                    # start daemon if needed and open TUI
+evoplayer tui                # explicit TUI launch
 evoplayer serve              # daemon only (playback, IPC, MPRIS, watcher, jobs)
 evoplayer start              # start daemon in background
 evoplayer restart
@@ -241,7 +245,7 @@ Requests are newline-delimited JSON on `$XDG_RUNTIME_DIR/evoplayer.sock`: `{id, 
 
 ## Companion Repos
 
-- [sebday/evoshell](https://github.com/sebday/evoshell) — Hyprland desktop shell (hosts the `evoplayer-panel` GPU UI)
+- [sebday/evoshell](https://github.com/sebday/evoshell) — Hyprland desktop shell (bar Now Playing popout + `Super+Alt+P` toggle for `evoplayer`; archived GPU panel on `evoplayer-gui`)
 - [sebday/evosync](https://github.com/sebday/evosync) — Headless Blood Google Drive sync daemon & CLI
 - [sebday/evotop](https://github.com/sebday/evotop) — Native multi-host GPU system monitor
 - [sebday/dotfiles](https://github.com/sebday/dotfiles) — Personal Arch/Hyprland dotfiles

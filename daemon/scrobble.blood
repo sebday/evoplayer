@@ -1,0 +1,358 @@
+namespace daemon
+
+priv struct ScrobbleState {
+    path: str,
+    start_pos: f64,
+    started_at: i64,
+    submitted: bool,
+    prev_path: str,
+    prev_state: str,
+    prev_pos: f64,
+    prev_at: i64,
+    flush_at: i64,
+    artist: str,
+    title: str,
+    album: str,
+    duration: f64,
+    dedupe_key: str,
+    dedupe_at: i64,
+    ready_known: bool,
+    ready_cache: bool,
+    ready_requested: bool,
+}
+
+priv fn scrobble_state_new() -> ScrobbleState {
+    ScrobbleState {
+        path: "",
+        start_pos: -1.0,
+        started_at: 0,
+        submitted: false,
+        prev_path: "",
+        prev_state: "",
+        prev_pos: -1.0,
+        prev_at: 0,
+        flush_at: 0,
+        artist: "",
+        title: "",
+        album: "",
+        duration: 0.0,
+        dedupe_key: "",
+        dedupe_at: 0,
+        ready_known: false,
+        ready_cache: false,
+        ready_requested: false,
+    }
+}
+
+priv struct ScrobbleTrack {
+    path: str,
+    artist: str,
+    title: str,
+    album: str,
+    duration: f64,
+}
+
+priv fn enrich_scrobble(s: Server, move input: ScrobbleTrack) -> ScrobbleTrack needs { std.sys.Fs } {
+    if input.path.len() == 0u64 {
+        return input
+    }
+    match meta_lookup(s.library_db, input.path) {
+        .Found(track) => {
+            let next_title = if track.title.len() > 0u64 { track.title } else { input.title }
+            let next_duration = if input.duration <= 0.0 { track.duration } else { input.duration }
+            ScrobbleTrack {
+                path: input.path,
+                artist: track.artist,
+                title: next_title,
+                album: track.album,
+                duration: next_duration,
+            }
+        },
+        .Missing => input,
+        .Failed => input,
+    }
+}
+
+priv fn scrobble_threshold(duration: f64) -> f64 {
+    if duration <= 30.0 {
+        return -1.0
+    }
+    let half = duration * 0.5
+    if half > 240.0 { 240.0 } else { half }
+}
+
+priv fn scrobble_pending_path(state_dir: str) -> str {
+    std.path.join(state_dir, "scrobble-pending-blood.json")
+}
+
+priv fn queue_pending_scrobble_in(state_dir: str, track: ScrobbleTrack, started: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if state_dir.len() == 0u64 || track.artist.len() == 0u64 || track.title.len() == 0u64 {
+        return
+    }
+    let file = scrobble_pending_path(state_dir)
+    let prev = std.sys.Fs.read_text(file) ?? "[]"
+    let parsed = std.json.Value.parse(prev) ?? std.json.Value.Null
+    let items: Vec<std.json.Value> = []
+    if parsed.is_array() {
+        for i in 0..parsed.len() {
+            if parsed.at_view(i) is .Some(item) {
+                items.push(item.to_owned())
+            }
+        }
+    }
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(track.path.clone()))
+    o.push("artist", std.json.Value.Str(track.artist.clone()))
+    o.push("title", std.json.Value.Str(track.title.clone()))
+    o.push("album", std.json.Value.Str(track.album.clone()))
+    o.push("duration", std.json.Value.from_f64(track.duration))
+    o.push("started", std.json.Value.from_i64(if started > 0 { started } else { wall_unix() }))
+    items.push(o.finish())
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(std.json.Value.List { items: items.items }.encode())
+    let _ = try {
+        std.sys.Fs.write_atomic(file, buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn json_str_view(data: view std.json.Value, key: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_i64_view(data: view std.json.Value, key: str) -> i64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn json_f64_view(data: view std.json.Value, key: str) -> f64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_f64() ?? (v.as_i64() ?? 0).to_f64(),
+        .None => 0.0,
+    }
+}
+
+priv fn flush_pending_scrobbles_in(state_dir: str, last_flush_at: i64) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if state_dir.len() == 0u64 {
+        return last_flush_at
+    }
+    let now = wall_unix()
+    if last_flush_at > 0 && now - last_flush_at < 30 {
+        return last_flush_at
+    }
+    let next_flush_at = now
+    let file = scrobble_pending_path(state_dir)
+    let prev = std.sys.Fs.read_text(file) ?? ""
+    if prev.trim().len() == 0u64 {
+        return next_flush_at
+    }
+    let parsed = std.json.Value.parse(prev) ?? std.json.Value.Null
+    if !parsed.is_array() || parsed.len() == 0u64 {
+        return next_flush_at
+    }
+    let keep: Vec<std.json.Value> = []
+    let sent: i64 = 0
+    let cutoff = now - 14 * 24 * 60 * 60
+    for i in 0..parsed.len() {
+        match parsed.at_view(i) {
+            .Some(item) => {
+                let started = json_i64_view(item, "started")
+                let artist = json_str_view(item, "artist")
+                let title = json_str_view(item, "title")
+                let album = json_str_view(item, "album")
+                let duration = json_f64_view(item, "duration")
+                if started > 0 && started < cutoff {
+                    continue
+                }
+                if sent < 50 {
+                    let code = remote.scrobble_submit(artist, title, album, duration, started)
+                    if code == 1 {
+                        let path = json_str_view(item, "path")
+                        library.record_scrobble(
+                            std.path.join(state_dir, "scrobble.jsonl"),
+                            "submit",
+                            library.ScrobbleTrack { path: path, artist: artist, title: title, album: album },
+                            started,
+                        )
+                        sent += 1
+                        continue
+                    }
+                    if code == -1 {
+                        sent += 1
+                        continue
+                    }
+                }
+                keep.push(item.to_owned())
+            },
+            .None => {},
+        }
+    }
+    if keep.len() == 0u64 {
+        std.sys.Fs.remove(file) ?? ()
+        return next_flush_at
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(std.json.Value.List { items: keep.items }.encode())
+    let _ = try {
+        std.sys.Fs.write_atomic(file, buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    next_flush_at
+}
+
+priv fn scrobble_jumped(prev_pos: f64, pos: f64, elapsed: f64) -> bool {
+    if prev_pos < 0.0 || pos < 0.0 {
+        return false
+    }
+    if pos < prev_pos - 5.0 {
+        return true
+    }
+    pos > prev_pos + elapsed + 5.0
+}
+
+priv fn scrobble_duplicate(mut st: ScrobbleState, key: str, now: i64) -> bool {
+    if st.dedupe_key == key && now - st.dedupe_at < 3 {
+        return true
+    }
+    st.dedupe_key = key.clone()
+    st.dedupe_at = now
+    false
+}
+
+/// Evaluates scrobble state transitions on the main loop without performing blocking network I/O;
+/// any network work is emitted into `out_jobs` for the background maintenance worker.
+priv fn auto_scrobble_step(mut s: Server, mut out_jobs: Vec<BgJob>) needs { std.sys.Clock, std.sys.Fs } {
+    let cur_path_v = s.player.path_view()
+    if cur_path_v != s.enriched_path {
+        server_enrich(mut s)
+    }
+    let now = wall_unix()
+    if s.player.path_view().len() == 0u64 {
+        let cur_state = if s.player.is_playing() { "playing" } else if s.player.is_paused() { "paused" } else { "stopped" }
+        s.scrobble.path = ""
+        s.scrobble.start_pos = -1.0
+        s.scrobble.started_at = 0
+        s.scrobble.submitted = false
+        s.scrobble.prev_path = ""
+        s.scrobble.prev_state = cur_state
+        s.scrobble.prev_pos = s.player.position()
+        s.scrobble.prev_at = now
+        s.scrobble.artist = ""
+        s.scrobble.title = ""
+        s.scrobble.album = ""
+        s.scrobble.duration = 0.0
+        return
+    }
+    if !s.scrobble.ready_known && !s.scrobble.ready_requested {
+        s.scrobble.ready_requested = true
+        out_jobs.push(BgJob.ScrobbleCheckReady)
+    }
+    let snap = s.player.snapshot()
+    let elapsed = if s.scrobble.prev_at > 0 { (now - s.scrobble.prev_at).to_f64() } else { 0.0 }
+    if snap.path == s.scrobble.prev_path && scrobble_jumped(s.scrobble.prev_pos, snap.position, elapsed) {
+        s.scrobble.path = snap.path.clone()
+        s.scrobble.start_pos = snap.position
+        s.scrobble.started_at = now - snap.position.to_i64()
+        s.scrobble.submitted = false
+        s.scrobble.artist = snap.artist.clone()
+        s.scrobble.title = snap.title.clone()
+        s.scrobble.album = snap.album.clone()
+        s.scrobble.duration = snap.duration
+    }
+    if s.scrobble.prev_path.len() > 0u64 && snap.path != s.scrobble.prev_path && s.scrobble.path == s.scrobble.prev_path && !s.scrobble.submitted && s.scrobble.prev_state == "playing" {
+        let threshold = scrobble_threshold(s.scrobble.duration)
+        let start = if s.scrobble.start_pos < 0.0 { s.scrobble.prev_pos } else { s.scrobble.start_pos }
+        if threshold >= 0.0 && s.scrobble.prev_pos - start >= threshold {
+            if s.scrobble.ready_known && s.scrobble.ready_cache {
+                let key = "track.scrobble:"
+                key.push(s.scrobble.artist)
+                key.push(":")
+                key.push(s.scrobble.title)
+                if !scrobble_duplicate(mut s.scrobble, key, now) {
+                    out_jobs.push(BgJob.ScrobbleSubmit {
+                        state_dir: s.state_dir.clone(),
+                        track: ScrobbleTrack {
+                            path: s.scrobble.path.clone(),
+                            artist: s.scrobble.artist.clone(),
+                            title: s.scrobble.title.clone(),
+                            album: s.scrobble.album.clone(),
+                            duration: s.scrobble.duration,
+                        },
+                        started_at: s.scrobble.started_at,
+                    })
+                }
+            }
+            s.scrobble.submitted = true
+        }
+    }
+    // Trigger on new track OR when resuming a restored paused track (scrobble.path != snap.path).
+    if snap.state == "playing" && (snap.path != s.scrobble.prev_path || s.scrobble.path != snap.path) {
+        if snap.artist.len() > 0u64 && snap.title.len() > 0u64 && s.scrobble.ready_known && s.scrobble.ready_cache {
+            let key = "track.updateNowPlaying:"
+            key.push(snap.artist)
+            key.push(":")
+            key.push(snap.title)
+            if !scrobble_duplicate(mut s.scrobble, key, now) {
+                out_jobs.push(BgJob.ScrobbleNowPlaying {
+                    state_dir: s.state_dir.clone(),
+                    track: ScrobbleTrack {
+                        path: snap.path.clone(),
+                        artist: snap.artist.clone(),
+                        title: snap.title.clone(),
+                        album: snap.album.clone(),
+                        duration: snap.duration,
+                    },
+                })
+            }
+        }
+        s.scrobble.path = snap.path.clone()
+        s.scrobble.start_pos = snap.position
+        s.scrobble.started_at = now - snap.position.to_i64()
+        s.scrobble.submitted = false
+        s.scrobble.artist = snap.artist.clone()
+        s.scrobble.title = snap.title.clone()
+        s.scrobble.album = snap.album.clone()
+        s.scrobble.duration = snap.duration
+    }
+    if snap.state == "playing" && snap.path == s.scrobble.path && !s.scrobble.submitted {
+        let threshold = scrobble_threshold(snap.duration)
+        let start = if s.scrobble.start_pos < 0.0 { snap.position } else { s.scrobble.start_pos }
+        if threshold >= 0.0 && snap.position - start >= threshold {
+            if s.scrobble.ready_known {
+                if s.scrobble.ready_cache {
+                    let key = "track.scrobble:"
+                    key.push(snap.artist)
+                    key.push(":")
+                    key.push(snap.title)
+                    if !scrobble_duplicate(mut s.scrobble, key, now) {
+                        out_jobs.push(BgJob.ScrobbleSubmit {
+                            state_dir: s.state_dir.clone(),
+                            track: ScrobbleTrack {
+                                path: snap.path.clone(),
+                                artist: snap.artist.clone(),
+                                title: snap.title.clone(),
+                                album: snap.album.clone(),
+                                duration: snap.duration,
+                            },
+                            started_at: s.scrobble.started_at,
+                        })
+                    }
+                }
+                s.scrobble.submitted = true
+            }
+        }
+    }
+    s.scrobble.prev_path = snap.path
+    s.scrobble.prev_state = snap.state
+    s.scrobble.prev_pos = snap.position
+    s.scrobble.prev_at = now
+}

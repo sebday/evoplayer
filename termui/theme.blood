@@ -1,0 +1,381 @@
+namespace termui
+
+pub struct TuiPalette {
+    pub bg: tui.Color,
+    pub mantle: tui.Color,
+    pub surface: tui.Color,
+    pub surface_hi: tui.Color,
+    pub fg: tui.Color,
+    pub muted: tui.Color,
+    pub faint: tui.Color,
+    pub accent: tui.Color,
+    pub urgent: tui.Color,
+    pub green: tui.Color,
+    pub blue: tui.Color,
+    pub yellow: tui.Color,
+    pub cyan: tui.Color,
+    pub magenta: tui.Color,
+    pub orange: tui.Color,
+    pub border: tui.Color,
+    pub border_focus: tui.Color,
+    pub selection_bg: tui.Color,
+    pub selection_fg: tui.Color,
+}
+
+pub fn default_palette() -> TuiPalette {
+    let bg = tui.Color.rgb(0x1eu8, 0x1eu8, 0x2eu8)
+    let mantle = tui.Color.rgb(0x18u8, 0x18u8, 0x25u8)
+    let surface = tui.Color.rgb(0x2cu8, 0x2du8, 0x3eu8)
+    let surface_hi = tui.Color.rgb(0x31u8, 0x32u8, 0x44u8)
+    let fg = tui.Color.rgb(0xcdu8, 0xd6u8, 0xf4u8)
+    let muted = tui.Color.rgb(0x7fu8, 0x84u8, 0x9cu8)
+    let faint = tui.Color.rgb(0x58u8, 0x5bu8, 0x70u8)
+    let accent = tui.Color.rgb(0x89u8, 0xb4u8, 0xfau8)
+    let urgent = tui.Color.rgb(0xf3u8, 0x8bu8, 0xa8u8)
+    let green = tui.Color.rgb(0xa6u8, 0xe3u8, 0xa1u8)
+    let blue = tui.Color.rgb(0x89u8, 0xb4u8, 0xfau8)
+    let yellow = tui.Color.rgb(0xf9u8, 0xe2u8, 0xafu8)
+    let cyan = tui.Color.rgb(0x94u8, 0xe2u8, 0xd5u8)
+    let magenta = tui.Color.rgb(0xf5u8, 0xc2u8, 0xe7u8)
+    let orange = tui.Color.rgb(0xfau8, 0xb3u8, 0x87u8)
+    let border = tui.Color.rgb(0x45u8, 0x47u8, 0x5au8)
+    TuiPalette {
+        bg,
+        mantle,
+        surface,
+        surface_hi,
+        fg,
+        muted,
+        faint,
+        accent,
+        urgent,
+        green,
+        blue,
+        yellow,
+        cyan,
+        magenta,
+        orange,
+        border,
+        border_focus: accent,
+        selection_bg: surface_hi,
+        selection_fg: fg,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn color_rgb(c: tui.Color) -> (u8, u8, u8) {
+    match c.to_term() {
+        .Rgb { r, g, b } => (r, g, b),
+        _ => (0u8, 0u8, 0u8),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn color_luma(c: tui.Color) -> f64 {
+    let (r, g, b) = color_rgb(c)
+    (0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()) / 255.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_unit(v: f64) -> f64 {
+    if v != v { return 0.0 }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    (v + 0.5).to_i64().to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mix_color(a: tui.Color, b: tui.Color, t: f64) -> tui.Color {
+    let k = clamp_unit(t)
+    let inv = 1.0 - k
+    let (ar, ag, ab) = color_rgb(a)
+    let (br, bg, bb) = color_rgb(b)
+    tui.Color.rgb(
+        clamp_u8(ar.to_f64() * inv + br.to_f64() * k),
+        clamp_u8(ag.to_f64() * inv + bg.to_f64() * k),
+        clamp_u8(ab.to_f64() * inv + bb.to_f64() * k),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+pub fn on_fill(fill: tui.Color, pal: TuiPalette) -> tui.Color {
+    if color_luma(fill) > 0.54 { pal.bg } else { pal.fg }
+}
+
+/// Blends a section accent hue with the theme's neutral border for refined btop-style outlines.
+@budget(max_heap_allocs: 0)
+pub fn section_border(hue: tui.Color, pal: TuiPalette) -> tui.Color {
+    mix_color(pal.border, hue, 0.72)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn hover_row_bg(pal: TuiPalette) -> tui.Color {
+    tui.Color.tint(pal.bg, pal.fg, 20u8)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn subtle_divider_color(pal: TuiPalette) -> tui.Color {
+    tui.Color.tint(pal.bg, pal.fg, 44u8)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn now_state_color(st: PlayState, pal: TuiPalette) -> tui.Color {
+    match st {
+        .Playing => pal.green,
+        .Paused => pal.yellow,
+        .Stopped => pal.muted,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn now_panel_border(st: PlayState, pal: TuiPalette) -> tui.Color {
+    match st {
+        .Playing => section_border(pal.green, pal),
+        .Paused => section_border(pal.yellow, pal),
+        .Stopped => pal.border,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn view_accent(tab: ViewTab, pal: TuiPalette) -> tui.Color {
+    match tab {
+        .Queue => pal.blue,
+        .Playlists => pal.magenta,
+        .Genres => pal.cyan,
+        .Mixes => pal.orange,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn list_panel_border(s: Model, pal: TuiPalette) -> tui.Color {
+    if s.search_focus || is_search_active(s) {
+        pal.accent
+    } else {
+        section_border(view_accent(s.view, pal), pal)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn palette_eq(a: TuiPalette, b: TuiPalette) -> bool {
+    a.bg.raw() == b.bg.raw()
+        && a.mantle.raw() == b.mantle.raw()
+        && a.surface.raw() == b.surface.raw()
+        && a.fg.raw() == b.fg.raw()
+        && a.muted.raw() == b.muted.raw()
+        && a.accent.raw() == b.accent.raw()
+        && a.urgent.raw() == b.urgent.raw()
+        && a.green.raw() == b.green.raw()
+        && a.blue.raw() == b.blue.raw()
+        && a.yellow.raw() == b.yellow.raw()
+        && a.cyan.raw() == b.cyan.raw()
+        && a.magenta.raw() == b.magenta.raw()
+        && a.orange.raw() == b.orange.raw()
+        && a.border.raw() == b.border.raw()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    -1
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_hex_rgb(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if s.len() != 7u64 {
+        return .None
+    }
+    if s.byte(0u64) != 35u8 {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 1u64
+    while i < 7u64 {
+        let d = hex_digit(s.byte(i))
+        if d < 0 {
+            return .None
+        }
+        val = (val << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    .Some(val)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb_from_u32(rgb: u32) -> tui.Color {
+    let r = ((rgb >> 16u32) & 0xffu32).to_u8()
+    let g = ((rgb >> 8u32) & 0xffu32).to_u8()
+    let b = (rgb & 0xffu32).to_u8()
+    tui.Color.rgb(r, g, b)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn pick_color(raw: str, fallback: tui.Color) -> tui.Color {
+    match parse_hex_rgb(raw) {
+        .Some(rgb) => rgb_from_u32(rgb),
+        .None => fallback,
+    }
+}
+
+priv fn sub_str(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    let a = s.floor_char_boundary(if lo > n { n } else { lo })
+    let b = s.floor_char_boundary(if hi > n { n } else { hi })
+    if b <= a { "" } else { s[a..b].clone() }
+}
+
+priv fn unquote_toml_val(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return sub_str(s, 1u64, s.len() - 1u64)
+        }
+    }
+    s
+}
+
+priv fn finalize_derived(mut p: TuiPalette, has_surface: bool) {
+    let dl = color_luma(p.surface) - color_luma(p.bg)
+    if !has_surface || dl * dl < 0.0004 {
+        p.surface = mix_color(p.bg, p.fg, 0.09)
+    }
+    p.surface_hi = mix_color(p.surface, p.fg, 0.08)
+    p.faint = mix_color(p.bg, p.fg, 0.32)
+    p.orange = mix_color(p.urgent, p.yellow, 0.5)
+    p.border = mix_color(p.bg, p.fg, 0.22)
+    p.border_focus = p.accent
+    p.selection_bg = mix_color(p.bg, p.accent, 0.24)
+    p.selection_fg = p.fg
+}
+
+pub fn parse_colors_toml(text: str, base: TuiPalette) -> TuiPalette {
+    let p = base.clone()
+    let has_surface = false
+    for line_v in text.lines() {
+        let line = line_v.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let eq_pos = try {
+            line.find("=")?
+        } catch {
+            std.NotFound { .. } => continue,
+        }
+        let key = sub_str(line, 0u64, eq_pos).trim()
+        let val = unquote_toml_val(sub_str(line, eq_pos + 1u64, line.len()))
+        if key == "background" { p.bg = pick_color(val, p.bg) }
+        else if key == "mantle" { p.mantle = pick_color(val, p.mantle) }
+        else if key == "color0" {
+            p.surface = pick_color(val, p.surface)
+            has_surface = true
+        }
+        else if key == "foreground" { p.fg = pick_color(val, p.fg) }
+        else if key == "accent" { p.accent = pick_color(val, p.accent) }
+        else if key == "color1" { p.urgent = pick_color(val, p.urgent) }
+        else if key == "color2" || key == "color10" { p.green = pick_color(val, p.green) }
+        else if key == "color3" || key == "color11" { p.yellow = pick_color(val, p.yellow) }
+        else if key == "color4" || key == "color12" { p.blue = pick_color(val, p.blue) }
+        else if key == "color5" || key == "color13" { p.magenta = pick_color(val, p.magenta) }
+        else if key == "color6" || key == "color14" { p.cyan = pick_color(val, p.cyan) }
+        else if key == "color8" { p.muted = pick_color(val, p.muted) }
+    }
+    finalize_derived(mut p, has_surface)
+    p
+}
+
+pub fn parse_theme_json(text: str, base: TuiPalette) -> TuiPalette {
+    let p = base.clone()
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return p,
+    }
+    match parsed.get_view("background") {
+        .Some(v) => { p.bg = pick_color(v.as_str() ?? "", p.bg) },
+        .None => {},
+    }
+    match parsed.get_view("mantle") {
+        .Some(v) => { p.mantle = pick_color(v.as_str() ?? "", p.mantle) },
+        .None => {},
+    }
+    match parsed.get_view("foreground") {
+        .Some(v) => { p.fg = pick_color(v.as_str() ?? "", p.fg) },
+        .None => {},
+    }
+    match parsed.get_view("accent") {
+        .Some(v) => { p.accent = pick_color(v.as_str() ?? "", p.accent) },
+        .None => {},
+    }
+    match parsed.get_view("urgent") {
+        .Some(v) => { p.urgent = pick_color(v.as_str() ?? "", p.urgent) },
+        .None => {},
+    }
+    finalize_derived(mut p, true)
+    p
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn load_live_palette(home: str) -> TuiPalette needs { std.sys.Fs } {
+    let p = default_palette()
+    if home.len() == 0u64 {
+        return p
+    }
+    match read_optional("${home}/.themes/current/colors.toml") {
+        .Some(toml_txt) => {
+            if toml_txt.len() > 0u64 {
+                p = parse_colors_toml(toml_txt, p)
+            }
+        },
+        .None => {},
+    }
+    match read_optional("${home}/.local/state/evoshell/theme.json") {
+        .Some(json_txt) => {
+            if json_txt.len() > 0u64 {
+                p = parse_theme_json(json_txt, p)
+            }
+        },
+        .None => {},
+    }
+    p
+}
+
+pub fn to_tui_theme(pal: TuiPalette, depth: terminal.ColorDepth) -> tui.Theme {
+    let mode = if color_luma(pal.bg) > 0.5 { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    tui.Theme {
+        sunken: pal.mantle,
+        base: pal.bg,
+        raised: pal.surface,
+        overlay: pal.surface_hi,
+        selected: pal.selection_bg,
+        text: tui.InkPen { foreground: pal.fg, attributes: 0u16 },
+        title: tui.InkPen { foreground: pal.fg, attributes: ui.tokens.ATTR_BOLD },
+        quiet: tui.InkPen { foreground: pal.muted, attributes: 0u16 },
+        faint: tui.InkPen { foreground: pal.faint, attributes: 0u16 },
+        accent: tui.InkPen { foreground: pal.accent, attributes: 0u16 },
+        link: tui.InkPen { foreground: pal.blue, attributes: ui.tokens.ATTR_UNDERLINE },
+        ok: tui.InkPen { foreground: pal.green, attributes: 0u16 },
+        warn: tui.InkPen { foreground: pal.yellow, attributes: 0u16 },
+        danger: tui.InkPen { foreground: pal.urgent, attributes: 0u16 },
+        border: pal.border,
+        border_focus: pal.border_focus,
+        depth,
+        mode,
+    }
+}

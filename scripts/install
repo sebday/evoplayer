@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build headless Blood evoplayer (daemon/CLI + MPRIS bridge) and link binaries + desktop entry.
-# The native GPU desktop panel (evoplayer-panel) lives in sebday/evoshell (evoplayer/).
+# Build native Blood evoplayer (daemon + CLI + embedded TUI) and MPRIS bridge, then link binaries + desktop entry.
 set -euo pipefail
 
 EVOPLAYER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,7 +34,8 @@ mkdir -p "$BUILD_DIR" "$EVOPLAYER_LIB"
   mv -f "${BUILD_DIR}/evoplayer-mpris.tmp" "${BUILD_DIR}/evoplayer-mpris"
 )
 
-rm -f "${BUILD_DIR}/evoplayer-blood" "${BUILD_DIR}/evoplayer-blood-mpris"
+rm -f "${BUILD_DIR}/evoplayer-blood" "${BUILD_DIR}/evoplayer-blood-mpris" "${BUILD_DIR}/evoplayer-tui"
+rm -f "${EVOPLAYER_LIB}/evoplayer-panel" "${EVOPLAYER_LIB}/evoplayer-tui" "${LOCAL_BIN}/evoplayer-panel" "${LOCAL_BIN}/evoplayer-tui"
 
 link_path "${EVOPLAYER_LIB}/evoplayer" "${BUILD_DIR}/evoplayer"
 link_path "${EVOPLAYER_LIB}/evoplayer-mpris" "${BUILD_DIR}/evoplayer-mpris"
@@ -45,7 +45,11 @@ link_path "${LOCAL_BIN}/evoplayer" "${EVOPLAYER_LIB}/evoplayer"
 if command -v go >/dev/null 2>&1; then
   go_bin="$(go env GOBIN 2>/dev/null || true)"
   if [[ -z "$go_bin" ]]; then
-    go_bin="$(go env GOPATH 2>/dev/null)/bin"
+    go_path="$(go env GOPATH 2>/dev/null || true)"
+    go_path="${go_path%%:*}"
+    if [[ -n "$go_path" ]]; then
+      go_bin="${go_path}/bin"
+    fi
   fi
   if [[ -n "$go_bin" && "$go_bin" != "$LOCAL_BIN" ]]; then
     stale="${go_bin}/evoplayer"

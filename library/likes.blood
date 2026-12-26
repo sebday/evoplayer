@@ -1,0 +1,422 @@
+namespace library
+
+priv fn likes_object(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return std.json.object().finish()
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0 {
+        return std.json.object().finish()
+    }
+    std.json.Value.parse(text) ?? std.json.object().finish()
+}
+
+priv fn likes_object_checked(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return std.json.object().finish()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, path),
+        err => fail err,
+    }
+    if text.trim().len() == 0 {
+        return std.json.object().finish()
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(std.sys.IoKind.Invalid, path),
+    }
+    if !parsed.is_object() {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    parsed
+}
+
+priv fn likes_has(likes: std.json.Value, path: str) -> bool {
+    likes.get_view(path) is .Some(_)
+}
+
+priv fn likes_liked(likes_file: str, path: str) -> bool needs { std.sys.Fs } {
+    likes_has(likes_object(likes_file), path)
+}
+
+priv fn likes_without(likes: std.json.Value, skip: str) -> std.json.Value {
+    let o = std.json.object()
+    match likes {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] != skip {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    o.finish()
+}
+
+priv struct LikeEntry {
+    path: str,
+    title: str,
+    artist: str,
+    liked_at: str,
+}
+
+priv fn likes_with(likes: std.json.Value, entry_info: LikeEntry) -> std.json.Value {
+    let kept = likes_without(likes, entry_info.path)
+    let o = std.json.object()
+    match kept {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                o.push(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {},
+    }
+    let entry = std.json.object()
+    entry.push("title", std.json.Value.Str(entry_info.title.clone()))
+    entry.push("artist", std.json.Value.Str(entry_info.artist.clone()))
+    entry.push("liked_at", std.json.Value.Str(entry_info.liked_at.clone()))
+    o.push(entry_info.path, entry.finish())
+    o.finish()
+}
+
+priv fn likes_audio_paths(likes_file: str) -> Vec<str> needs { std.sys.Fs } {
+    let likes = likes_object(likes_file)
+    let paths: Vec<str> = []
+    match likes {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key.len() > 0 && file_ready(key) && is_audio_name(key) {
+                    paths.push(key)
+                }
+            }
+        },
+        _ => {},
+    }
+    paths.sort()
+    paths
+}
+
+priv fn sync_liked_tx(mut tx: bsqlite.Database, likes: std.json.Value) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params("UPDATE tracks SET liked=0", [])?
+    match likes {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() {
+                let _ = tx.exec_params("UPDATE tracks SET liked=1 WHERE path=?", [bsqlite.OwnedVal.text(keys[i])])?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn like_toggle_with(mut db: bsqlite.Database, likes_file: str, path: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
+    let track = match meta_from_db_with(mut db, path)? {
+        .Some(t) => t,
+        .None => Track {
+            path: path.clone(),
+            genre: "",
+            title: basename(path),
+            artist: "",
+            album: "",
+            year: "",
+            label: "",
+            duration: 0.0,
+            art: "",
+            thumb: "",
+            waveform: "",
+            liked: false,
+            playlist: "",
+        },
+    }
+    let genre = track.genre.clone()
+    let likes = likes_object_checked(likes_file)?
+    let liked = !likes_has(likes, path)
+    let next = if liked {
+        likes_with(likes, LikeEntry {
+            path: path.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            liked_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        })
+    } else {
+        likes_without(likes, path)
+    }
+    write_atomic_text(likes_file, next.encode())?
+    let flag = if liked { 1 } else { 0 }
+    exec_sql_with(mut db, "UPDATE tracks SET liked=? WHERE path=?", [bsqlite.OwnedVal.Int(flag), bsqlite.OwnedVal.text(path)])?
+    (liked, genre)
+}
+
+/// Interactive like toggle for the live daemon: updates `likes.json` and SQLite
+/// without synchronously rebuilding three full-library `.m3u` files on the audio loop.
+pub fn like_toggle_deferred(db_path: str, likes_file: str, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Missing, std.sys.IoError } {
+    if path.len() == 0 || !(std.sys.Fs.exists(path) ?? false) {
+        fail Missing { path: path.clone() }
+    }
+    let db = open_rw_existing(db_path)?
+    defer bsqlite.Database.close(move db)
+    let res = like_toggle_with(mut db, likes_file, path)?
+    res.0
+}
+
+pub fn like_toggle(db_path: str, likes_file: str, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Missing, std.sys.IoError } {
+    if path.len() == 0 || !(std.sys.Fs.exists(path) ?? false) {
+        fail Missing { path: path.clone() }
+    }
+    let db = open_rw_existing(db_path)?
+    defer bsqlite.Database.close(move db)
+    let (liked, genre) = like_toggle_with(mut db, likes_file, path)?
+    if likes_file.len() > 0 {
+        let parent = parent_dir(likes_file)
+        if parent.len() > 0 {
+            rewrite_like_lists_with(mut db, likes_file, std.path.join(parent, "playlists"), genre)
+        }
+    }
+    liked
+}
+
+/// Writes or clears a like. Incoming files do not need a SQLite row.
+pub fn set_favorite(db_path: str, likes_file: str, path: str, like: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if path.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "path required")
+    }
+    let likes = likes_object(likes_file)
+    let title = ""
+    let artist = ""
+    let genre = ""
+    let db_opt: Option<bsqlite.Database> = if db_path.len() > 0 && (std.sys.Fs.exists(db_path) ?? false) {
+        open_rw_opt(db_path)
+    } else {
+        .None
+    }
+    match move db_opt {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let got: Option<Track> = match (try meta_from_db_with(mut db, path)).ok() {
+                .Some(.Some(t)) => .Some(t),
+                .Some(.None) | .None => {
+                    if std.sys.Fs.exists(path) ?? false {
+                        .Some(track_from_file_tags(path, ""))
+                    } else {
+                        .None
+                    }
+                },
+            }
+            match got {
+                .Some(track) => {
+                    title = track.title
+                    artist = track.artist
+                    genre = track.genre
+                },
+                .None => {
+                    let probed = probe_tags(path)
+                    title = json_tag(probed, "title")
+                    artist = json_tag(probed, "artist")
+                    genre = json_tag(probed, "genre")
+                },
+            }
+            let next = if like {
+                likes_with(likes, LikeEntry {
+                    path: path.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    liked_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+                })
+            } else {
+                likes_without(likes, path)
+            }
+            write_atomic_text(likes_file, next.encode())?
+            let flag = if like { 1 } else { 0 }
+            let _ = (try exec_sql_with(mut db, "UPDATE tracks SET liked=? WHERE path=?", [bsqlite.OwnedVal.Int(flag), bsqlite.OwnedVal.text(path)])).is_ok()
+            if likes_file.len() > 0 {
+                let parent = parent_dir(likes_file)
+                if parent.len() > 0 {
+                    rewrite_like_lists_with(mut db, likes_file, std.path.join(parent, "playlists"), genre)
+                }
+            }
+        },
+        .None => {
+            if std.sys.Fs.exists(path) ?? false {
+                let track = track_from_file_tags(path, "")
+                title = track.title
+                artist = track.artist
+                genre = track.genre
+            } else {
+                let probed = probe_tags(path)
+                title = json_tag(probed, "title")
+                artist = json_tag(probed, "artist")
+                genre = json_tag(probed, "genre")
+            }
+            let next = if like {
+                likes_with(likes, LikeEntry {
+                    path: path.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    liked_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+                })
+            } else {
+                likes_without(likes, path)
+            }
+            write_atomic_text(likes_file, next.encode())?
+            if likes_file.len() > 0 {
+                let parent = parent_dir(likes_file)
+                if parent.len() > 0 {
+                    rewrite_like_lists(Paths { db: db_path.clone(), likes_file: likes_file.clone(), playlist_dir: std.path.join(parent, "playlists") }, genre)
+                }
+            }
+        },
+    }
+    like
+}
+
+/// Moves a like from one path to another. Returns whether dest is liked.
+priv fn move_like(likes_file: str, from: str, dest: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if likes_file.len() == 0 || from.len() == 0 || dest.len() == 0 {
+        return false
+    }
+    let likes = likes_object(likes_file)
+    if from == dest {
+        return likes_has(likes, dest)
+    }
+    let entry = match likes.get_view(from) {
+        .Some(v) => v.to_owned(),
+        .None => return likes_has(likes, dest),
+    }
+    let kept = likes_without(likes, from)
+    let o = std.json.object()
+    match kept {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                o.push(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {},
+    }
+    if !likes_has(kept, dest) {
+        o.push(dest, entry)
+    }
+    write_atomic_text(likes_file, o.finish().encode())?
+    true
+}
+
+priv fn star_file(kind: str) -> str {
+    if kind == "album" {
+        "album-stars.json"
+    } else if kind == "label" {
+        "label-stars.json"
+    } else {
+        "artist-stars.json"
+    }
+}
+
+priv fn load_star_set(state_dir: str, file_name: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    if state_dir.len() == 0 {
+        return out
+    }
+    for n in load_str_list(std.path.join(state_dir, file_name)) {
+        let key = std.text.lower(n.trim())
+        if key.len() > 0 {
+            let _ = out.insert(key)
+        }
+    }
+    out
+}
+
+priv fn star_names(state_dir: str, kind: str) -> Vec<str> needs { std.sys.Fs } {
+    load_str_list(std.path.join(state_dir, star_file(kind)))
+}
+
+/// Favorites or unfavorites an artist, album, or label by name.
+pub fn star_toggle(state_dir: str, kind: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trimmed = name.trim()
+    if trimmed.len() == 0 || state_dir.len() == 0 {
+        return false
+    }
+    std.sys.Fs.make_dir_all(state_dir)?
+    let path = std.path.join(state_dir, star_file(kind))
+    let names = load_str_list(path)
+    let key = std.text.lower(trimmed)
+    let kept: Vec<str> = []
+    let found = false
+    for n in names {
+        if std.text.lower(n.trim()) == key {
+            found = true
+        } else {
+            kept.push(n.clone())
+        }
+    }
+    if found {
+        save_str_list(path, kept)?
+        return false
+    }
+    kept.push(trimmed)
+    save_str_list(path, kept)?
+    true
+}
+
+pub fn starred(state_dir: str, kind: str, name: str) -> bool needs { std.sys.Fs } {
+    let key = std.text.lower(name.trim())
+    if key.len() == 0 {
+        return false
+    }
+    load_star_set(state_dir, star_file(kind)).contains(key)
+}
+
+/// Stars or unstars a playlist name.
+pub fn playlist_star_toggle(state_dir: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trimmed = name.trim()
+    if trimmed.len() == 0 {
+        return false
+    }
+    std.sys.Fs.make_dir_all(state_dir)?
+    let path = std.path.join(state_dir, "playlist-stars.json")
+    let names = load_str_list(path)
+    let key = std.text.lower(trimmed)
+    let kept: Vec<str> = []
+    let found = false
+    for n in names {
+        if std.text.lower(n.trim()) == key {
+            found = true
+        } else {
+            kept.push(n.clone())
+        }
+    }
+    if found {
+        save_str_list(path, kept)?
+        return false
+    }
+    kept.push(trimmed)
+    save_str_list(path, kept)?
+    true
+}
+
+pub fn liked_only(state_dir: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(state_dir, "playlist-liked-only")) ?? ""
+    let trimmed = text.trim()
+    trimmed == "1" || trimmed == "true"
+}
+
+pub fn set_liked_only(state_dir: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(state_dir, "playlist-liked-only"), if on { "1\n" } else { "0\n" })?
+}
+
+priv fn liked_genres_with(mut db: bsqlite.Database) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    query_pairs_with(mut db, "SELECT trim(genre), COUNT(*) FROM tracks WHERE liked=1 AND trim(COALESCE(genre,'')) != '' GROUP BY trim(genre) ORDER BY 1")?
+}
+
+priv fn liked_mix_count_with(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } {
+    let paths = (try query_paths_with(mut db, "SELECT path FROM tracks WHERE liked=1 AND duration >= 1500 ORDER BY path", [])).ok() ?? []
+    let n: i64 = 0
+    for p in paths {
+        if file_ready(p) {
+            n += 1
+        }
+    }
+    n
+}

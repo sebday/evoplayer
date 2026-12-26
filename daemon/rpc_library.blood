@@ -1,0 +1,1359 @@
+namespace daemon
+
+priv const JOB_LOG_TAIL_BYTES: u64 = 32768u64
+
+@derive(Copy)
+priv enum DbLookup<T> {
+    Found(T),
+    Missing,
+    Failed,
+}
+
+priv fn meta_lookup(db_path: str, path: str) -> DbLookup<library.Track> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            Option.Some(library.meta(db_path, path)?)
+        } catch {
+            library.Missing { .. } => Option<library.Track>.None,
+            _ => ?,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn meta_or_file_lookup(db_path: str, likes_file: str, path: str) -> DbLookup<library.Track> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(library.meta_or_file(db_path, likes_file, path)?)
+        } catch {
+            library.Missing { .. } => Option<library.Track>.None,
+            _ => ?,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn tags_get_lookup(db_path: str, path: str) -> DbLookup<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(library.tags_get(db_path, path)?)
+        } catch {
+            library.Missing { .. } => Option<std.json.Value>.None,
+            _ => ?,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn tags_set_db_only_lookup(db_path: str, path: str, tags: library.TrackTags, tags_list: Option<str>) -> DbLookup<library.Track> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            Option.Some(library.tags_set_db_only(db_path, path, tags, tags_list)?)
+        } catch {
+            library.Missing { .. } => Option<library.Track>.None,
+            _ => ?,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn tags_set_sync_all_lookup(db_path: str, path: str, tags: library.TrackTags, tags_list: Option<str>) -> DbLookup<library.Track> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            let track = library.tags_set_db_only(db_path, path, tags, tags_list)?
+            library.write_file_tags_and_stat(db_path, path, tags, tags_list)?
+            DbLookup.Found(track)
+        } catch {
+            library.Missing { .. } => DbLookup<library.Track>.Missing,
+            std.sys.IoError { .. } => DbLookup<library.Track>.Failed,
+            _ => ?,
+        }
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn track_tags_from_params(params: std.json.Value) -> library.TrackTags {
+    library.TrackTags {
+        title: param_str(params, "title"),
+        artist: param_str(params, "artist"),
+        album: param_str(params, "album"),
+        year: param_str(params, "year"),
+        genre: param_str(params, "genre"),
+        label: param_str(params, "label"),
+    }
+}
+
+priv fn write_track_tags_quiet(db_path: str, path: str, tags: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            library.replace_track_tags(db_path, path, tags)?
+            library.write_file_tags_list(path, tags)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            _ => ?,
+        }
+    }
+    res.ok() ?? false
+}
+
+priv fn tags_set_many_res(db_path: str, paths: Vec<str>, album: str, year: str) -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(library.tags_set_many_cache(db_path, paths, album, year)?)
+        } catch {
+            std.sys.IoError { .. } => Option<i64>.None,
+            _ => ?,
+        }
+    }
+    res.ok() ?? .None
+}
+
+priv fn tags_set_field_res(db_path: str, field: str, value: str, paths: Vec<str>) -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(library.tags_set_field_cache(db_path, field, value, paths)?)
+        } catch {
+            std.sys.IoError { .. } => Option<i64>.None,
+            _ => ?,
+        }
+    }
+    res.ok() ?? .None
+}
+
+priv fn delete_track_lookup(s: Server, path: str) -> DbLookup<str> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            DbLookup.Found(library.delete_track(server_lib_paths(s), path)?)
+        } catch {
+            library.Missing { path: _ } => DbLookup<str>.Missing,
+            std.sys.IoError { kind: _, path: _ } => DbLookup<str>.Failed,
+            _ => ?,
+        }
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn track_genre(s: Server, path: str) -> str needs { std.sys.Fs } {
+    match meta_lookup(s.library_db, path) {
+        .Found(track) => track.genre,
+        .Missing | .Failed => "",
+    }
+}
+
+priv fn track_genres(s: Server, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for path in paths {
+        let genre = track_genre(s, path)
+        if genre.len() > 0u64 && !names.contains(genre) {
+            names.push(genre)
+        }
+    }
+    names
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn playlist_known(s: Server, name: str) -> bool needs { std.sys.Fs } {
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 {
+        return false
+    }
+    if trimmed == "current" || trimmed == "all" || trimmed == "mixes" {
+        return true
+    }
+    let safe = library.safe_playlist_name(trimmed)
+    let playlist_dir = std.path.join(s.state_dir, "playlists")
+    let m3u = std.path.join(playlist_dir, "$trimmed.m3u")
+    let genre_paths = library.liked_paths_for_genre(s.library_db, trimmed) ?? []
+    if genre_paths.len() > 0u64 || (safe && ((std.sys.Fs.exists(m3u) ?? false) || dir_exists(std.path.join(s.music_root, trimmed)))) {
+        return true
+    }
+    let liked = library.liked_only(s.state_dir)
+    let tag_paths = library.paths_for_tag(s.library_db, trimmed, liked) ?? []
+    if tag_paths.len() > 0u64 {
+        return true
+    }
+    if library.starred(s.state_dir, "artist", trimmed) {
+        let paths = library.paths_for_artist(s.library_db, trimmed, liked) ?? []
+        if paths.len() > 0u64 {
+            return true
+        }
+    }
+    if library.starred(s.state_dir, "album", trimmed) {
+        let paths = library.paths_for_album(s.library_db, trimmed, liked) ?? []
+        if paths.len() > 0u64 {
+            return true
+        }
+    }
+    if library.starred(s.state_dir, "label", trimmed) {
+        let paths = library.paths_for_label(s.library_db, trimmed, liked) ?? []
+        if paths.len() > 0u64 {
+            return true
+        }
+    }
+    safe && (std.sys.Fs.exists(m3u) ?? false)
+}
+
+priv fn read_job_log_tail(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return ""
+    }
+    let raw = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let total = std.sys.Fs.size(fd)?
+        let start = if total > JOB_LOG_TAIL_BYTES { total - JOB_LOG_TAIL_BYTES } else { 0u64 }
+        let want = total - start
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let at = start
+        loop {
+            if buf.len() >= want {
+                break
+            }
+            let n = std.sys.Fs.read_at(fd, at, want - buf.len(), mut buf)?
+            if n == 0u64 {
+                break
+            }
+            at += n
+        }
+        buf
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move raw)
+    let bs: [u8] = text
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let at: u64 = 0u64
+    while at < bs.len() {
+        let s = at
+        let e = std.bytes.next_line(bs, mut at)
+        starts.push(s)
+        ends.push(e)
+    }
+    let first = if starts.len() > 48u64 { starts.len() - 48u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in first..starts.len() {
+        if i > first {
+            out.push_byte('\n')
+        }
+        out.push_bytes(bs[starts[i]..ends[i]])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn job_log_path(s: Server) -> str {
+    if s.state_dir.len() == 0u64 {
+        ""
+    } else {
+        std.path.join(s.state_dir, "job-blood.log")
+    }
+}
+
+priv fn job_started(s: Server, name: str) -> ipc.Outcome {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str(s.job.id.clone()))
+    o.push("status", std.json.Value.Str("running"))
+    o.push("name", std.json.Value.Str(name.clone()))
+    o.push("started_at", std.json.Value.Str(s.job.started.clone()))
+    ipc.Outcome.ok(o.finish())
+}
+
+priv fn job_busy_fail(s: Server) -> ipc.Outcome {
+    let msg = "job already running"
+    if s.job.name.len() > 0u64 {
+        msg.push(": ")
+        msg.push(s.job.name)
+    }
+    ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, msg)
+}
+
+priv fn job_json(s: Server) -> std.json.Value needs { std.sys.Fs } {
+    let o = std.json.object()
+    if s.job.status == "idle" && s.job.id.len() == 0u64 {
+        o.push("status", std.json.Value.Str("idle"))
+        return o.finish()
+    }
+    if s.job.id.len() > 0u64 {
+        o.push("id", std.json.Value.Str(s.job.id.clone()))
+    }
+    o.push("status", std.json.Value.Str(s.job.status.clone()))
+    if s.job.name.len() > 0u64 {
+        o.push("name", std.json.Value.Str(s.job.name.clone()))
+    }
+    if s.job.error.len() > 0u64 {
+        o.push("error", std.json.Value.Str(s.job.error.clone()))
+    }
+    if s.job.started.len() > 0u64 {
+        o.push("started_at", std.json.Value.Str(s.job.started.clone()))
+    }
+    if s.job.ended.len() > 0u64 {
+        o.push("ended_at", std.json.Value.Str(s.job.ended.clone()))
+    }
+    let log = read_job_log_tail(job_log_path(s))
+    if log.len() > 0u64 {
+        o.push("log", std.json.Value.Str(log.clone()))
+        let lines = log.lines()
+        if lines.len() > 0u64 {
+            let last = lines[lines.len() - 1u64].trim()
+            let progress = std.json.object()
+            progress.push("phase", std.json.Value.Str(last.clone()))
+            o.push("progress", progress.finish())
+            let parsed = std.json.Value.parse(last) ?? std.json.Value.Null
+            if parsed.is_object() {
+                o.push("result", parsed)
+            }
+        }
+    } else if s.job.status == "running" && s.job.name.len() > 0u64 {
+        let progress = std.json.object()
+        progress.push("phase", std.json.Value.Str(s.job.name.clone()))
+        o.push("progress", progress.finish())
+    }
+    o.finish()
+}
+
+priv fn annotate_link(s: Server, data: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let tracks = match data.get_view("tracks") {
+        .Some(list) => list.to_owned(),
+        .None => return data.clone(),
+    }
+    if !tracks.is_array() {
+        return data.clone()
+    }
+    let next_tracks: Vec<std.json.Value> = Vec.with_capacity(tracks.len())
+    for i in 0..tracks.len() {
+        if tracks.at_view(i) is .Some(item) {
+            let owned = item.to_owned()
+            let artist = match owned.get_view("artist") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let title = match owned.get_view("title") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let path = library.find_imported(s.library_db, artist, title)
+            let row = std.json.object()
+            match owned {
+                .Object { keys, values } => {
+                    for k in 0..keys.len() {
+                        row.push(keys[k].clone(), values[k].clone())
+                    }
+                },
+                _ => {},
+            }
+            if path.len() > 0u64 {
+                row.push("path", std.json.Value.Str(path.clone()))
+                if meta_lookup(s.library_db, path) is .Found(track) {
+                    if track.liked {
+                        row.push("liked", std.json.Value.Bool(true))
+                    }
+                }
+            }
+            next_tracks.push(row.finish())
+        }
+    }
+    let o = std.json.object()
+    match data {
+        .Object { keys, values } => {
+            for k in 0..keys.len() {
+                if keys[k] != "tracks" {
+                    o.push(keys[k].clone(), values[k].clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    o.push("tracks", std.json.Value.List { items: next_tracks.items })
+    o.finish()
+}
+
+priv fn play_preview_path(mut s: Server, id_text: str, path: str) -> ipc.Outcome needs { std.sys.Fs } {
+    s.player.play_detached(path)
+    server_enrich(mut s)
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str(id_text.clone()))
+    o.push("path", std.json.Value.Str(path.clone()))
+    ipc.Outcome.ok(o.finish())
+}
+
+priv fn play_or_preview(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if method == "discover.preview" {
+        let id = param_i64(params, "id", 0)
+        if id == 0 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        let path = remote.sc_preview_path(server_cache_dir(s), id)
+        let id_text = ""
+        std.text.push_i64(mut id_text, id)
+        if library.file_ready(path) {
+            return play_preview_path(mut s, id_text, path)
+        }
+        if !server_queue_pending(mut s, "discover-preview", ["discover-preview", id_text.clone()]) {
+            return job_busy_fail(s)
+        }
+        s.job.pending_play = path
+        return job_started(s, "discover-preview")
+    }
+    let source = std.text.lower(param_str(params, "source").trim())
+    let id = param_str(params, "id")
+    let url = param_str(params, "url")
+    if source == "soundcloud" {
+        let n = try { std.num.parse_i64(id.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        let nested = std.json.object()
+        nested.push("id", std.json.Value.from_i64(n))
+        return play_or_preview(mut s, "discover.preview", nested.finish())
+    }
+    if source == "youtube" {
+        let page = if url.len() > 0u64 { url } else if id.len() > 0u64 {
+            let built = "https://www.youtube.com/watch?v="
+            built.push(id)
+            built
+        } else {
+            ""
+        }
+        let vid = if id.len() > 0u64 { id } else { remote.youtube_id(page) }
+        if vid.len() == 0u64 || page.len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "youtube url required")
+        }
+        let path = remote.yt_preview_path(server_cache_dir(s), vid)
+        if library.file_ready(path) {
+            return play_preview_path(mut s, vid, path)
+        }
+        if !server_queue_pending(mut s, "youtube-preview", ["youtube-preview", page]) {
+            return job_busy_fail(s)
+        }
+        s.job.pending_play = path
+        return job_started(s, "link-play")
+    }
+    ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "source required")
+}
+
+priv fn like_link(mut s: Server, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let source = std.text.lower(param_str(params, "source").trim())
+    let id = param_str(params, "id")
+    let url = param_str(params, "url")
+    let artist = param_str(params, "artist")
+    let title = param_str(params, "title")
+    let folder = param_str(params, "folder")
+    let genre = if folder.len() > 0u64 { folder } else { param_str(params, "genre") }
+    let want = param_bool(params, "like", true)
+    if source != "soundcloud" && source != "youtube" {
+        return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "source required")
+    }
+    if source == "soundcloud" {
+        let n = try { std.num.parse_i64(id.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        if artist.trim().len() == 0u64 || title.trim().len() == 0u64 || url.trim().len() == 0u64 {
+            let (permalink, got_artist, got_title) = remote.track_info(s.music_config, n)
+            if artist.trim().len() == 0u64 {
+                artist = got_artist
+            }
+            if title.trim().len() == 0u64 {
+                title = got_title
+            }
+            if url.trim().len() == 0u64 {
+                url = permalink
+            }
+        }
+    }
+    let imported = library.find_imported(s.library_db, artist, title)
+    if imported.len() > 0u64 {
+        let liked = try {
+            library.set_favorite(s.library_db, s.likes_file, imported, want)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str(id.clone()))
+        o.push("path", std.json.Value.Str(imported))
+        o.push("liked", std.json.Value.Bool(liked && want))
+        o.push("imported", std.json.Value.Bool(false))
+        if source == "youtube" {
+            o.push("source", std.json.Value.Str("youtube"))
+        }
+        return ipc.Outcome.ok(o.finish())
+    }
+    if !want {
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str(id.clone()))
+        o.push("liked", std.json.Value.Bool(false))
+        o.push("imported", std.json.Value.Bool(false))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if !server_queue_pending(mut s, "like-link", ["like-link", source, id, url, artist, title, genre]) {
+        return job_busy_fail(s)
+    }
+    job_started(s, "like-link")
+}
+
+priv fn handle_job(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if method == "job.status" {
+        return ipc.Outcome.ok(job_json(s))
+    }
+    if method == "job.cancel" {
+        s.job.cancel = true
+        let o = std.json.object()
+        o.push("cancelled", std.json.Value.Bool(s.job.status == "running"))
+        o.push("name", std.json.Value.Str(s.job.name.clone()))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "job.import" {
+        if !server_queue_pending(mut s, "import", ["import-incoming"]) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "import")
+    }
+    if method == "job.cache" {
+        let args: Vec<str> = ["cache"]
+        if param_bool(params, "force", false) {
+            args.push("--force")
+        }
+        let genre = param_str(params, "genre")
+        if genre.len() > 0u64 {
+            args.push("--genre")
+            args.push(genre)
+        }
+        if !server_queue_pending(mut s, "cache", args) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "cache")
+    }
+    if method == "job.likes_sync" {
+        let args: Vec<str> = ["soundcloud-download"]
+        if param_bool(params, "import", false) {
+            args.push("--import")
+        }
+        if !server_queue_pending(mut s, "download", args) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "download")
+    }
+    if method == "job.download" {
+        let url = param_str(params, "url")
+        if url.len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "url required")
+        }
+        let likes = remote.classify_url(url) == "sc-likes"
+        let args: Vec<str> = if likes { ["soundcloud-download"] } else { ["download-url", url.clone()] }
+        let do_import = param_bool(params, "import", true)
+        if do_import {
+            args.push("--import")
+        }
+        let name = if likes { "download" } else { "download-url" }
+        if !server_queue_pending(mut s, name, args) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, name)
+    }
+    if method == "job.art_maintain" {
+        if !server_queue_pending(mut s, "art-maintain", ["art-maintain"]) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "art-maintain")
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_config(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if method != "config.set" {
+        return ipc.Outcome.unknown(method)
+    }
+    let section = param_str(params, "section")
+    let key = param_str(params, "key")
+    let value = param_str(params, "value")
+    if section.len() == 0u64 || key.len() == 0u64 {
+        return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "section and key required")
+    }
+    if section == "soundcloud" && key == "oauth_token" {
+        let _ = try {
+            let _ = config.set(s.music_config, config.Key { section: section.clone(), key: key.clone() }, value)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "evoplayer: soundcloud oauth is not stored in music.toml (browser cookie or pass)")
+    }
+    if section == "paths" && key == "root" {
+        let root = value.trim()
+        if root.ends_with("/") && root.len() > 1u64 {
+            root = root[0..root.len() - 1u64].clone()
+        }
+        let dir_ok = try {
+            let st = std.sys.Fs.stat(root)?
+            st.kind is .Dir
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !dir_ok {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "evoplayer: music library not found: $root")
+        }
+        let wrote_root = try {
+            let _ = config.set(s.music_config, config.Key { section: section, key: key }, root)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !wrote_root {
+            return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "config set failed")
+        }
+        s.music_root = root
+        s.incoming_dir = std.path.join(std.path.join(s.music_root, ".evoplayer"), "incoming")
+        s.watch.reattach = true
+        return ipc.Outcome.ok(config.json_view(s.music_config, s.music_root, config.oauth_source()))
+    }
+    let write_err: Option<std.sys.IoKind> = try {
+        let _ = config.set(s.music_config, config.Key { section: section.clone(), key: key.clone() }, value)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Some(kind),
+    }
+    match write_err {
+        .Some(kind) => {
+            if kind is .Invalid {
+                return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "invalid config section or key")
+            }
+            return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "config set failed")
+        },
+        .None => {},
+    }
+    if section == "eq" {
+        s.eq.loaded = false
+    }
+    ipc.Outcome.ok(config.json_view(s.music_config, s.music_root, config.oauth_source()))
+}
+
+priv fn handle_scrobble(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if method == "scrobble.now_playing" {
+        let meta = current_scrobble_track(s)
+        let enriched = enrich_scrobble(s, move meta)
+        if enriched.path.len() == 0u64 || enriched.artist.len() == 0u64 || enriched.title.len() == 0u64 {
+            return ipc.Outcome.ok_null()
+        }
+        let key = "track.updateNowPlaying:"
+        key.push(enriched.artist)
+        key.push(":")
+        key.push(enriched.title)
+        if scrobble_duplicate(mut s.scrobble, key, wall_unix()) {
+            return ipc.Outcome.ok_null()
+        }
+        if !remote.scrobble_now_playing(enriched.artist, enriched.title, enriched.album, enriched.duration) {
+            return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "last.fm now playing failed")
+        }
+        library.record_scrobble(
+            std.path.join(s.state_dir, "scrobble.jsonl"),
+            "nowplaying",
+            library.ScrobbleTrack { path: enriched.path, artist: enriched.artist, title: enriched.title, album: enriched.album },
+            0,
+        )
+        return ipc.Outcome.ok_null()
+    }
+    if method == "scrobble.submit" {
+        let meta = current_scrobble_track(s)
+        let enriched = enrich_scrobble(s, move meta)
+        if enriched.path.len() == 0u64 || enriched.artist.len() == 0u64 || enriched.title.len() == 0u64 {
+            return ipc.Outcome.ok_null()
+        }
+        if enriched.duration > 0.0 && enriched.duration <= 30.0 {
+            return ipc.Outcome.ok_null()
+        }
+        let started = param_i64(params, "started", 0)
+        let started_at = if started > 0 { started } else { wall_unix() }
+        let key = "track.scrobble:"
+        key.push(enriched.artist)
+        key.push(":")
+        key.push(enriched.title)
+        if scrobble_duplicate(mut s.scrobble, key, wall_unix()) {
+            return ipc.Outcome.ok_null()
+        }
+        let code = remote.scrobble_submit(enriched.artist, enriched.title, enriched.album, enriched.duration, started_at)
+        if code != 1 {
+            if code == 0 {
+                queue_pending_scrobble_in(s.state_dir, enriched, started_at)
+            }
+            return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "last.fm scrobble failed")
+        }
+        library.record_scrobble(
+            std.path.join(s.state_dir, "scrobble.jsonl"),
+            "submit",
+            library.ScrobbleTrack { path: enriched.path, artist: enriched.artist, title: enriched.title, album: enriched.album },
+            started_at,
+        )
+        s.scrobble.flush_at = flush_pending_scrobbles_in(s.state_dir, s.scrobble.flush_at)
+        return ipc.Outcome.ok_null()
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn current_scrobble_track(s: Server) -> ScrobbleTrack {
+    match s.live_playing_override {
+        .Some(info) => ScrobbleTrack {
+            path: info.path.clone(),
+            artist: info.artist.clone(),
+            title: info.title.clone(),
+            album: info.album.clone(),
+            duration: info.duration,
+        },
+        .None => {
+            let snap = s.player.snapshot()
+            ScrobbleTrack {
+                path: snap.path,
+                artist: snap.artist,
+                title: snap.title,
+                album: snap.album,
+                duration: snap.duration,
+            }
+        },
+    }
+}
+
+priv fn handle_discover(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if method == "discover.dismiss" {
+        let id = param_i64(params, "id", 0)
+        let wrote = try {
+            library.discover_dismiss(s.state_dir, id)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !wrote {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "missing track id")
+        }
+        s.discover_cache.clear()
+        s.discover_by_path.clear()
+        let o = std.json.object()
+        o.push("id", std.json.Value.from_i64(id))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "discover.preview" {
+        return play_or_preview(mut s, method, params)
+    }
+    if method == "discover.keep" {
+        let id = param_i64(params, "id", 0)
+        if id == 0 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        let preview = remote.sc_preview_path(server_cache_dir(s), id)
+        if library.file_ready(preview) {
+            let was_playing = s.player.path_view() == preview
+            let kept = try {
+                Option.Some(remote.keep_sc(s.music_config, server_cache_dir(s), s.incoming_dir, id)?)
+            } catch {
+                std.sys.IoError { .. } => Option<str>.None,
+            }
+            match kept {
+                .Some(dest) => {
+                    let _ = try {
+                        remote.archive_sc(s.state_dir, id)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => false,
+                    }
+                    s.discover_cache.clear()
+                    s.discover_by_path.clear()
+                    if was_playing {
+                        s.player.play_detached(dest)
+                        server_enrich(mut s)
+                    }
+                    let o = std.json.object()
+                    o.push("id", std.json.Value.from_i64(id))
+                    o.push("path", std.json.Value.Str(dest))
+                    return ipc.Outcome.ok(o.finish())
+                },
+                .None => return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "discover keep failed"),
+            }
+        }
+        let id_text = ""
+        std.text.push_i64(mut id_text, id)
+        if !server_queue_pending(mut s, "discover-keep", ["discover-keep", id_text]) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "discover-keep")
+    }
+    if method == "discover.list" {
+        let paths = param_paths(params)
+        if paths.len() > 0u64 {
+            let related = try {
+                Option.Some(remote.discover_related(s.music_config, s.state_dir, s.library_db, paths)?)
+            } catch {
+                std.sys.IoError { .. } => Option<std.json.Value>.None,
+            }
+            match related {
+                .Some(data) => return ipc.Outcome.ok(data),
+                .None => return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "discover list failed"),
+            }
+        }
+        let path = param_str(params, "path")
+        let cur_track = current_scrobble_track(s)
+        let seed_path = if path.len() > 0u64 { path } else { cur_track.path.clone() }
+        let req_id = param_i64(params, "id", 0)
+        let raw_id = if req_id != 0 { req_id } else { remote.file_soundcloud_id(seed_path) }
+        let (seed_id, seed_artist_guess, seed_title_guess) = if raw_id != 0 {
+            (raw_id, cur_track.artist.clone(), cur_track.title.clone())
+        } else {
+            match meta_lookup(s.library_db, seed_path) {
+                .Found(track) => (remote.search_track_id_for(s.music_config, track.artist, track.title, track.duration), track.artist, track.title),
+                .Missing | .Failed => (remote.search_track_id_for(s.music_config, cur_track.artist, cur_track.title, cur_track.duration), cur_track.artist.clone(), cur_track.title.clone()),
+            }
+        }
+        if seed_id == 0 {
+            let catalog = remote.catalog_similar(s.music_config, s.state_dir, remote.SeedQuery { artist: seed_artist_guess, title: seed_title_guess })
+            let tracks = match catalog.get_view("tracks") {
+                .Some(list) => list.len(),
+                .None => 0u64,
+            }
+            if tracks > 0u64 {
+                return ipc.Outcome.ok(catalog)
+            }
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "path or id required")
+        }
+        let seed_key = ""
+        std.text.push_i64(mut seed_key, seed_id)
+        if seed_path.len() > 0u64 {
+            if s.discover_by_path.get_view(seed_path) is .Some(mapped) {
+                if s.discover_cache.get_view(mapped) is .Some(cached_str) {
+                    let parsed = std.json.Value.parse(cached_str) ?? std.json.Value.Null
+                    if !parsed.is_null() {
+                        return ipc.Outcome.ok(parsed)
+                    }
+                }
+            }
+        }
+        if s.discover_cache.get_view(seed_key) is .Some(cached_str) {
+            let parsed = std.json.Value.parse(cached_str) ?? std.json.Value.Null
+            if !parsed.is_null() {
+                return ipc.Outcome.ok(parsed)
+            }
+        }
+        let (seed_title, seed_artist) = {
+            let (_, artist, title) = remote.track_info(s.music_config, seed_id)
+            if title.len() > 0u64 || artist.len() > 0u64 {
+                (title, artist)
+            } else {
+                match meta_lookup(s.library_db, seed_path) {
+                    .Found(track) => (track.title, track.artist),
+                    .Missing | .Failed => (cur_track.title, cur_track.artist),
+                }
+            }
+        }
+        let got = try {
+            Option.Some(remote.discover_list(s.music_config, s.state_dir, seed_id, seed_title, seed_artist)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.json.Value>.None,
+            std.Malformed { .. } => Option<std.json.Value>.None,
+        }
+        match got {
+            .Some(data) => {
+                let encoded = data.encode()
+                s.discover_cache.insert(seed_key.clone(), encoded)
+                if seed_path.len() > 0u64 {
+                    s.discover_by_path.insert(seed_path.clone(), seed_key)
+                }
+                return ipc.Outcome.ok(data)
+            },
+            .None => return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "discover list failed"),
+        }
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_library_tags(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Process } {
+    if method == "library.track.tags.get" {
+        let path = param_str(params, "path")
+        return match tags_get_lookup(s.library_db, path) {
+            .Found(data) => ipc.Outcome.ok(data),
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "library database error"),
+        }
+    }
+    if method == "library.track.tags.set" {
+        let path = param_str(params, "path")
+        let before_genre = track_genre(s, path)
+        let tags = track_tags_from_params(params)
+        let tags_raw = param_str(params, "tags")
+        let tags_opt: Option<str> = if params.get_view("tags") is .Some(_) { .Some(tags_raw) } else { .None }
+        return match tags_set_sync_all_lookup(s.library_db, path, tags, tags_opt) {
+            .Found(track) => {
+                if s.player.path_view() == path {
+                    server_enrich(mut s)
+                }
+                let names: Vec<str> = [before_genre, track.genre.clone()]
+                library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+                ipc.Outcome.ok(server_filled_track(s, move track).to_json())
+            },
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "tag update failed"),
+        }
+    }
+    if method == "library.track.tags.paths" {
+        let field = param_str(params, "field")
+        let value = param_str(params, "value")
+        let paths = library.paths_for_field(s.library_db, field, value) ?? []
+        let o = std.json.object()
+        o.push("paths", library.strs_json(paths))
+        if field == "artist" || field == "album" {
+            let (tags, uniform) = library.shared_tags(s.library_db, paths)
+            o.push("tags", std.json.Value.Str(tags))
+            o.push("tags_uniform", std.json.Value.Bool(uniform))
+        }
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.tags.shared" {
+        let paths = param_paths(params)
+        let (tags, uniform) = library.shared_tags(s.library_db, paths)
+        let o = std.json.object()
+        o.push("tags", std.json.Value.Str(tags))
+        o.push("tags_uniform", std.json.Value.Bool(uniform))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.tags.set_many" {
+        let paths = param_paths(params)
+        let n = tags_set_many_res(s.library_db, paths, param_str(params, "album"), param_str(params, "year")) ?? 0
+        let o = std.json.object()
+        o.push("updated", std.json.Value.from_i64(n))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.tags.set_field" {
+        let paths = param_paths(params)
+        let field = param_str(params, "field")
+        let previous = if field == "genre" { track_genres(s, paths) } else { [] }
+        let n = tags_set_field_res(s.library_db, field, param_str(params, "value"), paths) ?? 0
+        if params.get_view("tags") is .Some(_) && (field == "artist" || field == "album") {
+            let tags = param_str(params, "tags")
+            for path in paths {
+                let _ = write_track_tags_quiet(s.library_db, path, tags)
+            }
+        }
+        if field == "genre" {
+            let names = previous
+            names.push(param_str(params, "value"))
+            library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+        }
+        let o = std.json.object()
+        o.push("updated", std.json.Value.from_i64(n))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.tags.set_album" {
+        let paths = param_paths(params)
+        let previous = if params.get_view("genre") is .Some(_) { track_genres(s, paths) } else { [] }
+        let n = 0
+        if params.get_view("album") is .Some(_) {
+            n = tags_set_field_res(s.library_db, "album", param_str(params, "album"), paths) ?? n
+        }
+        if params.get_view("year") is .Some(_) {
+            n = tags_set_field_res(s.library_db, "year", param_str(params, "year"), paths) ?? n
+        }
+        if params.get_view("genre") is .Some(_) {
+            n = tags_set_field_res(s.library_db, "genre", param_str(params, "genre"), paths) ?? n
+        }
+        if params.get_view("label") is .Some(_) {
+            n = tags_set_field_res(s.library_db, "label", param_str(params, "label"), paths) ?? n
+        }
+        if params.get_view("tags") is .Some(_) {
+            let tags = param_str(params, "tags")
+            for path in paths {
+                let _ = write_track_tags_quiet(s.library_db, path, tags)
+            }
+            if n == 0 {
+                n = paths.len().to_i64()
+            }
+        }
+        if params.get_view("genre") is .Some(_) {
+            let names = previous
+            names.push(param_str(params, "genre"))
+            library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+        }
+        let o = std.json.object()
+        o.push("updated", std.json.Value.from_i64(n))
+        return ipc.Outcome.ok(o.finish())
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_library_playlist(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs } {
+    if method == "library.playlist.list" {
+        let current_paths = current_queue_paths(s)
+        let rows = library.playlist_index(server_lib_paths(s), current_paths.len().to_i64())
+        return ipc.Outcome.ok(library.playlist_index_json(rows))
+    }
+    if method == "library.playlist.tracks" {
+        let name = param_str(params, "name")
+        if name.trim().len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "playlist name required")
+        }
+        let offset = param_i64(params, "offset", 0)
+        let limit = param_i64(params, "limit", 50)
+        let start = if offset < 0 { 0u64 } else { offset.to_u64() }
+        let take = if limit <= 0 { 50u64 } else { limit.to_u64() }
+        let total: u64 = 0u64
+        let page: Vec<library.Track> = []
+        if name == "current" {
+            let paths = current_queue_paths(s)
+            total = paths.len()
+            let page_paths: Vec<str> = []
+            if start < paths.len() {
+                for i in start..paths.len() {
+                    if page_paths.len() >= take {
+                        break
+                    }
+                    page_paths.push(paths[i].clone())
+                }
+            }
+            page = library.tracks_for_paths(s.library_db, page_paths)
+        } else {
+            let tracks = library.playlist_tracks_named(server_lib_paths(s), name) ?? []
+            if tracks.len() == 0u64 && !playlist_known(s, name) {
+                return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "unknown playlist: $name")
+            }
+            total = tracks.len()
+            if start < tracks.len() {
+                for i in start..tracks.len() {
+                    if page.len() >= take {
+                        break
+                    }
+                    page.push(tracks[i].clone())
+                }
+            }
+        }
+        let filled = server_filled_tracks(s, move page)
+        for track in mut filled {
+            track.playlist = name.clone()
+        }
+        let (qrev, play_idx) = match s.live_playing_override {
+            .Some(info) => (info.queue_revision, info.playing_index),
+            .None => {
+                let snap = s.player.snapshot()
+                (snap.queue_revision, snap.playlist_pos)
+            },
+        }
+        let o = std.json.object()
+        o.push("total", std.json.Value.from_u64(total))
+        o.push("offset", std.json.Value.from_u64(start))
+        o.push("queue_revision", std.json.Value.from_u64(qrev))
+        o.push("playing_index", std.json.Value.from_i64(if name == "current" { play_idx } else { -1 }))
+        o.push("items", library.tracks_json(filled))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.playlist.filter" {
+        if params.get_view("liked_only") is .Some(v) {
+            if v.as_bool() is .Some(on) {
+                let saved = try {
+                    library.set_liked_only(s.state_dir, on)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if !saved {
+                    return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "failed to save playlist filter")
+                }
+            }
+        }
+        let o = std.json.object()
+        o.push("liked_only", std.json.Value.Bool(library.liked_only(s.state_dir)))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.playlist.tracks.order" {
+        let name = param_str(params, "name")
+        let wrote = try {
+            library.set_track_order(s.state_dir, name, param_paths(params))?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !wrote {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "playlist name required")
+        }
+        let o = std.json.object()
+        o.push("name", std.json.Value.Str(name.trim()))
+        return ipc.Outcome.ok(o.finish())
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_library(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if method.starts_with("library.track.tags.") {
+        return handle_library_tags(mut s, method, params)
+    }
+    if method.starts_with("library.playlist.") {
+        return handle_library_playlist(mut s, method, params)
+    }
+    if method == "library.track.search" {
+        let query = param_str(params, "query")
+        let mode = param_str(params, "mode")
+        let use_mode = if mode.len() == 0u64 { "search" } else { mode }
+        let tracks = library.search(s.library_db, use_mode, query) ?? []
+        return ipc.Outcome.ok(library.search_json(server_filled_tracks(s, move tracks)))
+    }
+    if method == "library.track.get" {
+        let path = param_str(params, "path")
+        return match meta_or_file_lookup(s.library_db, s.likes_file, path) {
+            .Found(track) => ipc.Outcome.ok(server_filled_track(s, move track).to_json()),
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "library database error"),
+        }
+    }
+    if method == "library.index" {
+        let kind = param_str(params, "kind")
+        if kind != "artist" && kind != "album" && kind != "label" && kind != "genre" && kind != "year" {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "unknown kind: $kind")
+        }
+        let rows = library.index_refs(server_lib_paths(s), kind) ?? []
+        return ipc.Outcome.ok(library.index_refs_json(rows))
+    }
+    if method == "library.entity" {
+        let kind = param_str(params, "kind")
+        let name = param_str(params, "name")
+        if name.len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "name required")
+        }
+        if kind != "artist" && kind != "album" && kind != "label" && kind != "genre" && kind != "year" {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "unknown kind: $kind")
+        }
+        return ipc.Outcome.ok(library.entity_json_dir(server_lib_paths(s), kind, name, param_str(params, "dir")))
+    }
+    if method == "library.incoming.list" {
+        return ipc.Outcome.ok(library.incoming_json(library.incoming_files(s.incoming_dir), library.genre_choices(s.music_root), server_lib_paths(s)))
+    }
+    if method == "library.incoming.set_folder" {
+        let path = param_str(params, "path")
+        let folder = param_str(params, "folder")
+        let genre = if folder.len() > 0u64 { folder } else { param_str(params, "genre") }
+        let got = try {
+            Option.Some(library.set_incoming_genre(server_lib_paths(s), path, genre)?)
+        } catch {
+            library.Missing { path: _ } => Option<std.json.Value>.None,
+            std.sys.IoError { kind: _, path: _ } => Option<std.json.Value>.None,
+        }
+        match got {
+            .Some(data) => return ipc.Outcome.ok(data),
+            .None => return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "incoming folder not set"),
+        }
+    }
+    if method == "library.artist.star" || method == "library.album.star" || method == "library.label.star" {
+        let name = param_str(params, "name").trim()
+        if name.len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "name required")
+        }
+        let kind = if method == "library.album.star" { "album" } else if method == "library.label.star" { "label" } else { "artist" }
+        let starred_opt = try {
+            Option.Some(library.star_toggle(s.state_dir, kind, name)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option<bool>.None,
+        }
+        let .Some(starred) = starred_opt else {
+            return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "failed to toggle star")
+        }
+        let o = std.json.object()
+        o.push("name", std.json.Value.Str(name))
+        o.push("starred", std.json.Value.Bool(starred))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.art.set" {
+        let path = param_str(params, "path")
+        let image = param_str(params, "image")
+        let url = param_str(params, "url")
+        let art_opt: Option<str> = try {
+            if image.len() > 0u64 {
+                .Some(library.install_art(server_lib_paths(s), path, image)?)
+            } else if url.len() > 0u64 {
+                .Some(library.apply_art_url(server_lib_paths(s), path, url)?)
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let art = art_opt ?? ""
+        if art.len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "art apply failed")
+        }
+        if s.player.path_view() == path {
+            server_enrich(mut s)
+        }
+        let o = std.json.object()
+        o.push("path", std.json.Value.Str(path))
+        o.push("art", std.json.Value.Str(art))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.art.clear" {
+        let path = param_str(params, "path")
+        let cleared = try {
+            library.clear_art(server_lib_paths(s), path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !cleared {
+            return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path")
+        }
+        if s.player.path_view() == path {
+            server_enrich(mut s)
+        }
+        let o = std.json.object()
+        o.push("path", std.json.Value.Str(path))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.track.delete" {
+        let path = param_str(params, "path")
+        return match delete_track_lookup(s, path) {
+            .Found(done) => {
+                s.player.drop_path(done)
+                server_enrich(mut s)
+                let o = std.json.object()
+                o.push("path", std.json.Value.Str(done))
+                ipc.Outcome.ok(o.finish())
+            },
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "track delete failed"),
+        }
+    }
+    if method == "library.warm" {
+        let batch = param_paths(params)
+        if batch.len() > 0u64 {
+            let queued: u64 = 0u64
+            for bp in batch {
+                if bp.len() > 0u64 && (std.sys.Fs.exists(bp) ?? false) {
+                    s.pending_warm.push(bp.clone())
+                    queued += 1u64
+                }
+            }
+            let o = std.json.object()
+            o.push("queued", std.json.Value.from_u64(queued))
+            return ipc.Outcome.ok(o.finish())
+        }
+        let path = param_str(params, "path")
+        if path.len() == 0u64 || !(std.sys.Fs.exists(path) ?? false) {
+            return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path")
+        }
+        return match meta_lookup(s.library_db, path) {
+            .Found(track) => {
+                let filled = server_filled_track(s, move track)
+                s.pending_warm.push(filled.path.clone())
+                let o = std.json.object()
+                o.push("path", std.json.Value.Str(filled.path.clone()))
+                if filled.art.len() > 0u64 && library.file_ready(filled.art) {
+                    o.push("art", std.json.Value.Str(filled.art.clone()))
+                }
+                if filled.thumb.len() > 0u64 && library.file_ready(filled.thumb) {
+                    o.push("thumb", std.json.Value.Str(filled.thumb.clone()))
+                }
+                ipc.Outcome.ok(o.finish())
+            },
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "library database error"),
+        }
+    }
+    if method == "library.warm.waveform" {
+        let path = param_str(params, "path")
+        return match meta_lookup(s.library_db, path) {
+            .Found(track) => {
+                let filled = server_filled_track(s, move track)
+                let waveform = library.ensure_waveform(server_lib_paths(s), filled.path, filled.waveform)
+                let o = std.json.object()
+                o.push("path", std.json.Value.Str(filled.path.clone()))
+                if waveform.len() > 0u64 {
+                    o.push("waveform", std.json.Value.Str(waveform))
+                } else if filled.waveform.len() > 0u64 {
+                    o.push("waveform", std.json.Value.Str(filled.waveform))
+                }
+                ipc.Outcome.ok(o.finish())
+            },
+            .Missing => ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "library database error"),
+        }
+    }
+    if method == "library.like.toggle" {
+        let path = param_str(params, "path")
+        let toggled = try {
+            try {
+                DbLookup.Found(library.like_toggle_deferred(s.library_db, s.likes_file, path)?)
+            } catch {
+                library.Missing { path: _ } => DbLookup<bool>.Missing,
+                std.sys.IoError { .. } => DbLookup<bool>.Failed,
+                _ => ?,
+            }
+        }
+        let liked = match toggled {
+            .Ok(.Found(v)) => v,
+            .Ok(.Missing) => return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Ok(.Failed) | .Err(_) => return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "like toggle failed"),
+        }
+        if s.player.path_view() == path {
+            s.player.set_liked(liked)
+            broadcast_state(mut s)
+        }
+        let o = std.json.object()
+        o.push("path", std.json.Value.Str(path))
+        o.push("liked", std.json.Value.Bool(liked))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.waveform.get" {
+        let path = param_str(params, "path")
+        let fallback = param_str(params, "waveform")
+        let resolved = if fallback.len() > 0u64 { fallback } else { library.resolve_waveform(server_lib_paths(s), path, "") }
+        let peaks = library.load_waveform_peaks(s.library_db, path, resolved)
+        let items: Vec<std.json.Value> = Vec.with_capacity(peaks.len())
+        for peak in peaks {
+            items.push(std.json.Value.from_i64(peak))
+        }
+        let o = std.json.object()
+        o.push("path", std.json.Value.Str(path))
+        o.push("peaks", std.json.Value.List { items: items.items })
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "library.link.resolve" {
+        let url = param_str(params, "url")
+        if url.len() == 0u64 {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "url required")
+        }
+        let got = try {
+            Option.Some(remote.resolve_link(url)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.json.Value>.None,
+            std.json.Bad { .. } => Option<std.json.Value>.None,
+        }
+        match got {
+            .Some(data) => return ipc.Outcome.ok(annotate_link(s, data)),
+            .None => return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "link resolve failed"),
+        }
+    }
+    if method == "library.link.play" {
+        return play_or_preview(mut s, method, params)
+    }
+    if method == "library.link.like" {
+        return like_link(mut s, params)
+    }
+    ipc.Outcome.unknown(method)
+}

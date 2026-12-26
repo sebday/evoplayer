@@ -163,18 +163,18 @@ test "model check proves panel pagination, selection, and navigation invariants"
 test "property: viz_compute_samples produces 100 finite bars in 0..=1 for arbitrary PCM" {
     provide { std.sys.Host } {
         verify.property(.{ name: "daemon_viz_bounds", seed: 501u64, trials: 30u64 }) { mut t =>
-            let s = Server.new()
-            s.viz_cfg_loaded = true
+            let s = server_new()
+            s.viz.config_loaded = true
             let snap = s.player.snapshot()
             snap.path = "/music/test.mp3"
             snap.state = "playing"
             let amp = t.int_span(0, 100).to_f64() / 100.0
             let freq = t.int_span(40, 8000).to_f64()
-            let samples: Vec<f64> = Vec.with_capacity(512)
+            let samples: Vec<f64> = Vec.with_capacity(512u64)
             for i in 0..512u64 {
                 samples.push(amp * std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / 48000.0))
             }
-            let levels = s.viz_compute_samples(snap, samples)
+            let levels = viz_compute_samples(mut s, snap, samples)
             if levels.len() != 100u64 {
                 false
             } else {
@@ -238,6 +238,11 @@ test "deterministic concurrency: bounded worker channel pipeline and virtual-tim
             "/music/DnB/c.opus",
             "/music/DnB/notes.txt",
         ]
+        // Enqueue before forking so inline deterministic execution never blocks on empty recv().
+        for item in items {
+            let _ = req.send(item.clone())
+        }
+        std.sync.Channel.close(req)
         scope {
             let worker = fork {
                 loop {
@@ -252,10 +257,6 @@ test "deterministic concurrency: bounded worker channel pipeline and virtual-tim
                     continue
                 }
             }
-            for item in items {
-                let _ = req.send(item.clone())
-            }
-            std.sync.Channel.close(req)
             std.tasks.Task.join_ok(move worker)
         }
         std.sync.Channel.close(res)
@@ -273,9 +274,116 @@ test "deterministic concurrency: bounded worker channel pipeline and virtual-tim
         assert kept[0] == "/music/Jungle/a.flac"
         assert kept[1] == "/music/DnB/b.mp3"
         assert kept[2] == "/music/DnB/c.opus"
-        // Virtual-time sleep completes immediately under SimClock without blocking wall time.
         std.tasks.sleep(std.time.millis(4000))?
         assert is_audio_ext("/music/Track.FLAC")
         assert !is_audio_ext("/music/cover.png")
+    }
+}
+
+test "precomputed FFT plan matches viz_fft_centered within 1e-9 for 2048 and 4096" {
+    let samples: Vec<f64> = Vec.with_capacity(8192u64)
+    for i in 0..8192u64 {
+        let t = i.to_f64() / 48000.0
+        let v = 0.6 * std.f64.sin(2.0 * std.f64.PI * 110.0 * t)
+            + 0.3 * std.f64.cos(2.0 * std.f64.PI * 880.0 * t)
+            + 0.1 * std.f64.sin(2.0 * std.f64.PI * 4400.0 * t)
+        samples.push(v)
+    }
+    let center = 4096u64
+    let sizes: [u64; 2] = [2048u64, 4096u64]
+    for sz in sizes {
+        let (ref_re, ref_im) = viz_fft_centered(samples, center, sz)
+        let plan = build_fft_plan(sz)
+        let plan_re: Vec<f64> = Vec.with_capacity(sz)
+        let plan_im: Vec<f64> = Vec.with_capacity(sz)
+        for _i in 0..sz {
+            plan_re.push(0.0)
+            plan_im.push(0.0)
+        }
+        fft_with_plan(plan, samples.view_of(), center, mut plan_re, mut plan_im)
+        let max_err = 0.0
+        for i in 0..sz {
+            let er = std.f64.abs(ref_re[i] - plan_re[i])
+            let ei = std.f64.abs(ref_im[i] - plan_im[i])
+            if er > max_err { max_err = er }
+            if ei > max_err { max_err = ei }
+        }
+        assert max_err < 0.000000001
+    }
+}
+
+test "bounded outbox caps at 4 MiB and conn_interest preserves Writable" {
+    let outbox = std.bytes.Bytes.new()
+    assert conn_interest(0u64) == std.sys.Interest.of(.Readable)
+    assert conn_interest(12u64) == std.sys.Interest.of(.Readable).with(.Writable)
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    for _i in 0..65535u64 {
+        chunk.push_byte('a')
+    }
+    let line = std.bytes.Bytes.into_str(move chunk)?
+    let pushed: u64 = 0u64
+    for _i in 0..100u64 {
+        if push_line_bounded(mut outbox, line) {
+            pushed += 1u64
+        }
+    }
+    assert pushed == 64u64
+    assert outbox.len() == MAX_OUTBOX_BYTES
+    assert !push_line_bounded(mut outbox, "overflow")
+}
+
+test "tag_writer resolves latest SQLite tags instead of stale queued job values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-tag-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "library.sqlite3")
+        let track_path = std.path.join(dir.path(), "song.mp3")
+        std.sys.write_text(track_path, "dummy")?
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tracks (path TEXT PRIMARY KEY, genre TEXT, title TEXT, artist TEXT, album TEXT, year TEXT, label TEXT, duration REAL, mtime INTEGER, size INTEGER, art TEXT, waveform TEXT, liked INTEGER)")?
+            let _ = db.exec("CREATE TABLE track_tags (path TEXT NOT NULL, tag TEXT NOT NULL, tag_key TEXT NOT NULL)")?
+            let _ = db.exec_params(
+                "INSERT INTO tracks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(track_path),
+                    bsqlite.OwnedVal.text("DnB"),
+                    bsqlite.OwnedVal.text("Version 2"),
+                    bsqlite.OwnedVal.text("Artist B"),
+                    bsqlite.OwnedVal.text("Album B"),
+                    bsqlite.OwnedVal.text("2025"),
+                    bsqlite.OwnedVal.text("Label B"),
+                    bsqlite.OwnedVal.Real(180.0),
+                    bsqlite.OwnedVal.Int(1),
+                    bsqlite.OwnedVal.Int(5),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.Int(0),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO track_tags VALUES (?,?,?)",
+                [bsqlite.OwnedVal.text(track_path), bsqlite.OwnedVal.text("liquid"), bsqlite.OwnedVal.text("liquid")],
+            )?
+        }
+        let stale_job = TagWriteJob {
+            db_path: db_path,
+            path: track_path,
+            tags: library.TrackTags {
+                title: "Version 1 (stale)",
+                artist: "Artist A",
+                album: "Album A",
+                year: "2020",
+                genre: "Jungle",
+                label: "Label A",
+            },
+            tags_list: .Some("oldtag"),
+        }
+        let (resolved_tags, resolved_list) = resolve_latest_tag_job(stale_job)
+        assert resolved_tags.title == "Version 2"
+        assert resolved_tags.artist == "Artist B"
+        assert resolved_tags.genre == "DnB"
+        assert resolved_list == .Some("liquid")
     }
 }

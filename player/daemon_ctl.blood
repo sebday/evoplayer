@@ -1,0 +1,338 @@
+namespace player
+
+priv fn lock_path(env: paths.Env) -> str {
+    std.path.join(env.state_dir, "evoplayer.lock")
+}
+
+priv fn parse_pid(raw: str) -> u64 {
+    match parse_i64_opt(raw.trim()) {
+        .Some(pid) => if pid <= 0 { 0 } else { pid.to_u64() },
+        .None => 0,
+    }
+}
+
+priv fn read_pid(env: paths.Env) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(lock_path(env)) ?? ""
+    parse_pid(text)
+}
+
+priv fn strip_deleted_suffix(path: str) -> str {
+    let suffix = " (deleted)"
+    if path.ends_with(suffix) && path.len() > suffix.len() {
+        return path[0..(path.len() - suffix.len())].clone()
+    }
+    path.clone()
+}
+
+priv fn exe_is_evoplayer(exe: str, self_exe: str) -> bool {
+    let clean = strip_deleted_suffix(exe)
+    if clean.is_empty() {
+        return false
+    }
+    if !self_exe.is_empty() && clean == strip_deleted_suffix(self_exe) {
+        return true
+    }
+    basename_of(clean) == "evoplayer"
+}
+
+priv fn pid_is_evoplayer(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 {
+        return false
+    }
+    let proc_path = "/proc/"
+    std.text.push_u64(mut proc_path, pid)
+    proc_path.push("/exe")
+    let exe = try {
+        std.sys.Fs.read_link(proc_path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let self_exe: Option<str> = try {
+        .Some(std.sys.Fs.read_link("/proc/self/exe")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    exe_is_evoplayer(exe, self_exe ?? "")
+}
+
+priv fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn daemon_pid(env: paths.Env) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let pid = read_pid(env)
+    if pid == 0 || !process_alive(pid) || !pid_is_evoplayer(pid) {
+        return 0
+    }
+    pid
+}
+
+priv fn daemon_binary_stale(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid = daemon_pid(env)
+    if pid == 0 {
+        return false
+    }
+    let want = try {
+        std.sys.Fs.resolve(env.blood_bin)?
+    } catch {
+        std.sys.IoError { .. } => env.blood_bin.clone(),
+    }
+    let proc_path = "/proc/"
+    std.text.push_u64(mut proc_path, pid)
+    proc_path.push("/exe")
+    let run = try {
+        std.sys.Fs.read_link(proc_path)?
+    } catch {
+        std.sys.IoError { .. } => return true,
+    }
+    if run.ends_with(" (deleted)") {
+        return true
+    }
+    let run_abs = try {
+        std.sys.Fs.resolve(run)?
+    } catch {
+        std.sys.IoError { .. } => run.clone(),
+    }
+    want != run_abs
+}
+
+priv fn spawn_detached(bin: str, arg: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    if !arg.is_empty() {
+        std.sys.arg(mut cmd, arg)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match spawned {
+        .Some(held) => {
+            match std.sys.IoChild.detach(move held) {
+                .Ok { value: _ } => true,
+                .Err { error } => {
+                    let std.sys.IoDetachError { child, error: _ } = move error
+                    std.sys.IoChild.abort(move child)
+                    false
+                },
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn daemon_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+        resp.ok
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        ipc.ProtocolError { .. } => false,
+    }
+}
+
+priv fn wait_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..41 {
+        if daemon_up(env) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    daemon_up(env)
+}
+
+priv fn cleanup_stale_daemon(env: paths.Env) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    if daemon_up(env) {
+        return
+    }
+    let pid = daemon_pid(env)
+    if pid > 0 {
+        let _ = try {
+            std.sys.Process.kill(pid, std.os.SIGTERM)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        for _ in 0..20 {
+            if !process_alive(pid) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    if std.sys.Fs.exists(env.socket_path) ?? false {
+        std.sys.Fs.remove(env.socket_path) ?? ()
+    }
+}
+
+priv fn save_blood_status(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
+    if !resp.ok {
+        return
+    }
+    let saved = library.SavedPlayer {
+        path: json_str(resp.data, "path"),
+        genre: json_str(resp.data, "genre"),
+        title: json_str(resp.data, "title"),
+        artist: json_str(resp.data, "artist"),
+        position: json_f64(resp.data, "position", 0.0),
+        volume: json_i64(resp.data, "volume", 100),
+    }
+    library.save_player_state(std.path.join(env.state_dir, "player-blood.json"), saved)?
+}
+
+priv fn stop_daemon(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let _ = try {
+        save_blood_status(env)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        ipc.ProtocolError { .. } => false,
+    }
+    let pid = daemon_pid(env)
+    if pid > 0 {
+        let _ = try {
+            std.sys.Process.kill(pid, std.os.SIGTERM)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        for _ in 0..300 {
+            if !process_alive(pid) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        if process_alive(pid) {
+            let _ = try {
+                std.sys.Process.kill(pid, std.sys.SIGKILL)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            for _ in 0..20 {
+                if !process_alive(pid) {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+    }
+    if std.sys.Fs.exists(env.socket_path) ?? false {
+        std.sys.Fs.remove(env.socket_path) ?? ()
+    }
+    !process_alive(pid) && !daemon_up(env)
+}
+
+priv fn start_daemon(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if daemon_up(env) {
+        if daemon_binary_stale(env) {
+            let _ = stop_daemon(env)
+        } else {
+            return true
+        }
+    }
+    cleanup_stale_daemon(env)
+    if daemon_up(env) {
+        return true
+    }
+    if !spawn_detached(env.blood_bin, "serve") {
+        return false
+    }
+    wait_up(env)
+}
+
+/// Attempts a direct one-shot RPC without starting the daemon.
+/// Returns `.None` when the daemon socket is unavailable.
+priv fn call_if_up(env: paths.Env, method: str, params: std.json.Value) -> Option<ipc.Response> needs { std.sys.Unix, std.sys.Net } fails { std.Malformed, ipc.ProtocolError } {
+    try {
+        .Some(ipc.call(env.socket_path, 1, method, params)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Tries direct RPC first; only starts the daemon and retries once on a connect/IO failure.
+priv fn call_or_start(env: paths.Env, method: str, params: std.json.Value) -> ipc.Response needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let first: Option<ipc.Response> = try {
+        .Some(ipc.call(env.socket_path, 1, method, params)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        _ => ?,
+    }
+    if first is .Some(resp) {
+        return resp
+    }
+    if !start_daemon(env) {
+        fail ipc.ProtocolError { message: "could not start daemon on ${env.socket_path}" }
+    }
+    ipc.call(env.socket_path, 1, method, params)?
+}
+
+priv fn ipc_json(env: paths.Env, method: str, params: std.json.Value) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = call_or_start(env, method, params)?
+    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+    if !resp.ok {
+        say_err("${resp.error}")
+        return 1
+    }
+    0
+}
+
+priv fn ipc_ok(env: paths.Env, method: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let resp = call_or_start(env, method, std.json.Value.Null)?
+    if !resp.ok {
+        say_err("${resp.error}")
+        1
+    } else {
+        0
+    }
+}
+
+priv fn cmd_start(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if start_daemon(env) {
+        return 0
+    }
+    say_err("evoplayer: could not start daemon")
+    1
+}
+
+priv fn cmd_daemon(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 2 && args[1] == "stop" {
+        if stop_daemon(env) {
+            return 0
+        }
+        say_err("evoplayer: daemon still running")
+        return 1
+    }
+    say_err("usage: evoplayer daemon stop")
+    1
+}
+
+priv fn cmd_restart(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let _ = stop_daemon(env)
+    if start_daemon(env) {
+        return 0
+    }
+    say_err("evoplayer: could not restart daemon")
+    1
+}

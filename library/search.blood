@@ -1,0 +1,990 @@
+namespace library
+
+priv fn search_hit(track: Track, mode: str, query: str) -> bool {
+    let needle = std.text.lower(query)
+    if mode == "artist" {
+        return std.text.lower(track.artist).contains(needle)
+    }
+    if mode == "album" {
+        return std.text.lower(track.album).contains(needle)
+    }
+    if mode == "label" {
+        return std.text.lower(track.label).contains(needle)
+    }
+    if mode == "genre" {
+        return std.text.lower(track.genre).contains(needle)
+    }
+    if mode == "year" {
+        return track.year == query
+    }
+    let hay = std.text.lower(track.title)
+    hay.push(" ")
+    hay.push(std.text.lower(track.artist))
+    hay.push(" ")
+    hay.push(std.text.lower(track.album))
+    hay.push(" ")
+    hay.push(std.text.lower(track.genre))
+    hay.push(" ")
+    hay.push(std.text.lower(track.year))
+    hay.push(" ")
+    hay.push(std.text.lower(track.label))
+    hay.contains(needle)
+}
+
+priv fn fts_query_for(mode: str, query: str) -> str {
+    let trimmed = query.trim()
+    if trimmed.len() == 0 || mode == "year" {
+        return ""
+    }
+    let col = if mode == "artist" {
+        "artist"
+    } else if mode == "album" {
+        "album"
+    } else if mode == "label" {
+        "label"
+    } else if mode == "genre" {
+        "genre"
+    } else {
+        ""
+    }
+    let b: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2 + 8)
+    let tok_start: u64 = 0
+    let in_tok = false
+    let n_tok: u64 = 0
+    for i in 0..b.len() {
+        let ch = b[i]
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        if ok {
+            if !in_tok {
+                tok_start = i
+                in_tok = true
+            }
+        } else if ch == ' ' || ch == '\t' {
+            if in_tok {
+                if n_tok > 0 {
+                    out.push_byte(' ')
+                }
+                if col.len() > 0 {
+                    out.push_str(col)
+                    out.push_byte(':')
+                }
+                out.push_byte('"')
+                out.push_bytes(b[tok_start..i])
+                out.push_str("\"*")
+                n_tok += 1
+                in_tok = false
+            }
+        } else {
+            return ""
+        }
+    }
+    if in_tok {
+        if n_tok > 0 {
+            out.push_byte(' ')
+        }
+        if col.len() > 0 {
+            out.push_str(col)
+            out.push_byte(':')
+        }
+        out.push_byte('"')
+        out.push_bytes(b[tok_start..b.len()])
+        out.push_str("\"*")
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] >= 128u8 {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn search_with(mut db: bsqlite.Database, mode: str, query: str, trimmed: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if mode == "year" {
+        return query_tracks_with(
+            mut db,
+            "${TRACK_SELECT} WHERE year = ?1",
+            [bsqlite.OwnedVal.text(trimmed)],
+        )?
+    }
+    if !is_ascii_str(query) {
+        let rows = query_tracks_with(mut db, TRACK_SELECT, [])?
+        let out: Vec<Track> = []
+        for row in move rows {
+            if search_hit(row, mode, query) {
+                out.push(row)
+            }
+        }
+        return out
+    }
+    let out: Vec<Track> = []
+    let seen: Set<str> = Set.new()
+    let fts_q = fts_query_for(mode, trimmed)
+    if fts_q.len() > 0 {
+        let fts_rows = (try query_tracks_with(
+            mut db,
+            "SELECT t.path, t.genre, t.title, t.artist, t.album, t.year, t.label, t.duration, t.art, t.waveform, t.liked FROM tracks t JOIN tracks_fts f ON f.rowid = t.rowid WHERE tracks_fts MATCH ?1",
+            [bsqlite.OwnedVal.text(fts_q)],
+        )).ok() ?? []
+        for row in move fts_rows {
+            if search_hit(row, mode, query) && seen.insert(row.path.clone()) {
+                out.push(row)
+            }
+        }
+    }
+    let pat = "%${escape_like(std.text.lower(query))}%"
+    let sql = if mode == "artist" {
+        "${TRACK_SELECT} WHERE lower(artist) LIKE ?1 ESCAPE '\\'"
+    } else if mode == "album" {
+        "${TRACK_SELECT} WHERE lower(album) LIKE ?1 ESCAPE '\\'"
+    } else if mode == "label" {
+        "${TRACK_SELECT} WHERE lower(label) LIKE ?1 ESCAPE '\\'"
+    } else if mode == "genre" {
+        "${TRACK_SELECT} WHERE lower(genre) LIKE ?1 ESCAPE '\\'"
+    } else {
+        "${TRACK_SELECT} WHERE lower(title || ' ' || artist || ' ' || album || ' ' || genre || ' ' || year || ' ' || label) LIKE ?1 ESCAPE '\\'"
+    }
+    let rows = query_tracks_with(mut db, sql, [bsqlite.OwnedVal.text(pat)])?
+    for row in move rows {
+        if search_hit(row, mode, query) && seen.insert(row.path.clone()) {
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// Library search matching Go find modes: search, artist, album, label, genre, year.
+/// Uses the native `bsqlite` FTS5 index for prefix hits merged with escaped SQL `LIKE`
+/// so substring matches are never dropped, and Unicode-aware matching for non-ASCII queries.
+pub fn search(db_path: str, mode: str, query: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let trimmed = query.trim()
+    if trimmed.len() == 0 {
+        return []
+    }
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    search_with(mut db, mode, query, trimmed)?
+}
+
+priv fn fold_index(rows: Vec<(str, i64)>, years: bool, exact: bool) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    let by_key: Map<str, u64> = Map.new()
+    for row in rows {
+        let raw = row.0.trim()
+        let name = if years { year_group(raw) } else { raw.clone() }
+        if name.len() == 0 {
+            continue
+        }
+        let key = if exact || years { name.clone() } else { std.text.lower(name) }
+        match by_key.get_view(key) {
+            .Some(idx) => {
+                out[idx].1 = out[idx].1 + row.1
+            },
+            .None => {
+                let idx = out.len()
+                by_key.insert(key, idx)
+                out.push((name, row.1))
+            },
+        }
+    }
+    if years {
+        out.sort_by({ a, b =>
+            if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+        })
+        return out
+    }
+    let keyed: Vec<((str, i64), str)> = Vec.with_capacity(out.len())
+    for item in move out {
+        let k = std.text.lower(item.0)
+        keyed.push((item, k))
+    }
+    keyed.sort_by({ a, b =>
+        if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    })
+    let sorted: Vec<(str, i64)> = Vec.with_capacity(keyed.len())
+    for item in move keyed {
+        sorted.push(item.0)
+    }
+    sorted
+}
+
+priv fn index_sort_key(name: str) -> str {
+    let lower = std.text.lower(name.trim())
+    let stripped = if lower.starts_with("the ") { lower[4..lower.len()].clone() } else { lower.clone() }
+    let start = stripped.len()
+    for item in std.text.char_indices(stripped) {
+        if std.text.is_alphanumeric(item.1) {
+            start = item.0
+            break
+        }
+    }
+    if start >= stripped.len() {
+        let out = "\u{ffff}"
+        out.push(lower)
+        out
+    } else {
+        stripped[start..stripped.len()].clone()
+    }
+}
+
+priv fn query_index_rows(db_path: str, col: str) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT path, COALESCE(art,''), trim(COALESCE($col,'')) FROM tracks WHERE trim(COALESCE($col,'')) != '' ORDER BY path"
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let out: Vec<(str, str, str)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => out.push((cell_str(row, 0), cell_str(row, 1), cell_str(row, 2))),
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Genre, artist, album, label, or year index from the SQLite cache.
+pub fn index(db_path: str, kind: str) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let refs = index_refs(Paths { db: db_path.clone() }, kind)?
+    let out: Vec<(str, i64)> = Vec.with_capacity(refs.len())
+    for r in move refs {
+        out.push((r.name, r.count))
+    }
+    out
+}
+
+/// Index rows with cover art, thumbs, and starred-first order.
+pub fn index_refs(paths: Paths, kind: str) -> Vec<IndexRef> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let col = if kind == "artist" {
+        "artist"
+    } else if kind == "album" {
+        "album"
+    } else if kind == "label" {
+        "label"
+    } else if kind == "genre" {
+        "genre"
+    } else if kind == "year" {
+        "year"
+    } else {
+        ""
+    }
+    if col.len() == 0 {
+        return []
+    }
+    let rows = query_index_rows(paths.db, col)?
+    let by_key: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let counts: Vec<i64> = []
+    let track_paths: Vec<str> = []
+    let arts: Vec<str> = []
+    let exact = kind == "genre"
+    for row in move rows {
+        let raw = row.2.trim()
+        let name = if kind == "year" { year_group(raw) } else { raw }
+        if name.len() == 0 {
+            continue
+        }
+        let key = if exact { name.clone() } else { std.text.lower(name) }
+        match by_key.get_view(key) {
+            .Some(idx) => {
+                counts[idx] = counts[idx] + 1
+            },
+            .None => {
+                let idx = names.len()
+                by_key.insert(key, idx)
+                names.push(name)
+                counts.push(1)
+                track_paths.push(row.0)
+                arts.push(row.1)
+            },
+        }
+    }
+    let check_stars = paths.state_dir.len() > 0 && (kind == "artist" || kind == "album" || kind == "label")
+    let star_set = if check_stars { load_star_set(paths.state_dir, star_file(kind)) } else { Set.new() }
+    let folder_cache: Map<str, bool> = Map.new()
+    let out: Vec<IndexRef> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let art = if paths.cache_dir.len() > 0 {
+            resolve_art_cached(ArtLookup {
+                cache_dir: paths.cache_dir.clone(),
+                music_root: paths.music_root.clone(),
+                path: track_paths[i].clone(),
+                stored: arts[i].clone(),
+            }, mut folder_cache)
+        } else {
+            arts[i].clone()
+        }
+        let thumb = if paths.cache_dir.len() > 0 { resolve_index_thumb(paths.cache_dir, art) } else { "" }
+        let star = check_stars && star_set.contains(std.text.lower(names[i].trim()))
+        out.push(IndexRef { name: names[i].clone(), count: counts[i], art: art, thumb: thumb, starred: star })
+    }
+    if kind == "year" {
+        out.sort_by({ a, b =>
+            if a.name > b.name { .Less } else if a.name < b.name { .Greater } else { .Equal }
+        })
+        return out
+    }
+    let keyed: Vec<(IndexRef, str)> = Vec.with_capacity(out.len())
+    for item in move out {
+        let k = index_sort_key(item.name)
+        keyed.push((item, k))
+    }
+    if kind == "artist" || kind == "album" || kind == "label" {
+        keyed.sort_by({ a, b =>
+            if a.0.starred != b.0.starred {
+                if a.0.starred { .Less } else { .Greater }
+            } else if a.1 < b.1 {
+                .Less
+            } else if a.1 > b.1 {
+                .Greater
+            } else {
+                .Equal
+            }
+        })
+    } else {
+        keyed.sort_by({ a, b =>
+            if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+        })
+    }
+    let sorted: Vec<IndexRef> = Vec.with_capacity(keyed.len())
+    for item in move keyed {
+        sorted.push(item.0)
+    }
+    sorted
+}
+
+priv fn known_entity_kind(kind: str) -> bool {
+    kind == "artist" || kind == "album" || kind == "label" || kind == "genre" || kind == "year"
+}
+
+priv fn entity_tracks(db_path: str, kind: str, name: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error, UnknownKind } {
+    entity_tracks_dir(Paths { db: db_path.clone() }, kind, name, "")?
+}
+
+priv fn entity_tracks_dir(paths: Paths, kind: str, name: str, dir: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error, UnknownKind } {
+    if !known_entity_kind(kind) {
+        fail UnknownKind { kind: kind.clone() }
+    }
+    if kind == "genre" {
+        return sort_entity_tracks(query_tracks(
+            paths.db,
+            "${TRACK_SELECT} WHERE replace(trim(genre), char(0), '') = ? ORDER BY path",
+            [bsqlite.OwnedVal.text(name)],
+        )?)
+    }
+    if kind == "album" {
+        if dir.len() > 0 {
+            return sort_entity_tracks(query_tracks(
+                paths.db,
+                "${TRACK_SELECT} WHERE lower(trim(album)) = lower(?) AND parent_dir = ? ORDER BY path",
+                [bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(dir)],
+            )?)
+        }
+        return sort_entity_tracks(query_tracks(
+            paths.db,
+            "${TRACK_SELECT} WHERE lower(trim(album)) = lower(?) ORDER BY path",
+            [bsqlite.OwnedVal.text(name)],
+        )?)
+    }
+    if kind == "label" {
+        return sort_entity_tracks(query_tracks(
+            paths.db,
+            "${TRACK_SELECT} WHERE lower(trim(label)) = lower(?) ORDER BY path",
+            [bsqlite.OwnedVal.text(name)],
+        )?)
+    }
+    if kind == "year" {
+        let want = year_group(name)
+        let rows = query_tracks(
+            paths.db,
+            "${TRACK_SELECT} WHERE trim(COALESCE(year,'')) != '' ORDER BY path",
+            [],
+        )?
+        let out: Vec<Track> = []
+        for row in move rows {
+            if year_group(row.year) == want {
+                out.push(row)
+            }
+        }
+        return sort_entity_tracks(move out)
+    }
+    let pat = "%${escape_like(std.text.lower(name))}%"
+    let rows = query_tracks(
+        paths.db,
+        "${TRACK_SELECT} WHERE lower(artist) LIKE ? ESCAPE '\\' ORDER BY path",
+        [bsqlite.OwnedVal.text(pat)],
+    )?
+    let out: Vec<Track> = []
+    for row in move rows {
+        if credited_to(row.artist, name) {
+            out.push(row)
+        }
+    }
+    sort_entity_tracks(move out)
+}
+
+priv fn sort_entity_tracks(move tracks: Vec<Track>) -> Vec<Track> {
+    tracks.sort_by({ a, b =>
+        if a.year > b.year {
+            .Less
+        } else if a.year < b.year {
+            .Greater
+        } else {
+            let da = parent_dir(a.path)
+            let db = parent_dir(b.path)
+            if da < db {
+                .Less
+            } else if da > db {
+                .Greater
+            } else if a.path < b.path {
+                .Less
+            } else if a.path > b.path {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    })
+    tracks
+}
+
+priv struct RefCount {
+    name: str,
+    count: i64,
+}
+
+priv fn tally_refs(tracks: Vec<Track>, field: str, skip: str, limit: i64, fold: bool) -> Vec<RefCount> {
+    let rows: Vec<RefCount> = []
+    let by_key: Map<str, u64> = Map.new()
+    for t in tracks {
+        let raw = if field == "artist" {
+            t.artist.trim()
+        } else if field == "label" {
+            t.label.trim()
+        } else {
+            t.genre.trim()
+        }
+        if raw.len() == 0 {
+            continue
+        }
+        let key = if fold { std.text.lower(raw) } else { raw.clone() }
+        match by_key.get_view(key) {
+            .Some(idx) => {
+                rows[idx].count = rows[idx].count + 1
+            },
+            .None => {
+                let idx = rows.len()
+                by_key.insert(key, idx)
+                rows.push(RefCount { name: raw, count: 1 })
+            },
+        }
+    }
+    rows.sort_by({ a, b =>
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let skip_key = if fold { std.text.lower(skip.trim()) } else { skip.trim() }
+    let out: Vec<RefCount> = []
+    for row in move rows {
+        if limit > 0 && out.len() >= limit.to_u64() {
+            break
+        }
+        let key = if fold { std.text.lower(row.name) } else { row.name.clone() }
+        if skip_key.len() == 0 || key != skip_key {
+            out.push(row)
+        }
+    }
+    out
+}
+
+priv fn refs_json(rows: Vec<RefCount>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let item = std.json.object()
+        item.push("name", std.json.Value.Str(row.name.clone()))
+        item.push("count", std.json.Value.from_i64(row.count))
+        items.push(item.finish())
+    }
+    std.json.Value.List { items: items.items }
+}
+
+priv struct ReleaseRow {
+    name: str,
+    year: str,
+    dir: str,
+    artist: str,
+    label: str,
+    count: i64,
+    art: str,
+    thumb: str,
+}
+
+priv fn entity_releases(tracks: Vec<Track>) -> Vec<ReleaseRow> {
+    let rows: Vec<ReleaseRow> = []
+    let first_art: Map<str, (str, str)> = Map.new()
+    let row_index: Map<str, u64> = Map.new()
+    for t in tracks {
+        let dir = parent_dir(t.path)
+        if t.art.len() > 0 && !first_art.contains(dir) {
+            first_art.insert(dir.clone(), (t.art.clone(), t.thumb.clone()))
+        }
+        let album = t.album.trim()
+        if album.len() == 0 {
+            continue
+        }
+        let map_key = "${dir}\n${std.text.lower(album)}"
+        match row_index.get_view(map_key) {
+            .Some(idx) => {
+                rows[idx].count = rows[idx].count + 1
+                if rows[idx].artist != t.artist {
+                    rows[idx].artist = "Various"
+                }
+            },
+            .None => {
+                if rows.len() < 60 {
+                    let next_idx = rows.len()
+                    row_index.insert(map_key, next_idx)
+                    rows.push(ReleaseRow {
+                        name: album.clone(),
+                        year: t.year.clone(),
+                        dir: dir,
+                        artist: t.artist.clone(),
+                        label: t.label.clone(),
+                        count: 1,
+                        art: "",
+                        thumb: "",
+                    })
+                }
+            },
+        }
+    }
+    for row in mut rows {
+        match first_art.get_view(row.dir) {
+            .Some(pair) => {
+                row.art = pair.0.clone()
+                row.thumb = pair.1.clone()
+            },
+            .None => {},
+        }
+    }
+    rows
+}
+
+priv fn releases_json(rows: Vec<ReleaseRow>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let item = std.json.object()
+        item.push("name", std.json.Value.Str(row.name.clone()))
+        if row.year.len() > 0 {
+            item.push("year", std.json.Value.Str(row.year.clone()))
+        }
+        if row.dir.len() > 0 {
+            item.push("dir", std.json.Value.Str(row.dir.clone()))
+        }
+        if row.artist.len() > 0 {
+            item.push("artist", std.json.Value.Str(row.artist.clone()))
+        }
+        if row.label.len() > 0 {
+            item.push("label", std.json.Value.Str(row.label.clone()))
+        }
+        item.push("count", std.json.Value.from_i64(row.count))
+        if row.art.len() > 0 {
+            item.push("art", std.json.Value.Str(row.art.clone()))
+        }
+        if row.thumb.len() > 0 {
+            item.push("thumb", std.json.Value.Str(row.thumb.clone()))
+        }
+        items.push(item.finish())
+    }
+    std.json.Value.List { items: items.items }
+}
+
+priv fn year_span(tracks: Vec<Track>) -> str {
+    let min_year = ""
+    let max_year = ""
+    for t in tracks {
+        let y = t.year.trim()
+        if y.len() == 4 {
+            if min_year.len() == 0 || y < min_year {
+                min_year = y.clone()
+            }
+            if y > max_year {
+                max_year = y.clone()
+            }
+        }
+    }
+    if min_year.len() == 0 {
+        ""
+    } else if min_year != max_year {
+        "${min_year}–${max_year}"
+    } else {
+        min_year
+    }
+}
+
+priv fn unknown_kind_json(kind: str, name: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", std.json.Value.Str(kind.clone()))
+    o.push("name", std.json.Value.Str(name.clone()))
+    o.push("error", std.json.Value.Str("unknown kind: $kind"))
+    o.push("total", std.json.Value.from_u64(0))
+    o.push("duration", std.json.Value.from_f64(0.0))
+    o.push("liked", std.json.Value.from_i64(0))
+    o.push("starred", std.json.Value.Bool(false))
+    o.push("tracks", empty_json_list())
+    o.finish()
+}
+
+priv fn entity_json(paths: Paths, kind: str, name: str) -> std.json.Value needs { std.sys.Fs } {
+    entity_json_dir(paths, kind, name, "")
+}
+
+priv fn entity_json_checked(paths: Paths, kind: str, name: str, dir: str) -> std.json.Value needs { std.sys.Fs } fails { UnknownKind } {
+    if !known_entity_kind(kind) {
+        fail UnknownKind { kind: kind.clone() }
+    }
+    entity_json_dir(paths, kind, name, dir)
+}
+
+priv struct EntityQuery {
+    db_path: str,
+    kind: str,
+    name: str,
+    dir: str,
+}
+
+priv fn entity_tracks_known(q: EntityQuery) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        entity_tracks_dir(Paths { db: q.db_path.clone() }, q.kind, q.name, q.dir)?
+    } catch {
+        UnknownKind { kind: _ } => [],
+        err => fail err,
+    }
+}
+
+pub fn entity_json_dir(paths: Paths, kind: str, name: str, dir: str) -> std.json.Value needs { std.sys.Fs } {
+    if !known_entity_kind(kind) {
+        return unknown_kind_json(kind, name)
+    }
+    let tracks = (try entity_tracks_known(EntityQuery {
+        db_path: paths.db.clone(),
+        kind: kind.clone(),
+        name: name.clone(),
+        dir: dir.clone(),
+    })).ok() ?? []
+    let filled = fill_tracks(move tracks, paths.cache_dir, paths.music_root)
+    let duration = 0.0
+    let liked: i64 = 0
+    let art = ""
+    let thumb = ""
+    for t in filled {
+        duration = duration + t.duration
+        if t.liked {
+            liked = liked + 1
+        }
+        if art.len() == 0 && t.art.len() > 0 {
+            art = t.art.clone()
+            thumb = t.thumb.clone()
+        }
+    }
+    let o = std.json.object()
+    o.push("kind", std.json.Value.Str(kind.clone()))
+    o.push("name", std.json.Value.Str(name.clone()))
+    o.push("total", std.json.Value.from_u64(filled.len()))
+    o.push("duration", std.json.Value.from_f64(duration))
+    o.push("liked", std.json.Value.from_i64(liked))
+    let star = if kind == "artist" || kind == "album" || kind == "label" { starred(paths.state_dir, kind, name) } else { false }
+    o.push("starred", std.json.Value.Bool(star))
+    let years = year_span(filled)
+    if years.len() > 0 {
+        o.push("years", std.json.Value.Str(years))
+    }
+    if kind == "artist" {
+        let credits = artist_credits(name)
+        if credits.len() > 1 {
+            let items: Vec<std.json.Value> = Vec.with_capacity(credits.len() - 1)
+            for i in 1..credits.len() {
+                items.push(std.json.Value.Str(credits[i].clone()))
+            }
+            o.push("credits", std.json.Value.List { items: items.items })
+        }
+    }
+    if art.len() > 0 {
+        o.push("art", std.json.Value.Str(art))
+    }
+    if thumb.len() > 0 {
+        o.push("thumb", std.json.Value.Str(thumb))
+    }
+    o.push("tracks", tracks_json(filled))
+    let skip_artist = if kind == "artist" { name.clone() } else { "" }
+    let skip_label = if kind == "label" { name.clone() } else { "" }
+    o.push("releases", releases_json(entity_releases(filled)))
+    o.push("artists", refs_json(tally_refs(filled, "artist", skip_artist, 24, true)))
+    o.push("labels", refs_json(tally_refs(filled, "label", skip_label, 24, true)))
+    o.push("genres", refs_json(tally_refs(filled, "genre", "", 8, false)))
+    o.finish()
+}
+
+priv fn split_fold(s: str, sep: str) -> Vec<str> {
+    let sep_chars: Vec<std.text.Char> = []
+    for c in sep.chars() {
+        sep_chars.push(std.text.lower_char(c))
+    }
+    if sep_chars.len() == 0 {
+        return [s.clone()]
+    }
+    let chars: Vec<(u64, std.text.Char)> = []
+    for item in std.text.char_indices(s) {
+        chars.push((item.0, std.text.lower_char(item.1)))
+    }
+    let out: Vec<str> = []
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < chars.len() {
+        let matched = if i + sep_chars.len() <= chars.len() {
+            for k in 0..sep_chars.len() {
+                if chars[i + k].1 != sep_chars[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        if matched {
+            out.push(s[seg_start..chars[i].0].clone())
+            i += sep_chars.len()
+            seg_start = if i < chars.len() { chars[i].0 } else { s.len() }
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[seg_start..s.len()].clone())
+    out
+}
+
+priv fn artist_credits(artist: str) -> Vec<str> {
+    let whole = artist.trim()
+    if whole.len() == 0 {
+        return []
+    }
+    let seps: Vec<str> = [" (featuring ", " (feat. ", " (ft. ", " featuring ", " feat. ", " feat ", " ft. ", " ft ", " vs. ", " vs ", " x ", " & ", " + ", ", ", " / "]
+    let parts: Vec<str> = [whole.clone()]
+    for sep in seps {
+        let next: Vec<str> = []
+        for part in parts {
+            let chunks = split_fold(part, sep)
+            for chunk in move chunks {
+                next.push(chunk)
+            }
+        }
+        parts = next
+    }
+    let out: Vec<str> = [whole.clone()]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(std.text.lower(whole))
+    for part in parts {
+        let p = part.trim()
+        let b: [u8] = p
+        let opens: i64 = 0
+        let closes: i64 = 0
+        for idx in 0..b.len() {
+            if b[idx] == '(' {
+                opens += 1
+            } else if b[idx] == ')' {
+                closes += 1
+            }
+        }
+        let cleaned = if opens != closes { std.text.trim(std.text.trim_matches(std.text.trim_matches(p, "("), ")")) } else { p.clone() }
+        if cleaned.len() == 0 {
+            continue
+        }
+        if seen.insert(std.text.lower(cleaned)) {
+            out.push(cleaned)
+        }
+    }
+    out
+}
+
+priv fn credited_to(artist: str, name: str) -> bool {
+    let want = std.text.lower(name.trim())
+    if want.len() == 0 {
+        return false
+    }
+    let credits = artist_credits(artist)
+    for credit in credits {
+        if std.text.lower(credit) == want {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Lowercased artist and title keys already in the library.
+pub fn owned_title_keys(db_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(db) = open_db_opt(db_path) else { return [] }
+    defer bsqlite.Database.close(move db)
+    let .Some(rows) = (try db.query("SELECT artist, title FROM tracks")).ok() else { return [] }
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => {
+                let key = owned_title_key(cell_str(row, 0), cell_str(row, 1))
+                if key.len() > 0 {
+                    out.push(key)
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn owned_title_key(artist: str, title: str) -> str {
+    let a = std.text.lower(artist.trim())
+    let t = std.text.lower(title.trim())
+    if a.len() == 0 && t.len() == 0 {
+        ""
+    } else {
+        "${a}\n${t}"
+    }
+}
+
+pub fn paths_for_field(db_path: str, field: str, value: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if field == "year" {
+        let want = year_group(value)
+        let db = open_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT path, year FROM tracks WHERE trim(COALESCE(year,'')) != '' ORDER BY path")?
+        let out: Vec<str> = []
+        for i in 0..rows.len() {
+            match rows.get(i) {
+                .Some(row) => {
+                    if year_group(cell_str(row, 1)) == want {
+                        out.push(cell_str(row, 0))
+                    }
+                },
+                .None => {},
+            }
+        }
+        return out
+    }
+    let sql = if field == "artist" {
+        "SELECT path FROM tracks WHERE lower(artist) = lower(?) ORDER BY path"
+    } else if field == "album" {
+        "SELECT path FROM tracks WHERE lower(trim(album)) = lower(?) ORDER BY path"
+    } else if field == "label" {
+        "SELECT path FROM tracks WHERE lower(trim(label)) = lower(?) ORDER BY path"
+    } else if field == "genre" {
+        "SELECT path FROM tracks WHERE replace(trim(genre), char(0), '') = ? ORDER BY path"
+    } else {
+        ""
+    }
+    if sql.len() == 0 {
+        return []
+    }
+    query_paths(db_path, sql, [bsqlite.OwnedVal.text(value)])?
+}
+
+priv fn paths_for_tag_with(mut db: bsqlite.Database, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = tag_key(name)
+    if key.len() == 0 {
+        return []
+    }
+    let sql = if liked_only {
+        "SELECT tracks.path FROM track_tags JOIN tracks ON tracks.path = track_tags.path WHERE tracks.liked=1 AND track_tags.tag_key = ? ORDER BY tracks.path"
+    } else {
+        "SELECT tracks.path FROM track_tags JOIN tracks ON tracks.path = track_tags.path WHERE track_tags.tag_key = ? ORDER BY tracks.path"
+    }
+    query_paths_with(mut db, sql, [bsqlite.OwnedVal.text(key)])?
+}
+
+pub fn paths_for_tag(db_path: str, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    paths_for_tag_with(mut db, name, liked_only)?
+}
+
+priv fn paths_for_artist_with(mut db: bsqlite.Database, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = if liked_only {
+        "SELECT path, COALESCE(artist,'') FROM tracks WHERE liked=1 AND lower(artist) LIKE ? ESCAPE '\\' ORDER BY path"
+    } else {
+        "SELECT path, COALESCE(artist,'') FROM tracks WHERE lower(artist) LIKE ? ESCAPE '\\' ORDER BY path"
+    }
+    let needle = "%${escape_like(std.text.lower(name.trim()))}%"
+    let rows = db.query_params(sql, [bsqlite.OwnedVal.text(needle)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => {
+                if credited_to(cell_str(row, 1), name) {
+                    out.push(cell_str(row, 0))
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn paths_for_artist(db_path: str, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    paths_for_artist_with(mut db, name, liked_only)?
+}
+
+priv fn paths_for_album_with(mut db: bsqlite.Database, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = if liked_only {
+        "SELECT path FROM tracks WHERE liked=1 AND lower(trim(album)) = lower(?) ORDER BY path"
+    } else {
+        "SELECT path FROM tracks WHERE lower(trim(album)) = lower(?) ORDER BY path"
+    }
+    query_paths_with(mut db, sql, [bsqlite.OwnedVal.text(name.trim())])?
+}
+
+pub fn paths_for_album(db_path: str, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    paths_for_album_with(mut db, name, liked_only)?
+}
+
+priv fn paths_for_label_with(mut db: bsqlite.Database, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = if liked_only {
+        "SELECT path FROM tracks WHERE liked=1 AND lower(trim(label)) = lower(?) ORDER BY path"
+    } else {
+        "SELECT path FROM tracks WHERE lower(trim(label)) = lower(?) ORDER BY path"
+    }
+    query_paths_with(mut db, sql, [bsqlite.OwnedVal.text(name.trim())])?
+}
+
+pub fn paths_for_label(db_path: str, name: str, liked_only: bool) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    paths_for_label_with(mut db, name, liked_only)?
+}
+
+priv fn liked_paths_for_genre_with(mut db: bsqlite.Database, name: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    query_paths_with(
+        mut db,
+        "SELECT path FROM tracks WHERE liked=1 AND replace(trim(genre), char(0), '') = ? ORDER BY path",
+        [bsqlite.OwnedVal.text(name.trim())],
+    )?
+}
+
+pub fn liked_paths_for_genre(db_path: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    liked_paths_for_genre_with(mut db, name)?
+}

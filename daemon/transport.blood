@@ -1,0 +1,423 @@
+namespace daemon
+
+priv const LISTENER: u64 = 9223372036854775808u64
+priv const SIGNAL_TOKEN: u64 = 9223372036854775809u64
+priv const WAKE_TOKEN: u64 = 9223372036854775810u64
+priv const MAX_CONNS: u64 = 64u64
+priv const MAX_INBOX_BYTES: u64 = 16777216u64
+priv const MAX_OUTBOX_BYTES: u64 = 4194304u64
+
+priv struct ConnSlot {
+    fd: i32,
+    conn_id: u64,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    subscribed: bool,
+    viz: bool,
+}
+
+priv fn conn_slot_new(fd: i32, conn_id: u64) -> ConnSlot {
+    ConnSlot {
+        fd: fd,
+        conn_id: conn_id,
+        inbox: std.bytes.Bytes.with_capacity(4096u64),
+        outbox: std.bytes.Bytes.with_capacity(4096u64),
+        subscribed: false,
+        viz: false,
+    }
+}
+
+@derive(Copy)
+priv enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == 4 { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1u64, interest)
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 4096u64)?
+        if n == 0u64 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn find_conn_idx(conns: Vec<ConnSlot>, fd: i32) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].fd == fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_conn_by_id(conns: Vec<ConnSlot>, fd: i32, conn_id: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].fd == fd && conns[i].conn_id == conn_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_viz_clients(s: Server) -> bool {
+    for i in 0..s.conns.len() {
+        if s.conns[i].viz {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends one NDJSON line into `outbox` if within the 4 MiB cap; returns false if full.
+priv fn push_line_bounded(mut outbox: std.bytes.Bytes, line: str) -> bool {
+    if outbox.len() + line.len() + 1u64 > MAX_OUTBOX_BYTES {
+        return false
+    }
+    outbox.push_str(line)
+    outbox.push_byte('\n')
+    true
+}
+
+priv fn broadcast_line(mut s: Server, payload: str, viz_only: bool) {
+    for i in 0..s.conns.len() {
+        let want = if viz_only { s.conns[i].viz } else { s.conns[i].subscribed }
+        if want {
+            let _ = push_line_bounded(mut s.conns[i].outbox, payload)
+        }
+    }
+}
+
+priv fn broadcast_event(mut s: Server, event: str, move data: std.json.Value, viz_only: bool) {
+    let line = ipc.encode_event(ipc.Event { event: event.clone(), data: data })
+    broadcast_line(mut s, line, viz_only)
+}
+
+priv fn broadcast_state(mut s: Server) {
+    broadcast_line(mut s, encode_state_event_line(move s.player.snapshot()), false)
+}
+
+priv fn conn_interest(outbox_len: u64) -> std.sys.Interest {
+    if outbox_len > 0u64 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+priv fn flush_outbox(mut poll: std.sys.Poller, fd: i32, mut outbox: std.bytes.Bytes) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0u64) {
+        if at == outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            outbox.consume(n)
+            watch(mut poll, fd, conn_interest(outbox.len()))
+        },
+        _ => false,
+    }
+}
+
+priv fn hang_up_at(mut s: Server, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Poll, std.sys.Net } {
+    if idx >= s.conns.len() {
+        return
+    }
+    let fd = s.conns[idx].fd
+    let _ = try {
+        let _ = s.conns.swap_remove(idx)?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+priv fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    match find_conn_idx(s.conns, fd) {
+        .Some(idx) => hang_up_at(mut s, mut poll, idx),
+        .None => {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_fd(fd)
+        },
+    }
+}
+
+priv fn close_all_conns(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    for i in 0..s.conns.len() {
+        let fd = s.conns[i].fd
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+    s.conns.clear()
+}
+
+priv fn flush_pending(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0u64
+    loop {
+        if i >= s.conns.len() {
+            break
+        }
+        if s.conns[i].outbox.len() > 0u64 {
+            let fd = s.conns[i].fd
+            let ok = flush_outbox(mut poll, fd, mut s.conns[i].outbox)
+            if !ok {
+                hang_up_at(mut s, mut poll, i)
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Unix, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.accept(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .None => break,
+            .Some(client) => {
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(client, true)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if !nb_ok {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                let fd = std.os.into_raw(move client)
+                if s.conns.len() >= MAX_CONNS {
+                    close_fd(fd)
+                } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    let cid = s.next_conn_id
+                    s.next_conn_id += 1u64
+                    s.conns.push(conn_slot_new(fd, cid))
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Processes every complete NDJSON request line buffered for connection `idx` while keeping
+/// the connection slot inside `s.conns` so `broadcast_state` reaches the caller too.
+priv fn take_conn(mut s: Server, fd: i32, conn_id: u64, allow_slow: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let .Some(idx0) = find_conn_by_id(s.conns, fd, conn_id) else { return }
+    let inbox = std.mem.replace(mut s.conns[idx0].inbox, std.bytes.Bytes.new())
+    let n = inbox.len()
+    let rest = loop (at: u64 = 0u64) {
+        let nl = std.bytes.find_byte(inbox.view_of(), at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line_opt: Option<str> = try {
+            .Some(std.bytes.to_str(inbox.view_span(span))?.trim_end())
+        } catch {
+            std.Malformed { at: _ } => .None,
+        }
+        let parsed = match line_opt {
+            .Some(line) => try {
+                Option.Some(ipc.parse_request(line)?)
+            } catch {
+                ipc.ProtocolError { message: _ } => Option<ipc.Request>.None,
+            },
+            .None => Option<ipc.Request>.None,
+        }
+        match parsed {
+            .None => {
+                if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                    let line = ipc.encode_outcome(0, ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "invalid request"))
+                    let _ = push_line_bounded(mut s.conns[ci].outbox, line)
+                }
+            },
+            .Some(req) => {
+                if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                    if req.method == "state.subscribe" {
+                        s.conns[ci].subscribed = true
+                    } else if req.method == "viz.subscribe" {
+                        s.conns[ci].viz = true
+                    } else if req.method == "viz.unsubscribe" {
+                        s.conns[ci].viz = false
+                    }
+                }
+                let is_slow = slow_read(req.method, req.params) && req.id != 0
+                if is_slow {
+                    if allow_slow {
+                        if s.pending_slow.len() >= SLOW_QUEUE_CAP {
+                            if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                                let line = ipc.encode_outcome(req.id, ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "server busy"))
+                                let _ = push_line_bounded(mut s.conns[ci].outbox, line)
+                            }
+                        } else {
+                            s.pending_slow.push(SlowReq {
+                                fd: fd,
+                                conn_id: conn_id,
+                                id: req.id,
+                                method: req.method.clone(),
+                                params: req.params.clone(),
+                            })
+                        }
+                    } else if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                        let line = ipc.encode_outcome(req.id, ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "connection closing"))
+                        let _ = push_line_bounded(mut s.conns[ci].outbox, line)
+                    }
+                } else {
+                    let method_is_stateful = req.method.starts_with("playback.") || req.method.starts_with("queue.") || req.method == "library.track.delete"
+                    let is_viz_sub = req.method == "viz.subscribe"
+                    let req_id = req.id
+                    let outcome = handle(mut s, req)
+                    if req_id != 0 {
+                        if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                            let line = ipc.encode_outcome(req_id, outcome)
+                            let _ = push_line_bounded(mut s.conns[ci].outbox, line)
+                        }
+                    }
+                    if is_viz_sub {
+                        if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                            let _ = push_line_bounded(mut s.conns[ci].outbox, encode_viz_event_line(s.viz.last, s.viz.seq, s.viz.gen))
+                        }
+                    }
+                    if method_is_stateful {
+                        persist_blood(mut s)
+                        broadcast_state(mut s)
+                    }
+                }
+            },
+        }
+        continue(nl + 1u64)
+    }
+    inbox.consume(rest)
+    if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+        s.conns[ci].inbox = inbox
+    }
+}
+
+priv fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let .Some(idx0) = find_conn_idx(s.conns, fd) else { return }
+    let conn_id = s.conns[idx0].conn_id
+
+    // 1. Handle writable independently from readable.
+    if writable && !dead {
+        let ok = flush_outbox(mut poll, fd, mut s.conns[idx0].outbox)
+        if !ok {
+            hang_up_at(mut s, mut poll, idx0)
+            return
+        }
+    }
+
+    // 2. Drain reads in a loop up to MAX_INBOX_BYTES until WouldBlock / EOF / Error.
+    let read_eof = false
+    let read_err = false
+    if readable || dead {
+        loop {
+            let .Some(ci) = find_conn_by_id(s.conns, fd, conn_id) else { return }
+            if s.conns[ci].inbox.len() >= MAX_INBOX_BYTES {
+                read_err = true
+                break
+            }
+            match read_some(fd, mut s.conns[ci].inbox) {
+                .Moved(_) => {
+                    if s.conns[ci].inbox.len() > MAX_INBOX_BYTES {
+                        read_err = true
+                        break
+                    }
+                    continue
+                },
+                .Blocked => break,
+                .Ended => {
+                    read_eof = true
+                    break
+                },
+                .Failed => {
+                    read_err = true
+                    break
+                },
+            }
+        }
+        if !read_err {
+            if find_conn_by_id(s.conns, fd, conn_id) is .Some(ci) {
+                if s.conns[ci].inbox.len() > 0u64 {
+                    take_conn(mut s, fd, conn_id, !(dead || read_eof))
+                }
+            }
+        }
+    }
+
+    // 3. Flush any newly queued responses and update poll interest (preserving .Writable!).
+    let .Some(ci) = find_conn_by_id(s.conns, fd, conn_id) else { return }
+    let flush_ok = if s.conns[ci].outbox.len() > 0u64 {
+        flush_outbox(mut poll, fd, mut s.conns[ci].outbox)
+    } else if !(dead || read_eof || read_err) {
+        watch(mut poll, fd, conn_interest(0u64))
+    } else {
+        true
+    }
+    if dead || read_eof || read_err || !flush_ok {
+        if find_conn_by_id(s.conns, fd, conn_id) is .Some(di) {
+            hang_up_at(mut s, mut poll, di)
+        }
+    }
+}

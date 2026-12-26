@@ -3,17 +3,22 @@
 #include <dbus/dbus.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BUS_NAME "org.mpris.MediaPlayer2.evoplayer"
 #define OBJ_PATH "/org/mpris/MediaPlayer2"
 #define MAX_IPC_BYTES (4 * 1024 * 1024)
+#define MAX_TIME_SEC 1.0e12
 
 static char socket_path[512];
 static char last_state[64];
@@ -26,18 +31,42 @@ static int last_volume = -1;
 static int last_shuffle = -1;
 static int last_repeat = -1;
 
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static double clamp_double(double v, double lo, double hi) {
+    if (!isfinite(v)) return 0.0;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static dbus_int64_t seconds_to_us(double sec) {
+    if (!isfinite(sec) || sec <= 0.0) return 0;
+    if (sec > MAX_TIME_SEC) sec = MAX_TIME_SEC;
+    return (dbus_int64_t)(sec * 1000000.0);
+}
+
 static int ipc_call_dyn(const char *method, const char *params, char **out_buf) {
     *out_buf = NULL;
+    struct sockaddr_un addr;
+    size_t slen = strlen(socket_path);
+    if (slen == 0 || slen >= sizeof(addr.sun_path)) return -1;
+
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    memcpy(addr.sun_path, socket_path, slen + 1);
+    while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EISCONN) break;
         close(fd);
         return -1;
     }
@@ -49,8 +78,13 @@ static int ipc_call_dyn(const char *method, const char *params, char **out_buf) 
     }
     size_t sent = 0;
     while (sent < (size_t)req_len) {
-        ssize_t w = write(fd, req + sent, (size_t)req_len - sent);
-        if (w <= 0) {
+        ssize_t w = send(fd, req + sent, (size_t)req_len - sent, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (w == 0) {
             close(fd);
             return -1;
         }
@@ -78,9 +112,14 @@ static int ipc_call_dyn(const char *method, const char *params, char **out_buf) 
             cap = next_cap;
         }
         ssize_t got = read(fd, buf + n, cap - n - 1);
-        if (got <= 0) break;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (got == 0) break;
+        size_t prev_n = n;
         n += (size_t)got;
-        char *nl = memchr(buf, '\n', n);
+        char *nl = memchr(buf + prev_n, '\n', (size_t)got);
         if (nl) {
             *nl = 0;
             close(fd);
@@ -88,14 +127,9 @@ static int ipc_call_dyn(const char *method, const char *params, char **out_buf) 
             return 0;
         }
     }
-    buf[n] = 0;
+    free(buf);
     close(fd);
-    if (n == 0) {
-        free(buf);
-        return -1;
-    }
-    *out_buf = buf;
-    return 0;
+    return -1;
 }
 
 static const char *skip_ws(const char *p) {
@@ -120,7 +154,6 @@ static const char *skip_json_value(const char *p) {
     if (!p || !*p) return p;
     if (*p == '"') return skip_json_string(p);
     if (*p == '{' || *p == '[') {
-        char close_ch = (*p == '{') ? '}' : ']';
         int depth = 1;
         p++;
         while (*p && depth > 0) {
@@ -131,7 +164,6 @@ static const char *skip_json_value(const char *p) {
                 p++;
             }
         }
-        (void)close_ch;
         return p;
     }
     while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
@@ -171,7 +203,7 @@ static int hex_val(char c) {
 }
 
 static size_t append_utf8(char *out, size_t i, size_t out_len, unsigned int cp) {
-    if ((cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+    if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
         cp = 0xFFFDu;
     }
     if (cp < 0x80u) {
@@ -208,6 +240,49 @@ static int parse_hex4(const char *p, unsigned int *out_cp) {
     return 1;
 }
 
+static void sanitize_utf8_buf(const char *src, char *dst, size_t dst_len) {
+    if (dst_len == 0) return;
+    if (!src) {
+        dst[0] = 0;
+        return;
+    }
+    const unsigned char *p = (const unsigned char *)src;
+    size_t i = 0;
+    while (*p && i + 1 < dst_len) {
+        unsigned char c = *p;
+        if (c < 0x80u) {
+            dst[i++] = (char)c;
+            p++;
+            continue;
+        }
+        unsigned int cp = 0;
+        size_t len = 0;
+        if ((c & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+            cp = ((unsigned int)(c & 0x1Fu) << 6) | (unsigned int)(p[1] & 0x3Fu);
+            if (cp >= 0x80u) len = 2;
+        } else if ((c & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+            cp = ((unsigned int)(c & 0x0Fu) << 12) | ((unsigned int)(p[1] & 0x3Fu) << 6) | (unsigned int)(p[2] & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) len = 3;
+        } else if ((c & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+            cp = ((unsigned int)(c & 0x07u) << 18) | ((unsigned int)(p[1] & 0x3Fu) << 12) |
+                 ((unsigned int)(p[2] & 0x3Fu) << 6) | (unsigned int)(p[3] & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) len = 4;
+        }
+        if (len > 0) {
+            if (i + len >= dst_len) break;
+            memcpy(dst + i, p, len);
+            i += len;
+            p += len;
+        } else {
+            size_t next_i = append_utf8(dst, i, dst_len, 0xFFFDu);
+            if (next_i == i) break;
+            i = next_i;
+            p++;
+        }
+    }
+    dst[i] = 0;
+}
+
 static size_t trim_incomplete_utf8(const char *s, size_t len) {
     if (len == 0) return 0;
     size_t back = 0;
@@ -227,6 +302,7 @@ static size_t trim_incomplete_utf8(const char *s, size_t len) {
 }
 
 static void json_str_field(const char *data_obj, const char *key, char *out, size_t out_len) {
+    if (out_len == 0) return;
     out[0] = 0;
     const char *at = json_obj_find(data_obj, key);
     if (!at || *at != '"') return;
@@ -255,7 +331,13 @@ static void json_str_field(const char *data_obj, const char *key, char *out, siz
                                 at += 6;
                             }
                         }
-                        i = append_utf8(out, i, out_len, cp);
+                        if (cp == 0u) {
+                            /* Reject \u0000: libdbus forbids embedded NULs in strings. */
+                            break;
+                        }
+                        size_t next_i = append_utf8(out, i, out_len, cp);
+                        if (next_i == i) goto done;
+                        i = next_i;
                     } else {
                         at++;
                     }
@@ -267,8 +349,15 @@ static void json_str_field(const char *data_obj, const char *key, char *out, siz
             out[i++] = *at++;
         }
     }
+done:
     i = trim_incomplete_utf8(out, i);
     out[i] = 0;
+    if (!dbus_validate_utf8(out, NULL)) {
+        char clean[2048];
+        size_t cap = out_len < sizeof(clean) ? out_len : sizeof(clean);
+        sanitize_utf8_buf(out, clean, cap);
+        snprintf(out, out_len, "%s", clean);
+    }
 }
 
 static double json_num_field(const char *data_obj, const char *key) {
@@ -298,10 +387,20 @@ static const char *playback_status(const char *state) {
     return "Stopped";
 }
 
+static void append_safe_dbus_str(DBusMessageIter *iter, const char *value) {
+    char clean[2048];
+    const char *safe = value ? value : "";
+    if (!dbus_validate_utf8(safe, NULL)) {
+        sanitize_utf8_buf(safe, clean, sizeof(clean));
+        safe = clean;
+    }
+    dbus_message_iter_append_basic(iter, DBUS_TYPE_STRING, &safe);
+}
+
 static void append_variant_str(DBusMessageIter *iter, const char *value) {
     DBusMessageIter variant;
     dbus_message_iter_open_container(iter, DBUS_TYPE_VARIANT, "s", &variant);
-    dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &value);
+    append_safe_dbus_str(&variant, value);
     dbus_message_iter_close_container(iter, &variant);
 }
 
@@ -314,6 +413,7 @@ static void append_variant_bool(DBusMessageIter *iter, dbus_bool_t value) {
 
 static void append_variant_double(DBusMessageIter *iter, double value) {
     DBusMessageIter variant;
+    if (!isfinite(value)) value = 0.0;
     dbus_message_iter_open_container(iter, DBUS_TYPE_VARIANT, "d", &variant);
     dbus_message_iter_append_basic(&variant, DBUS_TYPE_DOUBLE, &value);
     dbus_message_iter_close_container(iter, &variant);
@@ -406,8 +506,7 @@ static void append_metadata(DBusMessageIter *iter, const char *data) {
         dbus_message_iter_append_basic(&a_entry, DBUS_TYPE_STRING, &artist_key);
         dbus_message_iter_open_container(&a_entry, DBUS_TYPE_VARIANT, "as", &a_var);
         dbus_message_iter_open_container(&a_var, DBUS_TYPE_ARRAY, "s", &a_arr);
-        const char *artist_val = artist;
-        dbus_message_iter_append_basic(&a_arr, DBUS_TYPE_STRING, &artist_val);
+        append_safe_dbus_str(&a_arr, artist);
         dbus_message_iter_close_container(&a_var, &a_arr);
         dbus_message_iter_close_container(&a_entry, &a_var);
         dbus_message_iter_close_container(&dict, &a_entry);
@@ -429,12 +528,12 @@ static void append_metadata(DBusMessageIter *iter, const char *data) {
             encode_file_url(art, url, sizeof(url));
         append_dict_str(&dict, "mpris:artUrl", url);
     }
-    if (duration > 0) {
+    if (isfinite(duration) && duration > 0.0) {
         const char *len_key = "mpris:length";
         DBusMessageIter l_entry;
         dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &l_entry);
         dbus_message_iter_append_basic(&l_entry, DBUS_TYPE_STRING, &len_key);
-        append_variant_i64(&l_entry, (dbus_int64_t)(duration * 1000000.0));
+        append_variant_i64(&l_entry, seconds_to_us(duration));
         dbus_message_iter_close_container(&dict, &l_entry);
     }
     dbus_message_iter_close_container(&variant, &dict);
@@ -454,8 +553,9 @@ static void append_player_props(DBusMessageIter *dict, const char *data) {
     dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &meta_key);
     append_metadata(&entry, data);
     dbus_message_iter_close_container(dict, &entry);
-    append_dict_double(dict, "Volume", json_num_field(data, "volume") / 100.0);
-    append_dict_i64_us(dict, "Position", (dbus_int64_t)(json_num_field(data, "position") * 1000000.0));
+    double vol = clamp_double(json_num_field(data, "volume"), 0.0, 100.0);
+    append_dict_double(dict, "Volume", vol / 100.0);
+    append_dict_i64_us(dict, "Position", seconds_to_us(json_num_field(data, "position")));
     append_dict_double(dict, "MinimumRate", 1.0);
     append_dict_double(dict, "MaximumRate", 1.0);
     append_dict_bool(dict, "CanGoNext", 1);
@@ -507,11 +607,12 @@ static int append_single_prop(DBusMessageIter *iter, const char *iface, const ch
             return 1;
         }
         if (strcmp(prop, "Volume") == 0) {
-            append_variant_double(iter, json_num_field(data, "volume") / 100.0);
+            double vol = clamp_double(json_num_field(data, "volume"), 0.0, 100.0);
+            append_variant_double(iter, vol / 100.0);
             return 1;
         }
         if (strcmp(prop, "Position") == 0) {
-            append_variant_i64(iter, (dbus_int64_t)(json_num_field(data, "position") * 1000000.0));
+            append_variant_i64(iter, seconds_to_us(json_num_field(data, "position")));
             return 1;
         }
         if (strcmp(prop, "CanGoNext") == 0 || strcmp(prop, "CanGoPrevious") == 0 ||
@@ -545,6 +646,7 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
     (void)user;
     if (dbus_message_is_method_call(msg, "org.freedesktop.DBus.Introspectable", "Introspect")) {
         DBusMessage *reply = dbus_message_new_method_return(msg);
+        if (!reply) return DBUS_HANDLER_RESULT_HANDLED;
         const char *xml =
             "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
             "\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
@@ -632,8 +734,8 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
             return DBUS_HANDLER_RESULT_HANDLED;
         }
         const char *data = load_state(&raw);
-        double pos = json_num_field(data, "position") + ((double)offset / 1000000.0);
-        if (pos < 0.0) pos = 0.0;
+        double base = clamp_double(json_num_field(data, "position"), 0.0, MAX_TIME_SEC);
+        double pos = clamp_double(base + ((double)offset / 1000000.0), 0.0, MAX_TIME_SEC);
         free(raw);
         raw = NULL;
         char params[128];
@@ -650,8 +752,7 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
             send_error_reply(conn, msg, DBUS_ERROR_INVALID_ARGS, "expected (object_path, int64)");
             return DBUS_HANDLER_RESULT_HANDLED;
         }
-        double pos = (double)pos_us / 1000000.0;
-        if (pos < 0.0) pos = 0.0;
+        double pos = clamp_double((double)pos_us / 1000000.0, 0.0, MAX_TIME_SEC);
         char params[128];
         snprintf(params, sizeof(params), "{\"seconds\":%.3f}", pos);
         ipc_call_dyn("playback.seek", params, &raw);
@@ -681,7 +782,12 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
             if (strcmp(prop, "Volume") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_DOUBLE) {
                 double v = 0.0;
                 dbus_message_iter_get_basic(&val, &v);
-                int pct = (int)(v * 100.0 + 0.5);
+                if (!isfinite(v)) {
+                    send_error_reply(conn, msg, DBUS_ERROR_INVALID_ARGS, "non-finite volume");
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                double clamped = clamp_double(v, 0.0, 1.0);
+                int pct = (int)(clamped * 100.0 + 0.5);
                 if (pct < 0) pct = 0;
                 if (pct > 100) pct = 100;
                 char params[64];
@@ -718,12 +824,22 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
             send_error_reply(conn, msg, DBUS_ERROR_INVALID_ARGS, "expected interface name");
             return DBUS_HANDLER_RESULT_HANDLED;
         }
-        const char *data = load_state(&raw);
+        int is_player = (strcmp(iface, "org.mpris.MediaPlayer2.Player") == 0);
+        int is_root = (strcmp(iface, "org.mpris.MediaPlayer2") == 0);
+        if (!is_player && !is_root) {
+            send_error_reply(conn, msg, DBUS_ERROR_UNKNOWN_INTERFACE, "unknown interface");
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
+        const char *data = is_player ? load_state(&raw) : NULL;
         DBusMessage *reply = dbus_message_new_method_return(msg);
+        if (!reply) {
+            free(raw);
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
         DBusMessageIter iter, dict;
         dbus_message_iter_init_append(reply, &iter);
         dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &dict);
-        if (strcmp(iface, "org.mpris.MediaPlayer2.Player") == 0) append_player_props(&dict, data);
+        if (is_player) append_player_props(&dict, data);
         else append_root_props(&dict);
         dbus_message_iter_close_container(&iter, &dict);
         dbus_connection_send(conn, reply, NULL);
@@ -740,6 +856,10 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
         }
         const char *data = load_state(&raw);
         DBusMessage *reply = dbus_message_new_method_return(msg);
+        if (!reply) {
+            free(raw);
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
         DBusMessageIter iter;
         dbus_message_iter_init_append(reply, &iter);
         if (!append_single_prop(&iter, iface, prop, data)) {
@@ -762,6 +882,8 @@ static DBusHandlerResult handle_msg(DBusConnection *conn, DBusMessage *msg, void
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+
     const char *override = getenv("EVOPLAYER_SOCKET");
     if (!override || !override[0]) override = getenv("EVOPLAYER_BLOOD_SOCKET");
     const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -787,20 +909,31 @@ int main(void) {
     }
     DBusObjectPathVTable vt = {0};
     vt.message_function = handle_msg;
-    dbus_connection_register_object_path(conn, OBJ_PATH, &vt, NULL);
+    if (!dbus_connection_register_object_path(conn, OBJ_PATH, &vt, NULL)) {
+        return 1;
+    }
 
     last_state[0] = last_title[0] = last_artist[0] = last_album[0] = last_path[0] = last_art[0] = 0;
-    int ticks = 0;
+    uint64_t last_poll_ms = 0;
     for (;;) {
         if (!dbus_connection_read_write(conn, 50)) {
             break;
         }
         while (dbus_connection_dispatch(conn) == DBUS_DISPATCH_DATA_REMAINS) {}
-        ticks++;
-        if (ticks < 6) continue;
-        ticks = 0;
+        uint64_t now_ms = monotonic_ms();
+        if (last_poll_ms != 0 && now_ms >= last_poll_ms && (now_ms - last_poll_ms) < 300u) {
+            continue;
+        }
+        last_poll_ms = now_ms;
         char *raw = NULL;
-        const char *data = load_state(&raw);
+        if (ipc_call_dyn("state.get", "null", &raw) != 0 || !raw) {
+            continue;
+        }
+        const char *data = json_obj_find(raw, "data");
+        if (!data || *data != '{') {
+            free(raw);
+            continue;
+        }
         char state[64], title[512], artist[512], album[512], path[1024], art[1024];
         json_str_field(data, "state", state, sizeof(state));
         json_str_field(data, "title", title, sizeof(title));
@@ -808,7 +941,8 @@ int main(void) {
         json_str_field(data, "album", album, sizeof(album));
         json_str_field(data, "path", path, sizeof(path));
         json_str_field(data, "art", art, sizeof(art));
-        int volume = (int)(json_num_field(data, "volume") + 0.5);
+        double vol = clamp_double(json_num_field(data, "volume"), 0.0, 100.0);
+        int volume = (int)(vol + 0.5);
         int shuffle = json_bool_field(data, "shuffle");
         int repeat = json_bool_field(data, "repeat");
         if (strcmp(state, last_state) != 0 || strcmp(title, last_title) != 0 ||

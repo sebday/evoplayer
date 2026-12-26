@@ -188,12 +188,7 @@ test "Stream.drain clears buffer and disconnects on oversized unterminated line"
             big.push_bytes(chunk.view_of())
             continue
         }
-        let s = Stream {
-            fd: .Some(a),
-            buf: big,
-            viz_sub: false,
-            next_id: 1,
-        }
+        let s = stream_for_test(move a, move big)
         let (after, batch) = Stream.drain(move s)
         assert batch.disconnected
         assert !Stream.is_connected(after)

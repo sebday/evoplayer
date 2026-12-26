@@ -9,7 +9,7 @@ priv struct QueueState {
     q1: u8,
     q2: u8,
     index: u8,
-    phase: u8,       // 0 = stopped, 1 = playing, 2 = paused
+    phase: u8,        // 0 = stopped, 1 = playing, 2 = paused
     shuffle: bool,
     repeat: bool,
     shuf_packed: u16, // 4 bits per shuffle_ord slot, 0 when !shuffle || len == 0
@@ -52,17 +52,7 @@ priv fn q_get(s: QueueState, i: u8) -> u8 {
     if i == 0u8 { s.q0 } else if i == 1u8 { s.q1 } else { s.q2 }
 }
 
-priv fn q_set(s: QueueState, i: u8, v: u8) -> QueueState {
-    if i == 0u8 {
-        QueueState { q0: v, ..s }
-    } else if i == 1u8 {
-        QueueState { q1: v, ..s }
-    } else {
-        QueueState { q2: v, ..s }
-    }
-}
-
-priv fn pack_shuf(ord: Vec<i64>) -> u16 {
+priv fn pack_shuf(ord: [i64]) -> u16 {
     let out: u16 = 0u16
     for i in 0..ord.len() {
         if i >= 3u64 {
@@ -82,7 +72,7 @@ priv fn model_rebuild_shuf(s: QueueState) -> u16 {
     if !s.shuffle || s.len == 0u8 {
         return 0u16
     }
-    pack_shuf(shuffled_order(s.len.to_u64(), s.index.to_i64(), MODEL_SEED))
+    pack_shuf(shuffled_order(s.len.to_u64(), s.index.to_i64(), MODEL_SEED).view_of())
 }
 
 priv fn shuf_is_perm(packed: u16, len: u8) -> bool {
@@ -174,6 +164,8 @@ impl verify.Model<QueueState, QueueAct> for PlayerModel {
             out.push(QueueAct.Replace { count: 1u8, start: 0u8 })
             out.push(QueueAct.Replace { count: 2u8, start: 1u8 })
             out.push(QueueAct.Replace { count: 3u8, start: 1u8 })
+        } else {
+            out.push(QueueAct.Replace { count: 0u8, start: 0u8 })
         }
         out.push(QueueAct.Toggle)
         out.push(QueueAct.Stop)
@@ -196,7 +188,20 @@ impl verify.Model<QueueState, QueueAct> for PlayerModel {
     fn step(_m: Self, s: QueueState, a: QueueAct) -> Option<QueueState> {
         match a {
             QueueAct.Replace { count, start } => {
-                if count == 0u8 || count > 3u8 || start >= count {
+                if count == 0u8 {
+                    return .Some(QueueState {
+                        len: 0u8,
+                        q0: 0u8,
+                        q1: 0u8,
+                        q2: 0u8,
+                        index: 0u8,
+                        phase: 0u8,
+                        shuffle: s.shuffle,
+                        repeat: s.repeat,
+                        shuf_packed: 0u16,
+                    })
+                }
+                if count > 3u8 || start >= count {
                     return .None
                 }
                 let ns = QueueState {
@@ -389,13 +394,17 @@ priv struct PlayerSut {
 impl verify.Sut<QueueState, QueueAct> for PlayerSut {
     fn reset(mut sut: Self) {
         sut.p = Player.new()
-        sut.p.shuffle_seed = MODEL_SEED
+        sut.p.set_shuffle(false, MODEL_SEED)
     }
 
     fn apply(mut sut: Self, a: QueueAct) fails { verify.Refused } {
         match a {
             QueueAct.Replace { count, start } => {
-                if count == 0u8 || count > 3u8 || start >= count {
+                if count == 0u8 {
+                    sut.p.replace_queue([], "")
+                    return
+                }
+                if count > 3u8 || start >= count {
                     fail verify.Refused {}
                 }
                 let paths: Vec<str> = []
@@ -420,22 +429,23 @@ impl verify.Sut<QueueState, QueueAct> for PlayerSut {
     }
 
     fn observe(sut: Self) -> QueueState {
-        let len = sut.p.queue.len().to_u8()
-        let q0 = if len >= 1u8 { path_id(sut.p.queue[0]) } else { 0u8 }
-        let q1 = if len >= 2u8 { path_id(sut.p.queue[1]) } else { 0u8 }
-        let q2 = if len >= 3u8 { path_id(sut.p.queue[2]) } else { 0u8 }
-        let phase: u8 = if sut.p.path.len() == 0 || sut.p.halted {
-            0u8
-        } else if sut.p.paused {
-            2u8
-        } else {
-            1u8
+        let qv = sut.p.queue_view()
+        let len = qv.len().to_u8()
+        let q0 = if len >= 1u8 { path_id(qv[0]) } else { 0u8 }
+        let q1 = if len >= 2u8 { path_id(qv[1]) } else { 0u8 }
+        let q2 = if len >= 3u8 { path_id(qv[2]) } else { 0u8 }
+        let phase: u8 = match sut.p.transport() {
+            .Stopped => 0u8,
+            .Playing => 1u8,
+            .Paused => 2u8,
         }
+        let raw_idx = player_index(sut.p)
+        let pv = sut.p.path_view()
         // Also assert concrete path consistency inside observe by encoding sentinel on drift.
         let index: u8 = if len == 0u8 {
-            if sut.p.index == 0 && sut.p.path.len() == 0 { 0u8 } else { 255u8 }
-        } else if sut.p.index >= 0 && sut.p.index < len.to_i64() && sut.p.path == sut.p.queue[sut.p.index.to_u64()] {
-            sut.p.index.to_u8()
+            if raw_idx == 0 && pv.len() == 0 { 0u8 } else { 255u8 }
+        } else if raw_idx >= 0 && raw_idx < len.to_i64() && pv == qv[raw_idx.to_u64()] {
+            raw_idx.to_u8()
         } else {
             255u8
         }
@@ -446,9 +456,9 @@ impl verify.Sut<QueueState, QueueAct> for PlayerSut {
             q2: q2,
             index: index,
             phase: phase,
-            shuffle: sut.p.shuffle,
-            repeat: sut.p.repeat,
-            shuf_packed: pack_shuf(sut.p.shuffle_ord),
+            shuffle: player_is_shuffle(sut.p),
+            repeat: sut.p.is_repeat(),
+            shuf_packed: pack_shuf(player_shuffle_ord_view(sut.p)),
         }
     }
 }
@@ -491,18 +501,18 @@ test "property: shuffled_order is always a bijection starting at current" {
     }
 }
 
-test "property: volume set and delta sequences stay clamped in 0..100" {
+test "property: volume set and delta sequences stay clamped in 0..100 without overflow" {
     verify.property(.{ name: "volume_clamping", seed: 102u64, trials: 200u64 }) { mut t =>
         let p = Player.new()
-        let start = t.int_span(-500, 500)
+        let start = t.draw<i64>()
         p.set_volume(start)
-        let ok = p.volume >= 0 && p.volume <= 100
+        let ok = p.volume() >= 0 && p.volume() <= 100
         let steps = t.uint_span(1u64, 16u64)
         for _ in 0..steps {
             if !ok { break }
-            let delta = t.int_span(-200, 200)
+            let delta = t.draw<i64>()
             p.adjust_volume(delta)
-            if p.volume < 0 || p.volume > 100 {
+            if p.volume() < 0 || p.volume() > 100 {
                 ok = false
             }
         }
@@ -510,7 +520,7 @@ test "property: volume set and delta sequences stay clamped in 0..100" {
     }
 }
 
-test "property: move_index preserves track multiset and playing track identity" {
+test "property: move_index preserves track multiset, playing track identity, and never overflows" {
     verify.property(.{ name: "move_index_invariants", seed: 103u64, trials: 150u64 }) { mut t =>
         let n = t.uint_span(1u64, 10u64)
         let paths: Vec<str> = []
@@ -520,7 +530,9 @@ test "property: move_index preserves track multiset and playing track identity" 
         let start = t.uint_span(0u64, n - 1u64)
         let p = Player.new()
         p.replace_queue(move paths, "/t/$start.mp3")
-        let playing_path = p.path.clone()
+        let playing_path = p.path_view().to_owned()
+        // Exercise arbitrary i64 index/delta pairs for overflow safety.
+        let _ = p.move_index(t.draw<i64>(), t.draw<i64>())
         let steps = t.uint_span(1u64, 12u64)
         let ok = true
         for _ in 0..steps {
@@ -528,20 +540,23 @@ test "property: move_index preserves track multiset and playing track identity" 
             let from = t.uint_span(0u64, n - 1u64).to_i64()
             let to = t.uint_span(0u64, n - 1u64).to_i64()
             let _ = p.move_index(from, to - from)
-            if p.queue.len() != n || p.index < 0 || p.index >= n.to_i64() {
+            let qv = p.queue_view()
+            let idx = player_index(p)
+            if qv.len() != n || idx < 0 || idx >= n.to_i64() {
                 ok = false
-            } else if p.queue[p.index.to_u64()] != playing_path || p.path != playing_path {
+            } else if qv[idx.to_u64()] != playing_path || p.path_view() != playing_path {
                 ok = false
             }
         }
         if !ok {
             false
         } else {
+            let qv = p.queue_view()
             // Every original track appears exactly once.
             for i in 0..n {
                 let want = "/t/$i.mp3"
                 let count: u64 = 0
-                for item in p.queue {
+                for item in qv {
                     if item == want { count += 1 }
                 }
                 if count != 1u64 { break false }
@@ -573,4 +588,3 @@ test "property: format_time and quantize_duration stay well-formed" {
         q_ok && sec_ok
     }
 }
-

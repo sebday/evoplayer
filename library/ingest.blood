@@ -1,0 +1,789 @@
+namespace library
+
+/// Incoming audio files waiting for a genre folder.
+pub fn incoming_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        if entry.kind is .File && is_audio_name(entry.name) {
+            out.push(std.path.join(dir, entry.name))
+        }
+    }
+    out
+}
+
+priv struct IncomingDirs {
+    incoming_dir: str,
+    music_root: str,
+    music_config: str,
+    cache_dir: str,
+}
+
+priv fn incoming_preview(path: str, dirs: IncomingDirs) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let media = probe_media(path)
+    let tags = media.tags
+    let title = json_tag(tags, "title")
+    let shown = if title.trim().len() > 0 { title.trim() } else { basename(path) }
+    let overlay = overlay_genre(dirs.incoming_dir, path)
+    let tag_genre = json_tag(tags, "genre")
+    let folder = if overlay.len() > 0 { overlay.clone() } else { folder_for_genre_tag(dirs.music_root, dirs.music_config, tag_genre) }
+    let genre = if tag_genre.trim().len() > 0 { tag_genre.trim() } else { overlay.clone() }
+    let duration = media.duration
+    let item = std.json.object()
+    item.push("path", std.json.Value.Str(path.clone()))
+    item.push("title", std.json.Value.Str(shown))
+    item.push("artist", std.json.Value.Str(json_tag(tags, "artist")))
+    item.push("album", std.json.Value.Str(json_tag(tags, "album")))
+    item.push("folder", std.json.Value.Str(folder.clone()))
+    item.push("genre", std.json.Value.Str(genre))
+    item.push("year", std.json.Value.Str(json_tag(tags, "year")))
+    item.push("duration", std.json.Value.from_f64(duration))
+    item.push("duration_label", std.json.Value.Str(format_time(duration)))
+    item.push("needs_folder", std.json.Value.Bool(folder.len() == 0))
+    item.push("needs_genre", std.json.Value.Bool(folder.len() == 0))
+    let art = resolve_art(Paths { cache_dir: dirs.cache_dir.clone(), music_root: dirs.music_root.clone() }, path, "")
+    if art.len() > 0 {
+        item.push("art", std.json.Value.Str(art))
+    }
+    item.finish()
+}
+
+pub fn incoming_json(entries: Vec<str>, folders: Vec<str>, paths: Paths) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let dirs = IncomingDirs {
+        incoming_dir: paths.incoming_dir.clone(),
+        music_root: paths.music_root.clone(),
+        music_config: paths.music_config.clone(),
+        cache_dir: paths.cache_dir.clone(),
+    }
+    let parsed = if entries.len() == 0 {
+        std.json.Value.Null
+    } else {
+        let items: Vec<std.json.Value> = Vec.with_capacity(entries.len())
+        for p in entries {
+            items.push(incoming_preview(p, dirs))
+        }
+        std.json.Value.List { items: items.items }
+    }
+    let folder_json = strs_json(folders)
+    let o = std.json.object()
+    o.push("files", parsed)
+    o.push("folders", folder_json)
+    o.push("genres", folder_json)
+    o.finish()
+}
+
+priv fn overlay_genre(incoming_dir: str, path: str) -> str needs { std.sys.Fs } {
+    let overlay = load_json_file(std.path.join(incoming_dir, "tags.json"))
+    json_tag(overlay, basename(path))
+}
+
+/// Records the incoming overlay genre for one file in `.evoplayer/incoming`.
+pub fn set_incoming_genre(paths: Paths, path: str, genre: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Missing } {
+    if !under_dir(path, paths.incoming_dir) || !(std.sys.Fs.exists(path) ?? false) {
+        fail Missing { path: path.clone() }
+    }
+    let folder = folder_for_genre_tag(paths.music_root, paths.music_config, genre)
+    if folder.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unknown library folder: $genre")
+    }
+    std.sys.Fs.make_dir_all(paths.incoming_dir)?
+    let overlay_path = std.path.join(paths.incoming_dir, "tags.json")
+    let current = load_json_file(overlay_path)
+    let base = basename(path)
+    let o = std.json.object()
+    match current {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] != base {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    o.push(base, std.json.Value.Str(folder.clone()))
+    write_atomic_text(overlay_path, o.finish().encode())?
+    let probed = probe_tags(path)
+    let existing = json_tag(probed, "genre")
+    let embed = if existing.trim().len() > 0 && folder_for_genre_tag(paths.music_root, paths.music_config, existing) == folder {
+        ""
+    } else {
+        folder.clone()
+    }
+    let ext = std.text.lower(file_ext(path))
+    if embed.len() > 0 && (ext == ".mp3" || ext == ".mp2") {
+        let _ = try {
+            write_file_tags(path, TrackTags {
+                title: json_tag(probed, "title"),
+                artist: json_tag(probed, "artist"),
+                album: json_tag(probed, "album"),
+                year: json_tag(probed, "year"),
+                genre: embed,
+                label: json_tag(probed, "label"),
+            })?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    let item = std.json.object()
+    item.push("path", std.json.Value.Str(path.clone()))
+    item.push("genre", std.json.Value.Str(folder))
+    item.push("title", std.json.Value.Str(base))
+    item.finish()
+}
+
+priv fn clear_incoming_overlay(incoming_dir: str, bases: Vec<str>) needs { std.sys.Fs } {
+    if bases.len() == 0 {
+        return
+    }
+    let drop_set: Set<str> = Set.new()
+    for base in bases {
+        let _ = drop_set.insert(base.clone())
+    }
+    let overlay_path = std.path.join(incoming_dir, "tags.json")
+    let current = load_json_file(overlay_path)
+    let o = std.json.object()
+    let changed = false
+    match current {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if drop_set.contains(keys[i]) {
+                    changed = true
+                } else {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => return,
+    }
+    if changed {
+        let _ = try {
+            write_atomic_text(overlay_path, o.finish().encode())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+}
+
+priv struct ImportName {
+    artist: str,
+    title: str,
+    path: str,
+    ext: str,
+}
+
+priv fn import_basename(spec: ImportName) -> str {
+    let artist_slug = slugify(spec.artist)
+    let title_slug = slugify(spec.title)
+    if artist_slug.len() > 0 && title_slug.len() > 0 {
+        if title_slug == artist_slug {
+            title_slug = ""
+        } else {
+            let prefix = "${artist_slug}_"
+            if title_slug.starts_with(prefix) {
+                title_slug = title_slug[prefix.len()..title_slug.len()].clone()
+            }
+        }
+    }
+    let stem = if artist_slug.len() > 0 && title_slug.len() > 0 {
+        "${artist_slug}-${title_slug}"
+    } else if title_slug.len() > 0 {
+        title_slug
+    } else if artist_slug.len() > 0 {
+        artist_slug
+    } else {
+        slugify(stem_of(spec.path))
+    }
+    let ext = if spec.ext.len() > 0 { spec.ext.clone() } else { "mp3" }
+    "${stem}.${ext}"
+}
+
+priv fn find_imported_with(mut db: bsqlite.Database, artist: str, title: str) -> str needs { std.sys.Fs } {
+    if artist.trim().len() == 0 && title.trim().len() == 0 {
+        return ""
+    }
+    let base = import_basename(ImportName { artist: artist.clone(), title: title.clone(), path: "", ext: "mp3" })
+    if base.len() > 0 && base != ".mp3" {
+        let suffix = "/${base}"
+        let rows = (try query_paths_with(
+            mut db,
+            "SELECT path FROM tracks WHERE substr(path, -length(?)) = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(suffix), bsqlite.OwnedVal.text(suffix)],
+        )).ok() ?? []
+        if rows.len() > 0 {
+            return rows[0].clone()
+        }
+    }
+    let rows = (try query_paths_with(
+        mut db,
+        "SELECT path FROM tracks WHERE lower(artist) = lower(?) AND lower(title) = lower(?) LIMIT 1",
+        [bsqlite.OwnedVal.text(artist.trim()), bsqlite.OwnedVal.text(title.trim())],
+    )).ok() ?? []
+    if rows.len() == 0 { "" } else { rows[0].clone() }
+}
+
+/// Library path for an artist and title already filed in SQLite.
+pub fn find_imported(db_path: str, artist: str, title: str) -> str needs { std.sys.Fs } {
+    if artist.trim().len() == 0 && title.trim().len() == 0 {
+        return ""
+    }
+    let .Some(db) = open_db_opt(db_path) else { return "" }
+    defer bsqlite.Database.close(move db)
+    find_imported_with(mut db, artist, title)
+}
+
+priv fn library_bucket(root: str, genre: str, name: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(root, genre)
+    let entries = std.sys.Fs.list(dir) ?? []
+    let want = std.text.lower(name)
+    for entry in entries {
+        if entry.kind is .Dir && std.text.lower(entry.name) == want {
+            return std.path.join(dir, entry.name)
+        }
+    }
+    std.path.join(dir, capitalize_first(name))
+}
+
+priv fn mix_year(year_tag: str, path: str, base: str) -> str needs { std.sys.Clock } {
+    let year = year_tag.trim()
+    if ascii_4_digits_at(year, 0) {
+        return year[0..4].clone()
+    }
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let now_year = if ascii_4_digits_at(stamp, 0) { stamp[0..4].clone() } else { "2026" }
+    let max_n = (try {
+        std.num.parse_i64(now_year)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 2026,
+    }) + 1
+    let max_year = ""
+    std.text.push_i64(mut max_year, max_n)
+    let from_path = year_token(stem_of(path), max_year)
+    if from_path.len() > 0 {
+        return from_path
+    }
+    let from_base = year_token(stem_of(base), max_year)
+    if from_base.len() > 0 {
+        return from_base
+    }
+    "unknown"
+}
+
+priv fn archive_import_id(state_dir: str, raw: str) needs { std.sys.Fs } {
+    if state_dir.len() == 0 {
+        return
+    }
+    let id = try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0,
+    }
+    if id == 0 {
+        return
+    }
+    let path = std.path.join(state_dir, "sync-archive.txt")
+    let key = "sc:"
+    std.text.push_i64(mut key, id)
+    let prev = std.sys.Fs.read_text(path) ?? ""
+    for line in prev.lines() {
+        if line.trim() == key {
+            return
+        }
+    }
+    let next = prev.clone()
+    if next.len() > 0 && !next.ends_with("\n") {
+        next.push("\n")
+    }
+    next.push(key)
+    next.push("\n")
+    let _ = try {
+        write_atomic_text(path, next)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn move_cache_file(from: str, to: str) -> str needs { std.sys.Fs } {
+    if from.len() == 0 || to.len() == 0 || from == to || !file_ready(from) {
+        return ""
+    }
+    let parent = parent_dir(to)
+    if parent.len() > 0 {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    let moved = try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if moved { to.clone() } else { "" }
+}
+
+priv struct SidecarMove {
+    cache_dir: str,
+    music_root: str,
+    from: str,
+    to: str,
+}
+
+priv fn move_import_sidecars(m: SidecarMove) needs { std.sys.Fs } {
+    if m.cache_dir.len() == 0 {
+        return
+    }
+    let _ = move_cache_file(art_track_path(m.cache_dir, m.music_root, m.from), art_track_path(m.cache_dir, m.music_root, m.to))
+    let from_wave = waveform_candidate(m.cache_dir, cache_key(m.music_root, m.from))
+    if from_wave.len() > 0 {
+        let dest_wave = std.path.join(std.path.join(m.cache_dir, "waveforms"), "${cache_key(m.music_root, m.to)}.json")
+        let _ = move_cache_file(from_wave, dest_wave)
+    }
+}
+
+/// Files incoming tracks and records SoundCloud ids in the sync archive.
+pub fn import_incoming_state(paths: Paths) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
+    let parent = parent_dir(paths.db)
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let db = open_rw(paths.db)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema_with(mut db)?
+    std.sys.Fs.make_dir_all(paths.incoming_dir)?
+    let files = incoming_files(paths.incoming_dir)
+    let count: i64 = 0
+    let cache_dir = cache_dir_of(paths.db)
+    let imported: Vec<str> = []
+    let pending: Vec<(CachedTrackRow, str)> = []
+    let batch_known: Map<str, str> = Map.new()
+    for file in files {
+        let src = file.clone()
+        if !file_ready(src) {
+            continue
+        }
+        let media = probe_media(src)
+        let tags = media.tags
+        let overlay = overlay_genre(paths.incoming_dir, src)
+        let folder = if overlay.len() > 0 { overlay } else { folder_for_genre_tag(paths.music_root, paths.music_config, json_tag(tags, "genre")) }
+        if folder.len() == 0 {
+            continue
+        }
+        let duration = media.duration
+        let ext = file_ext(src)
+        let ext_name = if ext.len() > 1 { ext[1..ext.len()].clone() } else { "mp3" }
+        let comment = std.text.lower(json_tag(tags, "comment"))
+        let stem = std.text.lower(src)
+        let youtube = comment.contains("source:youtube") || stem.contains("youtube")
+        let bucket = if duration >= 1500.0 { "mixes" } else if youtube { "youtube" } else { "soundcloud" }
+        let dest_dir0 = library_bucket(paths.music_root, folder, bucket)
+        let year = json_tag(tags, "year")
+        let artist_tag = json_tag(tags, "artist")
+        let title_tag = json_tag(tags, "title")
+        let dest_name = import_basename(ImportName {
+            artist: artist_tag.clone(),
+            title: title_tag.clone(),
+            path: src.clone(),
+            ext: ext_name,
+        })
+        let dest_dir = if bucket == "mixes" || bucket == "youtube" {
+            std.path.join(dest_dir0, mix_year(year, src, dest_name))
+        } else {
+            dest_dir0
+        }
+        std.sys.Fs.make_dir_all(dest_dir)?
+        let dest = std.path.join(dest_dir, dest_name)
+        let title_key = owned_title_key(artist_tag, title_tag)
+        let known_batch = if title_key.len() > 0 {
+            match batch_known.get_view(title_key) {
+                .Some(p) => p.to_owned(),
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let known = if known_batch.len() > 0 { known_batch } else { find_imported_with(mut db, artist_tag, title_tag) }
+        if known.len() > 0 && known != src {
+            std.sys.Fs.remove(src)?
+            let _ = move_like(paths.likes_file, src, known)?
+            imported.push(basename(src))
+            archive_import_id(paths.state_dir, json_tag(tags, "soundcloud_id"))
+            continue
+        }
+        if file_ready(dest) {
+            std.sys.Fs.remove(src)?
+            let _ = move_like(paths.likes_file, src, dest)?
+            imported.push(basename(src))
+            archive_import_id(paths.state_dir, json_tag(tags, "soundcloud_id"))
+            continue
+        }
+        std.sys.Fs.rename(src, dest)?
+        let liked = move_like(paths.likes_file, src, dest)?
+        move_import_sidecars(SidecarMove {
+            cache_dir: cache_dir.clone(),
+            music_root: paths.music_root.clone(),
+            from: src.clone(),
+            to: dest.clone(),
+        })
+        let (art, linked) = ensure_art_extract(cache_dir, paths.music_root, dest)
+        if art.len() > 0 {
+            let _ = ensure_thumb(cache_dir, art)
+        }
+        let art_for_db = if linked { art } else { "" }
+        if title_key.len() > 0 {
+            batch_known.insert(title_key, dest.clone())
+        }
+        pending.push((
+            CachedTrackRow {
+                path: dest.clone(),
+                genre: folder,
+                title: if title_tag.len() > 0 { title_tag } else { title_fallback(dest, "") },
+                artist: artist_tag,
+                album: json_tag(tags, "album"),
+                year: year,
+                label: json_tag(tags, "label"),
+                duration: duration,
+                liked: liked,
+            },
+            art_for_db,
+        ))
+        imported.push(basename(src))
+        archive_import_id(paths.state_dir, json_tag(tags, "soundcloud_id"))
+        count += 1
+    }
+    if pending.len() > 0 {
+        db.transaction_immediate({ mut tx =>
+            for item in move pending {
+                let dest_path = item.0.path.clone()
+                upsert_cached_with(mut tx, item.0)?
+                if item.1.len() > 0 {
+                    remember_art_with(mut tx, dest_path, item.1)
+                }
+            }
+            rebuild_fts_tx(mut tx)?
+        })?
+    }
+    clear_incoming_overlay(paths.incoming_dir, imported)
+    count
+}
+
+priv struct SortMoveRow {
+    from: str,
+    dest: str,
+    row_genre: str,
+    dest_parent: str,
+    dest_art: str,
+    dest_wave: str,
+    dest_mtime: i64,
+    dest_size: i64,
+}
+
+priv fn sort_folder_move_db(mut db: bsqlite.Database, mv: SortMoveRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        delete_fts_track_with(mut tx, mv.from)
+        let _ = tx.exec_params(
+            "UPDATE tracks SET path=?, genre=?, parent_dir=?, art=?, waveform=?, mtime=?, size=? WHERE path=?",
+            [
+                bsqlite.OwnedVal.text(mv.dest),
+                bsqlite.OwnedVal.text(mv.row_genre),
+                bsqlite.OwnedVal.text(mv.dest_parent),
+                bsqlite.OwnedVal.text(mv.dest_art),
+                bsqlite.OwnedVal.text(mv.dest_wave),
+                bsqlite.OwnedVal.Int(mv.dest_mtime),
+                bsqlite.OwnedVal.Int(mv.dest_size),
+                bsqlite.OwnedVal.text(mv.from),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "UPDATE track_tags SET path=? WHERE path=?",
+            [bsqlite.OwnedVal.text(mv.dest), bsqlite.OwnedVal.text(mv.from)],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM waveforms WHERE path=?",
+            [bsqlite.OwnedVal.text(mv.dest)],
+        )?
+        let _ = tx.exec_params(
+            "UPDATE waveforms SET path=? WHERE path=?",
+            [bsqlite.OwnedVal.text(mv.dest), bsqlite.OwnedVal.text(mv.from)],
+        )?
+        sync_fts_track_with(mut tx, mv.dest)
+    })?
+}
+
+priv fn sort_folder_move_db_opt(move db_opt: Option<bsqlite.Database>, mv: SortMoveRow) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    match move db_opt {
+        .Some(db) => {
+            let _ = (try sort_folder_move_db(mut db, mv)).is_ok()
+            .Some(db)
+        },
+        .None => .None,
+    }
+}
+
+/// Moves tracks in a folder onto canonical library names.
+pub fn sort_folder(paths: Paths, rel: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let trimmed = rel.trim()
+    let dir = if trimmed.len() == 0 { clean_path(paths.music_root) } else { clean_path(std.path.join(paths.music_root, trimmed)) }
+    if trimmed.len() > 0 && !under_dir(dir, paths.music_root) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "outside library: $trimmed")
+    }
+    let st = try {
+        Option.Some(std.sys.Fs.stat(dir)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => {
+            if !(info.kind is .Dir) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "not a folder: $trimmed")
+            }
+        },
+        .None => fail std.sys.io(std.sys.IoKind.NotFound, dir),
+    }
+    let files = walk_audio(dir, [])
+    let moved: i64 = 0
+    let failed: i64 = 0
+    let move_rows: Vec<std.json.Value> = []
+    let db_opt: Option<bsqlite.Database> = if files.len() > 0 { open_rw_opt(paths.db) } else { .None }
+    for file in files {
+        let path = file.clone()
+        let genre = genre_from_path(paths.music_root, path)
+        if genre.len() == 0 || !is_dir(std.path.join(paths.music_root, genre)) {
+            failed += 1
+            continue
+        }
+        let media = probe_media(path)
+        let tags = media.tags
+        let duration = media.duration
+        let ext = file_ext(path)
+        let ext_name = if ext.len() > 1 { ext[1..ext.len()].clone() } else { "mp3" }
+        let comment = std.text.lower(json_tag(tags, "comment"))
+        let stem = std.text.lower(path)
+        let youtube = comment.contains("source:youtube") || stem.contains("youtube")
+        let bucket = if duration >= 1500.0 { "mixes" } else if youtube { "youtube" } else { "soundcloud" }
+        let dest_dir0 = library_bucket(paths.music_root, genre, bucket)
+        let year = json_tag(tags, "year")
+        let dest_name = import_basename(ImportName {
+            artist: json_tag(tags, "artist"),
+            title: json_tag(tags, "title"),
+            path: path.clone(),
+            ext: ext_name,
+        })
+        let dest_dir = if bucket == "mixes" || bucket == "youtube" {
+            std.path.join(dest_dir0, mix_year(year, path, dest_name))
+        } else {
+            dest_dir0
+        }
+        let dest = std.path.join(dest_dir, dest_name)
+        if dest == path {
+            continue
+        }
+        if file_ready(dest) {
+            failed += 1
+            continue
+        }
+        let ok = try {
+            std.sys.Fs.make_dir_all(dest_dir)?
+            std.sys.Fs.rename(path, dest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !ok {
+            failed += 1
+            continue
+        }
+        move_import_sidecars(SidecarMove {
+            cache_dir: paths.cache_dir.clone(),
+            music_root: paths.music_root.clone(),
+            from: path.clone(),
+            to: dest.clone(),
+        })
+        let likes_file = if paths.state_dir.len() > 0 { std.path.join(paths.state_dir, "likes.json") } else { "" }
+        if likes_file.len() > 0 {
+            let _ = try {
+                let _ = move_like(likes_file, path, dest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let tagged_genre = json_tag(tags, "genre")
+        let row_genre = if tagged_genre.len() > 0 { tagged_genre } else { genre.clone() }
+        let dest_parent = parent_dir(dest)
+        let (dest_mtime, dest_size) = file_stat(dest)
+        let dest_art = resolve_art(paths, dest, "")
+        let dest_wave = resolve_waveform(paths, dest, "")
+        db_opt = sort_folder_move_db_opt(move db_opt, SortMoveRow {
+            from: path.clone(),
+            dest: dest.clone(),
+            row_genre: row_genre,
+            dest_parent: dest_parent,
+            dest_art: dest_art,
+            dest_wave: dest_wave,
+            dest_mtime: dest_mtime,
+            dest_size: dest_size,
+        })
+        let row = std.json.object()
+        row.push("from", std.json.Value.Str(path.clone()))
+        row.push("to", std.json.Value.Str(dest.clone()))
+        row.push("folder", std.json.Value.Str(genre))
+        move_rows.push(row.finish())
+        let now_rfc = std.time.format_rfc3339(std.sys.Clock.wall())
+        let move_id = "sort-"
+        std.text.push_i64(mut move_id, std.sys.Clock.wall().ns)
+        move_id.push("-")
+        std.text.push_i64(mut move_id, moved)
+        let log = std.json.object()
+        log.push("id", std.json.Value.Str(move_id))
+        log.push("at", std.json.Value.Str(now_rfc))
+        log.push("op", std.json.Value.Str("sort"))
+        log.push("from", std.json.Value.Str(path))
+        log.push("to", std.json.Value.Str(dest))
+        let _ = try {
+            append_jsonl(std.path.join(paths.state_dir, "placement.jsonl"), log.finish().encode())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        moved += 1
+    }
+    close_db_opt(move db_opt)
+    let o = std.json.object()
+    o.push("folder", std.json.Value.Str(trimmed))
+    o.push("moved", std.json.Value.from_i64(moved))
+    o.push("failed", std.json.Value.from_i64(failed))
+    o.push("moves", std.json.Value.List { items: move_rows.items })
+    o.finish()
+}
+
+priv fn is_release_folder(name: str) -> bool {
+    if name.starts_with("medi-") || name.starts_with("whitelabel-") || name == "dubstep_collection_9" {
+        return true
+    }
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch >= 'a' && ch <= 'z' {
+            continue
+        }
+        break i > 0 && ch >= '0' && ch <= '9'
+    } else {
+        false
+    }
+}
+
+priv fn release_label(name: str) -> str {
+    if name.starts_with("medi-") {
+        return "medi"
+    }
+    if name.starts_with("whitelabel-") {
+        return "whitelabel"
+    }
+    if name == "dubstep_collection_9" {
+        return "_misc"
+    }
+    let b: [u8] = name
+    let end: u64 = 0
+    while end < b.len() && b[end] >= 'a' && b[end] <= 'z' {
+        end += 1
+    }
+    name[0..end].clone()
+}
+
+/// Groups vinyl release folders by label. Dry-run unless `execute`.
+priv fn vinyl_by_label(root: str, execute: bool) -> (str, i64) needs { std.sys.Fs } {
+    let dir = root.trim()
+    if dir.len() == 0 {
+        return ("error: root directory required\n", 1)
+    }
+    let st = try {
+        Option.Some(std.sys.Fs.stat(dir)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => {
+            if !(info.kind is .Dir) {
+                return ("error: not a directory: ${dir}\n", 1)
+            }
+        },
+        .None => return ("error: not a directory: ${dir}\n", 1),
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let moves: Vec<(str, str, str)> = []
+    let skipped: Vec<str> = []
+    let unmapped: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) || !is_release_folder(entry.name) {
+            continue
+        }
+        let label = release_label(entry.name)
+        if label.len() == 0 {
+            unmapped.push(entry.name.clone())
+            continue
+        }
+        let src = std.path.join(dir, entry.name)
+        let dest = std.path.join(std.path.join(dir, label), entry.name)
+        if std.sys.Fs.exists(dest) ?? false {
+            skipped.push("${entry.name} -> ${label}/ (destination exists)")
+            continue
+        }
+        moves.push((src, dest, label))
+    }
+    if unmapped.len() > 0 {
+        let err = "error: could not determine label for:\n"
+        for name in unmapped {
+            err.push("  ")
+            err.push(name)
+            err.push("\n")
+        }
+        return (err, 1)
+    }
+    if execute {
+        for mv in moves {
+            let label_dir = parent_dir(mv.1)
+            if label_dir.len() > 0 {
+                let _ = try {
+                    std.sys.Fs.make_dir_all(label_dir)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+            }
+            let moved = try {
+                std.sys.Fs.rename(mv.0, mv.1)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !moved {
+                return ("error: move failed\n", 1)
+            }
+        }
+    }
+    let out = "root: ${dir}\nmode: "
+    out.push(if execute { "execute" } else { "dry-run" })
+    out.push("\nreleases to move: ")
+    std.text.push_u64(mut out, moves.len())
+    out.push("\nskipped: ")
+    std.text.push_u64(mut out, skipped.len())
+    out.push("\n")
+    for mv in moves {
+        out.push("  ")
+        out.push(basename(mv.0))
+        out.push(" -> ")
+        out.push(mv.2)
+        out.push("/\n")
+    }
+    if !execute {
+        out.push("dry-run complete; re-run with --execute to apply\n")
+    }
+    (out, 0)
+}

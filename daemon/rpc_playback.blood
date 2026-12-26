@@ -1,0 +1,533 @@
+namespace daemon
+
+priv const EQ_SAVE_DEBOUNCE_NS: u64 = 400000000u64
+
+priv struct EqState {
+    state: config.Eq,
+    filter_cache: str,
+    loaded: bool,
+    dirty: bool,
+    due_ns: u64,
+}
+
+priv fn default_eq() -> config.Eq {
+    config.Eq {
+        enabled: true,
+        preamp: 0.0,
+        gains: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+priv fn eq_state_new() -> EqState {
+    EqState {
+        state: default_eq(),
+        filter_cache: "",
+        loaded: false,
+        dirty: false,
+        due_ns: 0u64,
+    }
+}
+
+priv fn ensure_eq_loaded(mut s: Server) needs { std.sys.Fs } {
+    if !s.eq.loaded {
+        s.eq.state = config.load_eq(s.music_config)
+        s.eq.filter_cache = config.eq_filter(s.eq.state)
+        s.eq.loaded = true
+    }
+}
+
+priv fn flush_eq(mut s: Server, force: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.eq.dirty {
+        return
+    }
+    if !force && std.sys.Clock.now() < s.eq.due_ns {
+        return
+    }
+    let saved = try {
+        config.save_eq(s.music_config, s.eq.state)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if saved {
+        s.eq.dirty = false
+        s.eq.due_ns = 0u64
+    } else if !force {
+        s.eq.due_ns = std.sys.Clock.now() + EQ_SAVE_DEBOUNCE_NS
+    }
+}
+
+priv struct FollowState {
+    paths: Vec<str>,
+    idx: i64,
+    wait: i64,
+    continued: bool,
+    spawned_ids: Set<i64>,
+}
+
+priv fn follow_state_new() -> FollowState {
+    FollowState {
+        paths: [],
+        idx: -1,
+        wait: -1,
+        continued: false,
+        spawned_ids: Set.new(),
+    }
+}
+
+priv fn follow_id(path: str) -> i64 {
+    let parts = path.split("/")
+    let base = if parts.len() == 0u64 { path.clone() } else { parts[parts.len() - 1u64].clone() }
+    let stem = if base.ends_with(".mp3") { base[0..base.len() - 4u64].clone() } else { base }
+    try {
+        std.num.parse_i64(stem)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+priv fn spawn_follow_preview(bin: str, id: i64) needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "_job")
+    std.sys.arg(mut cmd, "discover-preview")
+    let id_text = ""
+    std.text.push_i64(mut id_text, id)
+    std.sys.arg(mut cmd, id_text)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match move spawned {
+        .Some(held) => {
+            match std.sys.IoChild.detach(move held) {
+                .Ok { value: _ } => {},
+                .Err { error } => {
+                    let std.sys.IoDetachError { child, error: _ } = move error
+                    std.sys.IoChild.abort(move child)
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn spawn_follow_preview_once(mut f: FollowState, bin: str, id: i64) needs { std.sys.Process } {
+    if id == 0 {
+        return
+    }
+    if !f.spawned_ids.insert(id) {
+        return
+    }
+    spawn_follow_preview(bin, id)
+}
+
+priv fn prefetch_follow(mut f: FollowState, bin: str, paths: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let spawned: u64 = 0u64
+    for path in paths {
+        if spawned >= 2u64 {
+            break
+        }
+        if !library.file_ready(path) {
+            let id = follow_id(path)
+            if id != 0 && f.spawned_ids.insert(id) {
+                spawn_follow_preview(bin, id)
+                spawned += 1u64
+            }
+        }
+    }
+}
+
+priv fn drop_follow_at(mut f: FollowState, index: i64) {
+    if index < 0 || index.to_u64() >= f.paths.len() {
+        return
+    }
+    let _ = try {
+        let _ = f.paths.remove(index.to_u64())?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+}
+
+priv fn play_follow(mut s: Server, index: i64) needs { std.sys.Fs, std.sys.Process } {
+    if index < 0 || index.to_u64() >= s.follow.paths.len() {
+        s.follow.idx = -1
+        s.follow.wait = -1
+        s.player.stop()
+        return
+    }
+    let path = s.follow.paths[index.to_u64()].clone()
+    if !library.file_ready(path) {
+        s.follow.idx = index
+        s.follow.wait = index
+        s.player.pause()
+        let id = follow_id(path)
+        spawn_follow_preview_once(mut s.follow, s.blood_bin, id)
+        return
+    }
+    drop_follow_at(mut s.follow, index)
+    if !s.player.play_path(path) {
+        s.player.append([path.clone()])
+        let _ = s.player.play_path(path)
+    }
+    s.follow.idx = -1
+    s.follow.wait = -1
+    s.follow.continued = true
+}
+
+priv fn advance_follow(mut s: Server) needs { std.sys.Fs, std.sys.Process } {
+    if s.player.is_repeat() {
+        return
+    }
+    if s.follow.idx >= 0 {
+        if s.follow.idx + 1 < s.follow.paths.len().to_i64() {
+            play_follow(mut s, s.follow.idx + 1)
+        } else {
+            s.follow.idx = -1
+            s.follow.wait = -1
+            s.player.stop()
+        }
+        return
+    }
+    if s.player.at_queue_end() && s.follow.paths.len() > 0u64 {
+        play_follow(mut s, 0)
+        return
+    }
+    if s.player.at_queue_end() && s.follow.continued {
+        s.player.stop()
+        return
+    }
+    s.player.next()
+}
+
+priv fn skip_follow(mut s: Server, dir: i64) needs { std.sys.Fs, std.sys.Process } {
+    if dir < 0 && s.player.position() > 3.0 {
+        s.player.prev()
+        return
+    }
+    if dir > 0 {
+        if s.follow.idx >= 0 {
+            if s.follow.idx + 1 < s.follow.paths.len().to_i64() {
+                play_follow(mut s, s.follow.idx + 1)
+            } else {
+                s.follow.idx = -1
+                s.follow.wait = -1
+                s.player.stop()
+            }
+            return
+        }
+        if s.player.at_queue_end() && s.follow.paths.len() > 0u64 {
+            play_follow(mut s, 0)
+            return
+        }
+        if s.player.at_queue_end() && s.follow.continued {
+            s.player.stop()
+            return
+        }
+        s.player.next()
+        return
+    }
+    if s.follow.idx > 0 {
+        play_follow(mut s, s.follow.idx - 1)
+        return
+    }
+    if s.follow.idx == 0 {
+        s.follow.idx = -1
+        s.follow.wait = -1
+        s.player.seek(0.0)
+        return
+    }
+    s.player.prev()
+}
+
+priv fn continue_follow(mut s: Server) needs { std.sys.Fs, std.sys.Process } {
+    if s.follow.wait < 0 || s.follow.wait.to_u64() >= s.follow.paths.len() {
+        return
+    }
+    let path = s.follow.paths[s.follow.wait.to_u64()].clone()
+    if library.file_ready(path) {
+        play_follow(mut s, s.follow.wait)
+    }
+}
+
+priv fn queue_json(rev: u64, extra_key: str, extra: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("queue_revision", std.json.Value.from_u64(rev))
+    if extra_key.len() > 0u64 {
+        o.push(extra_key, extra)
+    }
+    o.finish()
+}
+
+priv fn handle_playback(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if method == "playback.toggle" {
+        if s.player.path_view().len() == 0u64 {
+            restore_player(mut s)
+        }
+        s.player.toggle()
+        server_enrich(mut s)
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.next" {
+        skip_follow(mut s, 1)
+        server_enrich(mut s)
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.prev" {
+        skip_follow(mut s, -1)
+        server_enrich(mut s)
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.stop" {
+        s.player.stop()
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.seek" {
+        s.player.seek(param_f64(params, "seconds", 0.0))
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.volume.set" {
+        s.player.set_volume(param_i64(params, "volume", s.player.volume()))
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.volume.delta" {
+        s.player.adjust_volume(param_i64(params, "delta", 0))
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.shuffle.set" {
+        s.player.set_shuffle(param_bool(params, "on", false), std.sys.Clock.now())
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.repeat.set" {
+        s.player.set_repeat(param_bool(params, "on", false))
+        return ipc.Outcome.ok_null()
+    }
+    if method == "playback.follow.set" {
+        let ids: Vec<i64> = []
+        match params.get_view("ids") {
+            .Some(list) => {
+                if list.is_array() {
+                    for i in 0..list.len() {
+                        if list.at_view(i) is .Some(item) {
+                            let id = item.as_i64() ?? 0
+                            if id != 0 {
+                                ids.push(id)
+                            }
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        let cache = server_cache_dir(s)
+        let paths: Vec<str> = Vec.with_capacity(ids.len())
+        for id in ids {
+            paths.push(remote.sc_preview_path(cache, id))
+        }
+        let n = ids.len()
+        s.follow.paths = paths.clone()
+        s.follow.idx = -1
+        s.follow.wait = -1
+        s.follow.continued = false
+        s.follow.spawned_ids.clear()
+        prefetch_follow(mut s.follow, s.blood_bin, paths)
+        let o = std.json.object()
+        o.push("tracks", std.json.Value.from_i64(n.to_i64()))
+        return ipc.Outcome.ok(o.finish())
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_queue(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs } {
+    if method == "queue.replace" {
+        let paths = param_paths(params)
+        let start = param_str(params, "start_path")
+        let n = paths.len()
+        s.player.replace_queue(move paths, start)
+        server_enrich(mut s)
+        return ipc.Outcome.ok(queue_json(s.player.queue_revision(), "paths", std.json.Value.from_u64(n)))
+    }
+    if method == "queue.play" {
+        let path = param_str(params, "path")
+        if !s.player.play_path(path) {
+            return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "path is not in the queue")
+        }
+        server_enrich(mut s)
+        return ipc.Outcome.ok(queue_json(s.player.queue_revision(), "", std.json.Value.Null))
+    }
+    if method == "queue.append" {
+        let unique = param_bool(params, "unique", false)
+        if unique {
+            let _ = s.player.append_unique(move param_paths(params))
+        } else {
+            s.player.append(move param_paths(params))
+        }
+        return ipc.Outcome.ok(queue_json(s.player.queue_revision(), "", std.json.Value.Null))
+    }
+    if method == "queue.move" {
+        let index = param_i64(params, "index", -1)
+        let delta = param_i64(params, "delta", 0)
+        if !s.player.move_index(index, delta) {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "queue move out of range")
+        }
+        return ipc.Outcome.ok(queue_json(s.player.queue_revision(), "", std.json.Value.Null))
+    }
+    if method == "queue.up_next" {
+        let limit = param_i64(params, "limit", 3)
+        let paths = s.player.up_next(limit)
+        let tracks: Vec<library.Track> = Vec.with_capacity(paths.len())
+        for path in paths {
+            match meta_lookup(s.library_db, path) {
+                .Found(track) => tracks.push(track),
+                .Missing | .Failed => tracks.push(library.Track {
+                    path: path.clone(),
+                    genre: "",
+                    title: path.clone(),
+                    artist: "",
+                    album: "",
+                    year: "",
+                    label: "",
+                    duration: 0.0,
+                    art: "",
+                    thumb: "",
+                    waveform: "",
+                    liked: false,
+                }),
+            }
+        }
+        return ipc.Outcome.ok(library.tracks_json(server_filled_tracks(s, move tracks)))
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_eq(mut s: Server, method: str, params: std.json.Value) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if method == "eq.get" {
+        if !s.eq.dirty {
+            s.eq.state = config.load_eq(s.music_config)
+            s.eq.filter_cache = config.eq_filter(s.eq.state)
+            s.eq.loaded = true
+        }
+        return ipc.Outcome.ok(config.eq_json(s.music_config, s.eq.state))
+    }
+    if method == "eq.set" {
+        ensure_eq_loaded(mut s)
+        if params.get_view("enabled") is .Some(v) {
+            if v.as_bool() is .Some(on) {
+                s.eq.state.enabled = on
+            }
+        }
+        if params.get_view("preamp") is .Some(v) {
+            if v.as_f64() is .Some(pre) {
+                s.eq.state.preamp = config.clamp_db(pre)
+            }
+        }
+        if params.get_view("bands") is .Some(list) {
+            if list.is_array() {
+                for i in 0..list.len() {
+                    if i >= s.eq.state.gains.len() {
+                        break
+                    }
+                    if list.at_view(i) is .Some(item) {
+                        if item.as_f64() is .Some(gain) {
+                            s.eq.state.gains[i] = config.clamp_db(gain)
+                        } else if item.get_view("gain") is .Some(g) {
+                            if g.as_f64() is .Some(gain) {
+                                s.eq.state.gains[i] = config.clamp_db(gain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.eq.filter_cache = config.eq_filter(s.eq.state)
+        s.eq.dirty = true
+        s.eq.due_ns = std.sys.Clock.now() + EQ_SAVE_DEBOUNCE_NS
+        return ipc.Outcome.ok(config.eq_json(s.music_config, s.eq.state))
+    }
+    if method == "eq.reset" {
+        ensure_eq_loaded(mut s)
+        s.eq.state.preamp = 0.0
+        for gain in mut s.eq.state.gains {
+            gain = 0.0
+        }
+        let saved = try {
+            config.save_eq(s.music_config, s.eq.state)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !saved {
+            return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "eq reset failed")
+        }
+        s.eq.dirty = false
+        s.eq.due_ns = 0u64
+        s.eq.filter_cache = config.eq_filter(s.eq.state)
+        return ipc.Outcome.ok(config.eq_json(s.music_config, s.eq.state))
+    }
+    if method == "eq.preset.save" {
+        let slot = param_i64(params, "slot", 0)
+        ensure_eq_loaded(mut s)
+        let saved = try {
+            config.save_preset(s.music_config, slot, s.eq.state)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !saved {
+            return ipc.Outcome.fail(ipc.CODE_INVALID_PARAMS, "eq preset: slot must be 1-3")
+        }
+        return ipc.Outcome.ok(config.eq_json(s.music_config, s.eq.state))
+    }
+    if method == "eq.preset.load" {
+        let slot = param_i64(params, "slot", 0)
+        match config.load_preset(s.music_config, slot) {
+            .None => return ipc.Outcome.fail(ipc.CODE_NOT_FOUND, "eq preset $slot is empty"),
+            .Some(eq) => {
+                let saved = try {
+                    config.save_eq(s.music_config, eq)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if !saved {
+                    return ipc.Outcome.fail(ipc.CODE_UNAVAILABLE, "eq preset load failed")
+                }
+                s.eq.state = eq
+                s.eq.loaded = true
+                s.eq.dirty = false
+                s.eq.due_ns = 0u64
+                s.eq.filter_cache = config.eq_filter(s.eq.state)
+                return ipc.Outcome.ok(config.eq_json(s.music_config, s.eq.state))
+            },
+        }
+    }
+    ipc.Outcome.unknown(method)
+}
+
+priv fn handle_viz(mut s: Server, method: str) -> ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if method == "viz.get" {
+        s.viz.poll_until = wall_unix() + 5
+        return ipc.Outcome.ok(viz_json(mut s))
+    }
+    if method == "viz.subscribe" || method == "viz.unsubscribe" {
+        let o = std.json.object()
+        o.push("subscribed", std.json.Value.Bool(method == "viz.subscribe"))
+        return ipc.Outcome.ok(o.finish())
+    }
+    if method == "viz.config.apply" {
+        s.viz.config_loaded = false
+        ensure_viz_config(mut s)
+        return ipc.Outcome.ok(config.viz_json(s.music_config))
+    }
+    ipc.Outcome.unknown(method)
+}

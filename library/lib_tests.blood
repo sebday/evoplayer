@@ -1,0 +1,911 @@
+namespace library
+
+test "missing path fails" {
+    provide { std.sys.MemFs } {
+        let failed = try {
+            let _ = meta("/no/such.sqlite3", "")?
+            false
+        } catch {
+            Missing { path: _ } => true,
+            _ => ?,
+        }
+        assert failed
+    }
+}
+
+test "sanitize keeps letters and digits" {
+    assert sanitize_filename_part("DJ Rap!") == "DJ Rap!"
+}
+
+test "sanitize keeps unicode and blanks illegal punctuation" {
+    assert sanitize_filename_part("Café del Mar") == "Café del Mar"
+    assert sanitize_filename_part("Björk/Jóga:*?") == "Björk Jóga"
+    assert sanitize_filename_part("  A:B  ") == "A B"
+}
+
+test "slugify folds accents and keeps ascii" {
+    assert slugify("Café del Mar") == "cafe_del_mar"
+    assert slugify("DJ $$hadow") == "dj_$$hadow"
+    assert slugify("Ștefan") == "stefan"
+    assert slugify("Țară") == "tara"
+    assert slugify("Nguyễn") == "nguyen"
+    assert slugify("ǎ") == "a"
+    assert slugify("e\u{301}clair") == "eclair"
+    assert slugify("\u{212a}elvin") == "kelvin"
+}
+
+test "import basename joins artist and title with hyphen" {
+    assert import_basename(ImportName { artist: "Calibre", title: "Even If", path: "/tmp/x.mp3", ext: "mp3" }) == "calibre-even_if.mp3"
+    assert import_basename(ImportName { artist: "Calibre", title: "Calibre Even If", path: "", ext: "mp3" }) == "calibre-even_if.mp3"
+    assert import_basename(ImportName { artist: "Calibre", title: "Calibre", path: "", ext: "flac" }) == "calibre.flac"
+    assert import_basename(ImportName { artist: "", title: "", path: "/music/Some Track.mp3", ext: "mp3" }) == "some_track.mp3"
+}
+
+test "vinyl label reads leading letters" {
+    assert release_label("exit12") == "exit"
+    assert is_release_folder("exit12")
+    assert !is_release_folder("Metalheadz")
+}
+
+test "year token reads a four digit year including future years up to 2099" {
+    assert year_from_text("mix_2019_live") == 2019
+    assert year_from_text("mix_2035_live") == 2035
+    assert year_from_text("mix_2099_live") == 2099
+    assert year_from_text("no-year") == 0
+}
+
+test "cache key keeps folder letters and handles trailing slashes and UTF-8" {
+    assert cache_key("/music", "/music/Dubstep/Soundcloud/a.mp3") == "Dubstep_Soundcloud_a_mp3"
+    assert cache_key("/music/", "/music/Dubstep/Soundcloud/a.mp3") == "Dubstep_Soundcloud_a_mp3"
+    assert cache_key("/música/", "/música/DÊTRE/日本語.mp3") == "DÊTRE_日本語_mp3"
+    assert genre_from_path("/music/", "/music/Dubstep/a.mp3") == "Dubstep"
+    assert genre_from_path("/music", "/music//Dubstep/a.mp3") == "Dubstep"
+}
+
+test "rel_under normalizes roots and prevents utf8 boundary traps" {
+    assert (rel_under("/music/Dubstep/a.mp3", "/music/") ?? "") == "Dubstep/a.mp3"
+    assert (rel_under("/music//Dubstep/./a.mp3", "/music") ?? "") == "Dubstep/a.mp3"
+    assert (rel_under("/music/é/日本語.mp3", "/music/é/") ?? "") == "日本語.mp3"
+    assert rel_under("/music/../etc/passwd", "/music") is .None
+    assert rel_under("/music", "/music") is .None
+    assert rel_under("/music2/a.mp3", "/music") is .None
+}
+
+test "split_fold handles Unicode case-folding length changes without trapping" {
+    let parts1 = split_fold("İstanbul feat. ẞeta & Kelvin", " feat. ")
+    assert parts1.len() == 2
+    assert parts1[0] == "İstanbul"
+    assert parts1[1] == "ẞeta & Kelvin"
+    let credits = artist_credits("İstanbul feat. ẞeta & Kelvin")
+    assert credits.len() == 4
+    assert credits[1] == "İstanbul"
+    assert credits[2] == "ẞeta"
+    assert credits[3] == "Kelvin"
+}
+
+test "file_ext ignores dots in parent directories and leading dotfiles" {
+    assert file_ext("/music/v1.2/track.mp3") == ".mp3"
+    assert file_ext("/music/v1.2/track") == ""
+    assert file_ext("/music/.hidden") == ""
+    assert file_ext("/music/.hidden.flac") == ".flac"
+}
+
+test "year index groups and sorts newest first" {
+    let rows: Vec<(str, i64)> = [("2019", 2), ("2024-01", 3), ("2019 live", 1)]
+    let grouped = fold_index(rows, true, false)
+    assert grouped.len() == 2
+    assert grouped[0].0 == "2024"
+    assert grouped[0].1 == 3
+    assert grouped[1].0 == "2019"
+    assert grouped[1].1 == 3
+}
+
+test "sha256 matches the empty and abc vectors" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "index sort key files The Prodigy under P" {
+    assert index_sort_key("The Prodigy") == "prodigy"
+    assert index_sort_key("$$AW") == "aw"
+    assert index_sort_key("♣DnB♠") == "dnb♠"
+}
+
+test "m3u skips comments and missing files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-m3u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let track = std.path.join(dir.path(), "tone.mp3")
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.2", "-q:a", "9", track.clone()])?
+        let list = std.path.join(dir.path(), "current.m3u")
+        let body = "#EXTM3U\n"
+        body.push(track)
+        body.push("\n/no/such.mp3\n")
+        std.sys.write_text(list, body)?
+        let paths = read_m3u(list)
+        assert paths.len() == 1
+        assert paths[0] == track
+    }
+}
+
+test "ffmpeg writes tags onto a temp mp3" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-tags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "tone.mp3")
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.2", "-q:a", "9", path.clone()])?
+        write_file_tags(path, TrackTags { title: "Tone", artist: "Test Artist", album: "Test Album", year: "2026", genre: "Test", label: "Label" })?
+        let tags = probe_tags(path)
+        assert json_tag(tags, "title") == "Tone"
+        assert json_tag(tags, "artist") == "Test Artist"
+        write_file_tags(path, TrackTags { title: "Tone", artist: "Test Artist", album: "", year: "2026", genre: "Test", label: "Label" })?
+        let cleared = probe_tags(path)
+        assert json_tag(cleared, "album") == ""
+        write_file_tags(path, TrackTags { title: "Tone", artist: "Test Artist", album: "Keep Album", year: "2026", genre: "Test", label: "Label" })?
+        write_file_tag_patch(path, .None, .None, .Some("Patched Album"), .Some("2024"), .None, .None)?
+        let patched = probe_tags(path)
+        assert json_tag(patched, "title") == "Tone"
+        assert json_tag(patched, "artist") == "Test Artist"
+        assert json_tag(patched, "album") == "Patched Album"
+        assert json_tag(patched, "year") == "2024"
+    }
+}
+
+test "duration label matches m:ss" {
+    assert format_time(0.0) == "0:00"
+    assert format_time(307.55) == "5:07"
+}
+
+test "tag lists drop blanks and duplicate keys" {
+    let tags = parse_tag_list(" bass, Remix, bass, ,remix ")
+    assert tags.len() == 2
+    assert tags[0] == "bass"
+    assert tags[1] == "Remix"
+}
+
+test "search modes match artist and year" {
+    let track = Track {
+        path: "/music/a.mp3",
+        genre: "Dubstep",
+        title: "Open Vision",
+        artist: "Calibre",
+        album: "Second Sun",
+        year: "2024",
+        label: "Signature",
+        duration: 1.0,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: true,
+        playlist: "",
+    }
+    assert search_hit(track, "artist", "cal")
+    assert search_hit(track, "year", "2024")
+    assert !search_hit(track, "year", "202")
+    assert search_hit(track, "search", "open vision")
+    assert !search_hit(track, "album", "calibre")
+}
+
+test "track json includes playlist when set and tracks_cli_json omits duration_label" {
+    let track = Track {
+        path: "/music/a.mp3",
+        genre: "Dubstep",
+        title: "Open Vision",
+        artist: "Calibre",
+        album: "Second Sun",
+        year: "2024",
+        label: "Signature",
+        duration: 1.0,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: false,
+        playlist: "Drum & Bass",
+    }
+    let encoded = track.to_json().encode()
+    assert encoded.contains("\"playlist\":\"Drum & Bass\"")
+    assert encoded.contains("\"duration_label\":\"0:01\"")
+    let cli_enc = tracks_cli_json([track.clone()]).encode()
+    assert !cli_enc.contains("duration_label")
+    assert cli_enc.contains("\"title\":\"Open Vision\"")
+    let bare = Track {
+        path: "/music/a.mp3",
+        genre: "",
+        title: "Open Vision",
+        artist: "",
+        album: "",
+        year: "",
+        label: "",
+        duration: 1.0,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: false,
+        playlist: "",
+    }
+    assert !bare.to_json().encode().contains("playlist")
+}
+
+test "resolve art finds a legacy cover" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-art")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let cache = std.path.join(dir.path(), "cache")
+        let genre = std.path.join(music, "Dubstep")
+        std.sys.Fs.make_dir_all(genre)?
+        std.sys.Fs.make_dir_all(std.path.join(cache, "art"))?
+        let track = std.path.join(genre, "tone.mp3")
+        std.sys.write_text(track, "audio")?
+        let legacy = std.path.join(std.path.join(cache, "art"), "dubstep_tone_mp3.jpg")
+        std.sys.write_text(legacy, "cover")?
+        let current = std.path.join(std.path.join(cache, "art"), "Dubstep_tone_mp3.jpg")
+        assert resolve_art(Paths { cache_dir: cache.clone(), music_root: music.clone() }, track, "") == current
+        assert file_ready(current)
+        assert (std.sys.Fs.read_text(current) ?? "") == "cover"
+        std.sys.write_text(current, "now")?
+        assert resolve_art(Paths { cache_dir: cache.clone(), music_root: music.clone() }, track, "") == current
+    }
+}
+
+test "resolve art finds a legacy folder cover" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-folder-art")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let cache = std.path.join(dir.path(), "cache")
+        let album = std.path.join(std.path.join(music, "Dubstep"), "Album")
+        std.sys.Fs.make_dir_all(album)?
+        std.sys.Fs.make_dir_all(std.path.join(cache, "art"))?
+        let a = std.path.join(album, "a.mp3")
+        let b = std.path.join(album, "b.mp3")
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.2", "-q:a", "9", a.clone()])?
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=550:d=0.2", "-q:a", "9", b.clone()])?
+        write_file_tags(a, TrackTags { title: "A", artist: "Artist", album: "Same Album", year: "2026", genre: "Dubstep", label: "Label" })?
+        write_file_tags(b, TrackTags { title: "B", artist: "Artist", album: "Same Album", year: "2026", genre: "Dubstep", label: "Label" })?
+        let legacy = std.path.join(std.path.join(cache, "art"), "dubstep_Album.jpg")
+        std.sys.write_text(legacy, "folder")?
+        let current = std.path.join(std.path.join(cache, "art"), "Dubstep_Album.jpg")
+        assert resolve_art(Paths { cache_dir: cache.clone(), music_root: music.clone() }, a, "") == current
+        assert file_ready(current)
+        assert (std.sys.Fs.read_text(current) ?? "") == "folder"
+        std.sys.write_text(current, "now")?
+        assert resolve_art(Paths { cache_dir: cache.clone(), music_root: music.clone() }, a, "") == current
+    }
+}
+
+test "sync genre lists rewrites and drops empty files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-genre-m3u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let playlists = std.path.join(dir.path(), "playlists")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        std.sys.Fs.make_dir_all(music)?
+        std.sys.Fs.make_dir_all(playlists)?
+        let track = std.path.join(music, "questmix.mp3")
+        std.sys.write_text(track, "audio")?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, liked, mtime, size) VALUES(?, 'Drum & Bass', ?, 'Questmix', 1, 1, 1)",
+            [bsqlite.OwnedVal.text(track), bsqlite.OwnedVal.text(music)],
+        )?
+        let stale = std.path.join(playlists, "Dance & EDM.m3u")
+        let stale_body = "#EXTM3U\n"
+        stale_body.push(track)
+        stale_body.push("\n")
+        std.sys.write_text(stale, stale_body)?
+        let names: Vec<str> = [" Dance & EDM ", "", "Dance & EDM", "Drum & Bass"]
+        sync_genre_lists(db, playlists, names)
+        assert !(std.sys.Fs.exists(stale) ?? true)
+        let body = std.sys.Fs.read_text(std.path.join(playlists, "Drum & Bass.m3u"))?
+        assert body.contains("#EVOPLAYER:genre")
+        assert body.contains(track)
+    }
+}
+
+test "needs bootstrap and scan follow disk versus sqlite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-scan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        std.sys.Fs.make_dir_all(music)?
+        assert !needs_bootstrap(db, music)
+        assert !needs_scan(db, music)
+        let track = std.path.join(music, "tone.mp3")
+        std.sys.write_text(track, "audio")?
+        assert needs_bootstrap(db, music)
+        assert needs_scan(db, music)
+        ensure_schema(db)?
+        assert needs_bootstrap(db, music)
+        assert needs_scan(db, music)
+        let (mtime, size) = file_stat(track)
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, liked, mtime, size) VALUES(?, '', ?, 'Tone', 0, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(track),
+                bsqlite.OwnedVal.text(music),
+                bsqlite.OwnedVal.Int(mtime),
+                bsqlite.OwnedVal.Int(size),
+            ],
+        )?
+        assert !needs_bootstrap(db, music)
+        assert !needs_scan(db, music)
+        std.sys.write_text(track, "audio-changed")?
+        assert needs_scan(db, music)
+        let extra = std.path.join(music, "extra.mp3")
+        std.sys.write_text(extra, "more")?
+        let (mtime2, size2) = file_stat(track)
+        exec_sql(
+            db,
+            "UPDATE tracks SET mtime=?, size=? WHERE path=?",
+            [bsqlite.OwnedVal.Int(mtime2), bsqlite.OwnedVal.Int(size2), bsqlite.OwnedVal.text(track)],
+        )?
+        assert needs_scan(db, music)
+        std.sys.Fs.remove(extra)?
+        assert !needs_scan(db, music)
+        std.sys.Fs.remove(track)?
+        assert needs_scan(db, music)
+    }
+}
+
+test "playlist index prunes missing stars" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-prune-stars")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let state = std.path.join(dir.path(), "state")
+        let playlists = std.path.join(state, "playlists")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let likes = std.path.join(state, "likes.json")
+        std.sys.Fs.make_dir_all(music)?
+        std.sys.Fs.make_dir_all(playlists)?
+        std.sys.write_text(likes, "{}")?
+        std.sys.write_text(std.path.join(playlists, "keep.m3u"), "#EXTM3U\n")?
+        std.sys.write_text(std.path.join(state, "playlist-stars.json"), "[\"keep\",\"gone\"]\n")?
+        ensure_schema(db)?
+        let rows = playlist_index(Paths { db: db.clone(), state_dir: state.clone(), playlist_dir: playlists.clone(), music_root: music.clone(), likes_file: likes.clone() }, 0)
+        assert rows.len() >= 1
+        let stars = std.sys.Fs.read_text(std.path.join(state, "playlist-stars.json"))?
+        assert stars.contains("keep")
+        assert !stars.contains("gone")
+    }
+}
+
+test "meta or file fails when sqlite row remains after delete" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-meta-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let path = std.path.join(dir.path(), "gone.mp3")
+        std.sys.write_text(path, "audio")?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, liked, mtime, size) VALUES(?, '', ?, 'Gone', 0, 1, 1)",
+            [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(dir.path())],
+        )?
+        std.sys.Fs.remove(path)?
+        let failed = try {
+            let _ = meta_or_file(db, "", path)?
+            false
+        } catch {
+            Missing { path: _ } => true,
+            _ => ?,
+        }
+        assert failed
+    }
+}
+
+test "mix year reads the dest artist title basename" {
+    provide { std.sys.Host } {
+        assert mix_year("", "/incoming/plain.mp3", "calibre-even_if-2019.mp3") == "2019"
+        assert mix_year("", "/incoming/plain-2018.mp3", "calibre-even_if.mp3") == "2018"
+        assert mix_year("2021-06", "/incoming/plain.mp3", "calibre-even_if-2019.mp3") == "2021"
+    }
+}
+
+test "ensure waveform writes the original case cache key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-wave-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let cache = std.path.join(dir.path(), "cache")
+        let genre = std.path.join(music, "Dubstep")
+        std.sys.Fs.make_dir_all(genre)?
+        std.sys.Fs.make_dir_all(std.path.join(cache, "waveforms"))?
+        let track = std.path.join(genre, "Tone.mp3")
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.3", "-q:a", "9", track.clone()])?
+        let lp = Paths { cache_dir: cache.clone(), music_root: music.clone() }
+        let out = ensure_waveform(lp, track, "")
+        let want = std.path.join(std.path.join(cache, "waveforms"), "Dubstep_Tone_mp3.json")
+        assert out == want
+        assert file_ready(want)
+        let lower = std.path.join(std.path.join(cache, "waveforms"), "dubstep_tone_mp3.json")
+        std.sys.write_text(lower, "{\"version\":3}")?
+        assert resolve_waveform(lp, track, "") == want
+        std.sys.Fs.remove(want)?
+        assert resolve_waveform(lp, track, "") == lower
+    }
+}
+
+test "like toggle rewrites all m3u" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-like-m3u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let playlists = std.path.join(dir.path(), "playlists")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let likes = std.path.join(dir.path(), "likes.json")
+        std.sys.Fs.make_dir_all(music)?
+        std.sys.Fs.make_dir_all(playlists)?
+        let track = std.path.join(music, "liked.mp3")
+        std.sys.write_text(track, "audio")?
+        std.sys.write_text(likes, "{}")?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, duration, liked, mtime, size) VALUES(?, 'Dubstep', ?, 'Tone', 'Calibre', 180, 0, 1, 1)",
+            [bsqlite.OwnedVal.text(track), bsqlite.OwnedVal.text(music)],
+        )?
+        let liked = like_toggle(db, likes, track)?
+        assert liked
+        let all_body = std.sys.Fs.read_text(std.path.join(playlists, "all.m3u"))?
+        assert all_body.contains(track)
+        let mix_body = std.sys.Fs.read_text(std.path.join(playlists, "mixes.m3u"))?
+        assert mix_body.contains("#EXTM3U")
+        let genre_body = std.sys.Fs.read_text(std.path.join(playlists, "Dubstep.m3u"))?
+        assert genre_body.contains(track)
+        let unliked = like_toggle(db, likes, track)?
+        assert !unliked
+        let after = std.sys.Fs.read_text(std.path.join(dir.path(), "playlists/all.m3u"))?
+        assert !after.contains(track)
+    }
+}
+
+test "set favorite rewrites all m3u" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-set-fav-m3u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let playlists = std.path.join(dir.path(), "playlists")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let likes = std.path.join(dir.path(), "likes.json")
+        std.sys.Fs.make_dir_all(music)?
+        std.sys.Fs.make_dir_all(playlists)?
+        let track = std.path.join(music, "liked.mp3")
+        std.sys.write_text(track, "audio")?
+        std.sys.write_text(likes, "{}")?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, duration, liked, mtime, size) VALUES(?, 'Dubstep', ?, 'Tone', 'Calibre', 180, 0, 1, 1)",
+            [bsqlite.OwnedVal.text(track), bsqlite.OwnedVal.text(music)],
+        )?
+        assert set_favorite(db, likes, track, true)?
+        let all_body = std.sys.Fs.read_text(std.path.join(playlists, "all.m3u"))?
+        assert all_body.contains(track)
+        let genre_body = std.sys.Fs.read_text(std.path.join(playlists, "Dubstep.m3u"))?
+        assert genre_body.contains(track)
+        assert !set_favorite(db, likes, track, false)?
+        let after = std.sys.Fs.read_text(std.path.join(dir.path(), "playlists/all.m3u"))?
+        assert !after.contains(track)
+    }
+}
+
+test "generated all m3u follows likes json" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-all-m3u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let playlists = std.path.join(dir.path(), "playlists")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let likes = std.path.join(dir.path(), "likes.json")
+        std.sys.Fs.make_dir_all(music)?
+        std.sys.Fs.make_dir_all(playlists)?
+        let liked = std.path.join(music, "liked.mp3")
+        let sqlite_only = std.path.join(music, "sqlite.mp3")
+        std.sys.write_text(liked, "audio")?
+        std.sys.write_text(sqlite_only, "audio")?
+        let likes_body = "{\""
+        likes_body.push(liked)
+        likes_body.push("\":true}")
+        std.sys.write_text(likes, likes_body)?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, duration, liked, mtime, size) VALUES(?, 'Dubstep', ?, 'Sqlite', 1600, 1, 1, 1)",
+            [bsqlite.OwnedVal.text(sqlite_only), bsqlite.OwnedVal.text(dir.path())],
+        )?
+        rewrite_generated_m3u(db, GeneratedM3u { playlist_dir: playlists.clone(), name: "all", mark: "", likes_file: likes.clone() })
+        let all_body = std.sys.Fs.read_text(std.path.join(playlists, "all.m3u"))?
+        assert all_body.contains(liked)
+        assert !all_body.contains(sqlite_only)
+        rewrite_generated_m3u(db, GeneratedM3u { playlist_dir: playlists.clone(), name: "mixes", mark: "", likes_file: "" })
+        let mix_body = std.sys.Fs.read_text(std.path.join(playlists, "mixes.m3u"))?
+        assert mix_body.contains(sqlite_only)
+    }
+}
+
+test "unknown entity kind fails instead of artist search" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-unknown-kind")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, liked, mtime, size) VALUES(?, '', ?, 'Tone', 'Calibre', 0, 1, 1)",
+            [bsqlite.OwnedVal.text(std.path.join(dir.path(), "tone.mp3")), bsqlite.OwnedVal.text(dir.path())],
+        )?
+        let failed = try {
+            let _ = entity_tracks(db, "playlist", "Calibre")?
+            false
+        } catch {
+            UnknownKind { kind: _ } => true,
+            _ => ?,
+        }
+        assert failed
+        let page = entity_json_dir(Paths { db: db.clone() }, "playlist", "Calibre", "")
+        assert page.encode().contains("unknown kind: playlist")
+        assert !page.encode().contains("tone.mp3")
+        let checked = try {
+            let _ = entity_json_checked(Paths { db: db.clone() }, "playlist", "Calibre", "")?
+            false
+        } catch {
+            UnknownKind { kind: _ } => true,
+        }
+        assert checked
+    }
+}
+
+test "tracks for paths keep order and missing fallbacks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-tracks-paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        std.sys.Fs.make_dir_all(music)?
+        let first = std.path.join(music, "first.mp3")
+        let second = std.path.join(music, "second.mp3")
+        let missing = std.path.join(music, "missing.mp3")
+        std.sys.write_text(first, "audio")?
+        std.sys.write_text(second, "audio")?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, duration, liked, mtime, size) VALUES(?, 'Dubstep', ?, 'First', 'Calibre', 180, 1, 1, 1)",
+            [bsqlite.OwnedVal.text(first), bsqlite.OwnedVal.text(music)],
+        )?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, duration, liked, mtime, size) VALUES(?, 'Dubstep', ?, 'Second', 'Calibre', 200, 1, 1, 1)",
+            [bsqlite.OwnedVal.text(second), bsqlite.OwnedVal.text(music)],
+        )?
+        let rows = tracks_for_paths(db, [second.clone(), missing.clone(), first.clone()])
+        assert rows.len() == 3
+        assert rows[0].path == second
+        assert rows[0].title == "Second"
+        assert rows[1].path == missing
+        assert rows[1].title == "missing.mp3"
+        assert rows[2].path == first
+        assert rows[2].title == "First"
+    }
+}
+
+test "youtube download tags write genre and upload year" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-yt-tags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "Artist - Title.mp3")
+        let cfg = std.path.join(dir.path(), "music.toml")
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.2", "-q:a", "9", path.clone()])?
+        std.sys.write_text(cfg, "[download]\nyoutube_genre = \"Electronic\"\n")?
+        tag_youtube_download_with(path, cfg, "20180501")
+        let tags = probe_tags(path)
+        assert json_tag(tags, "genre") == "Electronic"
+        assert json_tag(tags, "year") == "2018"
+        assert json_tag(tags, "comment").contains("source:youtube")
+    }
+}
+
+test "under_dir blocks dotdot traversal and safe_playlist_name rejects slashes and leading dots" {
+    assert under_dir("/music/dub/a.mp3", "/music")
+    assert !under_dir("/music/../etc/passwd", "/music")
+    assert !under_dir("/music2/a.mp3", "/music")
+    assert safe_playlist_name("late night")
+    assert !safe_playlist_name("../escape")
+    assert !safe_playlist_name("a/b")
+    assert !safe_playlist_name(".hidden")
+    assert !safe_playlist_name("..hidden")
+}
+
+test "browse_queue_json and folder_tracks reject path traversal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-traversal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let outside = std.path.join(dir.path(), "secret")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        std.sys.Fs.make_dir_all(music)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(outside, "leak.mp3"), "audio")?
+        let escaped_queue = browse_queue_json(music, db, "../secret", true)
+        assert !escaped_queue.encode().contains("leak.mp3")
+        let escaped_folder = folder_tracks(music, db, "../secret")
+        assert escaped_folder.len() == 0
+        let root_folder = folder_tracks(music, db, ".")
+        assert root_folder.len() == 0
+    }
+}
+
+test "search merges FTS5 and LIKE substring hits and escapes LIKE wildcards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-search-merge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, album, year, label, duration, liked, mtime, size) VALUES('/m/1.mp3', 'House', '/m', 'Step Up', 'Alpha', '', '2024', '', 100.0, 0, 1, 1), ('/m/2.mp3', 'Dubstep', '/m', 'Left Lung', '100% Pure_Bass', '', '2024', '', 100.0, 0, 1, 1), ('/m/3.mp3', 'Techno', '/m', 'Other', '1000 PureXBass', '', '2024', '', 100.0, 0, 1, 1)",
+            [],
+        )?
+        assert rebuild_fts(db)
+        let step_hits = search(db, "search", "step")?
+        assert step_hits.len() == 2
+        assert escape_like("100%_a\\b") == "100\\%\\_a\\\\b"
+        let pct_hits = search(db, "artist", "100%")?
+        assert pct_hits.len() == 1 && pct_hits[0].artist == "100% Pure_Bass"
+        let under_hits = paths_for_artist(db, "100% Pure_Bass", false)?
+        assert under_hits.len() == 1 && under_hits[0] == "/m/2.mp3"
+    }
+}
+
+test "tags_set_db_only syncs FTS5 and track_tags, and delete_track cascades waveforms and FTS5" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-cascade")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        std.sys.Fs.make_dir_all(music)?
+        let track = std.path.join(music, "a.mp3")
+        std.sys.write_text(track, "audio")?
+        ensure_schema(db)?
+        exec_sql(
+            db,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, album, year, label, duration, liked, mtime, size) VALUES(?, 'Dubstep', ?, 'OldTitle', 'OldArtist', '', '2024', '', 100.0, 0, 1, 1)",
+            [bsqlite.OwnedVal.text(track), bsqlite.OwnedVal.text(music)],
+        )?
+        assert rebuild_fts(db)
+        store_waveform_peaks(db, track, [10, 20, 30])
+        let updated = tags_set_db_only(
+            db,
+            track,
+            TrackTags { title: "NewTitle", artist: "NewArtist", album: "Alb", year: "2025", genre: "Dubstep", label: "Lbl" },
+            .Some("deep, dark"),
+        )?
+        assert updated.title == "NewTitle"
+        let hits_new = search(db, "search", "NewTitle")?
+        assert hits_new.len() == 1
+        let hits_old = search(db, "search", "OldTitle")?
+        assert hits_old.len() == 0
+        let tag_paths = paths_for_tag(db, "DEEP", false)?
+        assert tag_paths.len() == 1 && tag_paths[0] == track
+        let _ = delete_track(Paths { db: db.clone(), music_root: music.clone() }, track)?
+        assert load_waveform_peaks(db, track, "").len() == 0
+        assert search(db, "search", "NewTitle")?.len() == 0
+    }
+}
+
+test "set_incoming_genre updates existing key without duplicates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-inc-dup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let incoming = std.path.join(dir.path(), "incoming")
+        std.sys.Fs.make_dir_all(std.path.join(music, "Dubstep"))?
+        std.sys.Fs.make_dir_all(std.path.join(music, "House"))?
+        std.sys.Fs.make_dir_all(incoming)?
+        let track = std.path.join(incoming, "song.wav")
+        std.sys.write_text(track, "audio")?
+        let lp = Paths { music_root: music.clone(), incoming_dir: incoming.clone() }
+        let _ = set_incoming_genre(lp, track, "Dubstep")?
+        let _ = set_incoming_genre(lp, track, "House")?
+        let raw = std.sys.Fs.read_text(std.path.join(incoming, "tags.json"))?
+        assert std.text.count(raw, "song.wav") == 1
+        assert overlay_genre(incoming, track) == "House"
+    }
+}
+
+test "id3v2.2 and unsync tags bail safely and incremental flac reader skips picture blocks" {
+    provide { std.sys.Host } {
+        let v22: Vec<u8> = ['I', 'D', '3', 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 'T', 'T', '2', 0u8, 0u8, 4u8, 0u8, 'a', 'b', 'c']
+        assert json_tag(id3_tags(v22), "title") == ""
+        assert id3_comment_bytes(v22) is .None
+        let unsync: Vec<u8> = ['I', 'D', '3', 3u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 10u8, 'T', 'I', 'T', '2', 0u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        assert json_tag(id3_tags(unsync), "title") == ""
+        assert id3_comment_bytes(unsync) is .None
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-flac")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let flac_path = std.path.join(dir.path(), "test.flac")
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("fLaC")
+        // Block 0: PADDING (kind=1, not last, 64 bytes)
+        buf.push_byte(1u8)
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_byte(64u8)
+        for _ in 0..64 {
+            buf.push_byte(0u8)
+        }
+        // Block 1: VORBIS_COMMENT (kind=4, last=0x80)
+        let vc = std.bytes.Bytes.new()
+        vc.push_u32_le(3u32)
+        vc.push_str("evo")
+        vc.push_u32_le(2u32)
+        let c1 = "TITLE=Submerged"
+        vc.push_u32_le(c1.len().to_u32())
+        vc.push_str(c1)
+        let c2 = "ALBUM=Deep Cuts"
+        vc.push_u32_le(c2.len().to_u32())
+        vc.push_str(c2)
+        let vc_len = vc.len()
+        buf.push_byte(0x84u8)
+        buf.push_byte(((vc_len >> 16) & 0xFF).to_u8())
+        buf.push_byte(((vc_len >> 8) & 0xFF).to_u8())
+        buf.push_byte((vc_len & 0xFF).to_u8())
+        buf.push_bytes(vc.view_of())
+        std.sys.Fs.write(flac_path, buf.into_vec())?
+        let parsed = file_tags(flac_path)
+        assert json_tag(parsed, "title") == "Submerged"
+        assert json_tag(parsed, "album") == "Deep Cuts"
+    }
+}
+
+test "parse_tag_list accepts both comma and semicolon delimiters" {
+    let tags = parse_tag_list("deep; dark,  deep  ; bass")
+    assert tags.len() == 3
+    assert tags[0] == "deep"
+    assert tags[1] == "dark"
+    assert tags[2] == "bass"
+}
+
+test "downsample_peaks stays within 8-bit range" {
+    let peaks = downsample_peaks([255, 255, 255, 255, 100, 100], 2)
+    assert peaks.len() == 2
+    assert peaks[0] <= 255
+    assert peaks[1] <= 255
+}
+
+test "user m3u playlist returns its tracks instead of empty genre list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-user-m3u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let state = std.path.join(dir.path(), "state")
+        let playlists = std.path.join(state, "playlists")
+        let music = std.path.join(dir.path(), "music")
+        std.sys.Fs.make_dir_all(playlists)?
+        std.sys.Fs.make_dir_all(music)?
+        ensure_schema(db)?
+        let track = std.path.join(music, "a.mp3")
+        std.sys.write_text(track, "audio")?
+        upsert_cached(db, CachedTrackRow {
+            path: track.clone(),
+            genre: "dub",
+            title: "Song",
+            artist: "Artist",
+            album: "",
+            year: "",
+            label: "",
+            duration: 120.0,
+            liked: false,
+        })?
+        write_m3u(std.path.join(playlists, "custom.m3u"), [track.clone()])?
+        let rows = playlist_tracks_named(Paths { db: db.clone(), state_dir: state.clone(), playlist_dir: playlists.clone(), music_root: music.clone() }, "custom")?
+        assert rows.len() == 1
+        assert rows[0].path == track
+    }
+}
+
+test "non-ASCII inputs do not trap library_bucket, title_words, year_token, or mix_year" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-utf8")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let b1 = library_bucket(dir.path(), "dub", "éclair")
+        assert b1.ends_with("/dub/Éclair") || b1.ends_with("/dub/éclair")
+        let b2 = library_bucket(dir.path(), "dub", "日本語")
+        assert b2.ends_with("/dub/日本語")
+        let b3 = library_bucket(dir.path(), "dub", "🎵mix")
+        assert b3.ends_with("/dub/🎵mix")
+        assert title_words("dêtre_—_日本語_🎵_live").len() > 0
+        assert title_words("calibre_dub") == "Calibre Dub"
+        assert year_token("DÊTRE — 2024 Mix", "2027") == "2024"
+        assert year_token("日本語🎵", "2027") == ""
+        assert mix_year("année", "/incoming/DÊTRE — 2022.mp3", "mix.mp3") == "2022"
+        assert mix_year("🎵2024", "/incoming/plain.mp3", "日本語-2021.mp3") == "2021"
+        assert mix_year("2023-05", "/incoming/plain.mp3", "plain.mp3") == "2023"
+        assert youtube_year("DÊTRE", "年2024", "2020") == "2020"
+        assert youtube_year("DÊTRE", "20240501", "") == "2024"
+    }
+}
+
+test "vinyl_by_label requires explicit root directory" {
+    provide { std.sys.Host } {
+        let (msg, code) = vinyl_by_label("", false)
+        assert code == 1
+        assert msg.contains("root directory required")
+    }
+}
+
+test "sort_folder_move_db cascades waveforms and syncs FTS5" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-move-cascade")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "library.sqlite3")
+        ensure_schema(db_path)?
+        let old_p = "/m/Dubstep/old.mp3"
+        let new_p = "/m/Dubstep/new.mp3"
+        exec_sql(
+            db_path,
+            "INSERT INTO tracks(path, genre, parent_dir, title, artist, album, year, label, duration, liked, mtime, size) VALUES(?, 'Dubstep', '/m/Dubstep', 'Deep Tune', 'Mala', '', '2024', '', 200.0, 0, 1, 1)",
+            [bsqlite.OwnedVal.text(old_p)],
+        )?
+        assert rebuild_fts(db_path)
+        store_waveform_peaks(db_path, old_p, [5, 15, 25])
+        let db = open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        sort_folder_move_db(mut db, SortMoveRow {
+            from: old_p.clone(),
+            dest: new_p.clone(),
+            row_genre: "House",
+            dest_parent: "/m/House",
+            dest_art: "",
+            dest_wave: "",
+            dest_mtime: 2,
+            dest_size: 2,
+        })?
+        assert load_waveform_peaks(db_path, old_p, "").len() == 0
+        let moved_peaks = load_waveform_peaks(db_path, new_p, "")
+        assert moved_peaks.len() == 3 && moved_peaks[1] == 15
+        let hits = search(db_path, "genre", "House")?
+        assert hits.len() == 1 && hits[0].path == new_p
+    }
+}
+
+test "cache_library scans, indexes FTS5, and prunes removed tracks in one transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-cache-lib")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let genre_dir = std.path.join(music, "Dubstep")
+        std.sys.Fs.make_dir_all(genre_dir)?
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let likes = std.path.join(dir.path(), "likes.json")
+        std.sys.write_text(likes, "{}")?
+        let t1 = std.path.join(genre_dir, "one.mp3")
+        let t2 = std.path.join(genre_dir, "two.mp3")
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.2", "-q:a", "9", t1.clone()])?
+        proc.run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=550:d=0.2", "-q:a", "9", t2.clone()])?
+        write_file_tags(t1, TrackTags { title: "AlphaWave", artist: "ArtOne", album: "", year: "2024", genre: "Dubstep", label: "" })?
+        write_file_tags(t2, TrackTags { title: "BetaWave", artist: "ArtTwo", album: "", year: "2025", genre: "Dubstep", label: "" })?
+        let lp = Paths { db: db.clone(), music_root: music.clone(), likes_file: likes.clone() }
+        let (built1, _) = cache_library(lp, "", false)?
+        assert built1 == 2
+        assert search(db, "search", "AlphaWave")?.len() == 1
+        assert search(db, "search", "BetaWave")?.len() == 1
+        // Second scan with no changes should build 0 tracks.
+        let (built2, _) = cache_library(lp, "", false)?
+        assert built2 == 0
+        // Remove t2 and rescan: should drop from tracks, waveforms, and FTS5.
+        store_waveform_peaks(db, t2, [1, 2, 3])
+        std.sys.Fs.remove(t2)?
+        let (built3, _) = cache_library(lp, "", false)?
+        assert built3 == 0
+        assert search(db, "search", "BetaWave")?.len() == 0
+        assert load_waveform_peaks(db, t2, "").len() == 0
+    }
+}

@@ -1,0 +1,193 @@
+namespace player
+
+priv fn parse_job_id(args: Vec<str>) -> i64 {
+    let raw = first_job_arg(args)
+    parse_i64_opt(raw) ?? 0
+}
+
+priv fn job_import_incoming(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    try {
+        library.import_incoming_state(lib_paths(env))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        e => {
+            say_err("evoplayer: import failed: $e")
+            false
+        },
+    }
+}
+
+priv fn job_download_url(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let url = first_job_arg(args)
+    if url.is_empty() {
+        say_err("download-url needs a url")
+        return 1
+    }
+    let path = remote.download_incoming(env.incoming_dir, url)?
+    let genre = flag_value(args, "--genre")
+    if !path.is_empty() && !genre.is_empty() {
+        let _ = try {
+            library.set_incoming_genre(lib_paths(env), path, genre)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            library.Missing { .. } => false,
+        }
+    }
+    if has_flag(args, "--import") && !job_import_incoming(env) {
+        return 1
+    }
+    0
+}
+
+priv fn job_like_link(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let source = if args.len() > 2 { args[2].clone() } else { "" }
+    let id = if args.len() > 3 { args[3].clone() } else { "" }
+    let url = if args.len() > 4 { args[4].clone() } else { "" }
+    let artist = if args.len() > 5 { args[5].clone() } else { "" }
+    let title = if args.len() > 6 { args[6].clone() } else { "" }
+    let genre = if args.len() > 7 { args[7].clone() } else { "" }
+    let imported = library.find_imported(env.library_db, artist, title)
+    if !imported.is_empty() {
+        let liked = try {
+            library.set_favorite(env.library_db, env.likes_file, imported, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return if liked { 0 } else { 1 }
+    }
+    let page = url.clone()
+    if page.is_empty() && source == "soundcloud" {
+        let track_id = parse_i64_opt(id) ?? 0
+        let (permalink, got_artist, got_title) = remote.track_info(env.music_config, track_id)
+        page = permalink
+        if artist.is_empty() {
+            artist = got_artist
+        }
+        if title.is_empty() {
+            title = got_title
+        }
+    }
+    if page.is_empty() && source == "youtube" && !id.is_empty() {
+        page = "https://www.youtube.com/watch?v="
+        page.push(id)
+    }
+    if page.is_empty() {
+        say_err("url required")
+        return 1
+    }
+    let incoming = remote.download_incoming(env.incoming_dir, page)?
+    if incoming.is_empty() {
+        say_err("download left no incoming file")
+        return 1
+    }
+    let liked = try {
+        library.set_favorite(env.library_db, env.likes_file, incoming, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !liked {
+        return 1
+    }
+    if !genre.is_empty() {
+        let _ = try {
+            library.set_incoming_genre(lib_paths(env), incoming, genre)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            library.Missing { .. } => false,
+        }
+    }
+    if job_import_incoming(env) { 0 } else { 1 }
+}
+
+priv fn run_job(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        say_err("usage: evoplayer _job <download-url|...> [args]")
+        return 1
+    }
+    let name = args[1].clone()
+    match name {
+        "download-url" => job_download_url(env, args)?,
+        "discover-preview" => {
+            let id = parse_job_id(args)
+            if id == 0 {
+                say_err("id required")
+                return 1
+            }
+            let _ = remote.download_sc_preview(env.music_config, env.cache_dir, id)?
+            0
+        },
+        "discover-keep" => {
+            let id = parse_job_id(args)
+            if id == 0 {
+                say_err("id required")
+                return 1
+            }
+            let _ = remote.keep_sc(env.music_config, env.cache_dir, env.incoming_dir, id)?
+            let _ = try {
+                remote.archive_sc(env.state_dir, id)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        },
+        "youtube-preview" => {
+            let url = first_job_arg(args)
+            if url.is_empty() {
+                say_err("url required")
+                return 1
+            }
+            let _ = remote.download_yt_preview(env.cache_dir, url)?
+            0
+        },
+        "import-incoming" => if job_import_incoming(env) { 0 } else { 1 },
+        "soundcloud-download" => {
+            let synced = try {
+                let _ = remote.sync_likes(env.music_config, env.state_dir, env.incoming_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !synced {
+                say_err("soundcloud likes sync failed")
+                return 1
+            }
+            if has_flag(args, "--import") && !job_import_incoming(env) {
+                return 1
+            }
+            0
+        },
+        "art-maintain" => {
+            let done = try {
+                library.art_maintain(env.library_db)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if done { 0 } else { 1 }
+        },
+        "cache" => {
+            let cached = try {
+                let _ = library.cache_library(lib_paths(env), flag_value(args, "--genre"), has_flag(args, "--force"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                e => {
+                    say_err("evoplayer: cache failed: $e")
+                    false
+                },
+            }
+            if cached { 0 } else { 1 }
+        },
+        "like-link" => job_like_link(env, args)?,
+        _ => {
+            say_err("evoplayer: unknown job \"$name\"")
+            1
+        },
+    }
+}

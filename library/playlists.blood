@@ -1,0 +1,868 @@
+namespace library
+
+/// Paths from an m3u playlist file.
+pub fn read_m3u(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let dir = parent_dir(path)
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            continue
+        }
+        let item = if trimmed.starts_with("/") { trimmed.clone() } else { std.path.join(dir, trimmed) }
+        if file_ready(item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+pub fn write_m3u(path: str, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = "#EXTM3U\n"
+    for p in paths {
+        if file_ready(p) {
+            body.push(p)
+            body.push("\n")
+        }
+    }
+    write_atomic_text(path, body)?
+}
+
+priv fn write_plain_m3u(path: str, paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let body = "#EXTM3U\n"
+    for p in paths {
+        body.push(p)
+        body.push("\n")
+    }
+    try {
+        write_atomic_text(path, body)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn drop_m3u_path(list: str, gone: str) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(list) ?? ""
+    if text.len() == 0 {
+        return
+    }
+    let dir = parent_dir(list)
+    let body = ""
+    let changed = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            body.push(line)
+            body.push("\n")
+            continue
+        }
+        let item = if trimmed.starts_with("/") { trimmed.clone() } else { std.path.join(dir, trimmed) }
+        if item == gone {
+            changed = true
+            continue
+        }
+        body.push(line)
+        body.push("\n")
+    }
+    if changed {
+        let _ = try {
+            write_atomic_text(list, body)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+}
+
+priv fn is_generated_genre_m3u(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t == "#EVOPLAYER:genre" {
+            return true
+        }
+        if t.len() > 0 && !t.starts_with("#") {
+            return false
+        }
+    }
+    false
+}
+
+priv fn reserved_playlist(name: str) -> bool {
+    let key = std.text.lower(name.trim())
+    key == "all" || key == "current" || key == "mixes" || key == "favorites"
+}
+
+priv fn playlist_sort_key(name: str) -> str {
+    let key = std.text.lower(name.trim())
+    if key == "all" {
+        "likes"
+    } else if key == "current" {
+        "now playing"
+    } else if key == "mixes" {
+        "mixes"
+    } else {
+        key
+    }
+}
+
+priv fn generated_mix_paths_with(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let paths = (try query_paths_with(
+        mut db,
+        "SELECT path FROM tracks WHERE liked=1 AND duration >= 1500 ORDER BY path",
+        [],
+    )).ok() ?? []
+    let out: Vec<str> = []
+    for p in move paths {
+        if file_ready(p) && is_audio_name(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn generated_list_paths_with(mut db: bsqlite.Database, likes_file: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    if name == "all" {
+        return likes_audio_paths(likes_file)
+    }
+    if name == "mixes" {
+        return generated_mix_paths_with(mut db)
+    }
+    (try liked_paths_for_genre_with(mut db, name)).ok() ?? []
+}
+
+priv struct GeneratedM3u {
+    playlist_dir: str,
+    name: str,
+    mark: str,
+    likes_file: str,
+}
+
+priv fn write_generated_m3u_file(spec: GeneratedM3u, paths: Vec<str>) needs { std.sys.Fs } {
+    if spec.playlist_dir.len() == 0 || !safe_playlist_name(spec.name) {
+        return
+    }
+    let dest = std.path.join(spec.playlist_dir, "${spec.name.trim()}.m3u")
+    if paths.len() == 0 && spec.mark == "genre" {
+        if std.sys.Fs.exists(dest) ?? false {
+            std.sys.Fs.remove(dest) ?? ()
+        }
+        return
+    }
+    let body = "#EXTM3U\n"
+    if spec.mark.len() > 0 {
+        body.push("#EVOPLAYER:")
+        body.push(spec.mark)
+        body.push("\n")
+    }
+    for p in paths {
+        body.push(p)
+        body.push("\n")
+    }
+    let _ = try {
+        write_atomic_text(dest, body)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn rewrite_generated_m3u_with(mut db: bsqlite.Database, spec: GeneratedM3u) needs { std.sys.Fs } {
+    if spec.playlist_dir.len() == 0 || !safe_playlist_name(spec.name) {
+        return
+    }
+    let paths = generated_list_paths_with(mut db, spec.likes_file, spec.name)
+    write_generated_m3u_file(spec, paths)
+}
+
+priv fn rewrite_generated_m3u(db_path: str, spec: GeneratedM3u) needs { std.sys.Fs } {
+    match open_db_opt(db_path) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            rewrite_generated_m3u_with(mut db, spec)
+        },
+        .None => {
+            let paths = if spec.name == "all" { likes_audio_paths(spec.likes_file) } else { [] }
+            write_generated_m3u_file(spec, paths)
+        },
+    }
+}
+
+priv fn rewrite_like_lists_with(mut db: bsqlite.Database, likes_file: str, playlist_dir: str, genre: str) needs { std.sys.Fs } {
+    if playlist_dir.len() == 0 {
+        return
+    }
+    rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: playlist_dir.clone(), name: "all", mark: "", likes_file: likes_file.clone() })
+    rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: playlist_dir.clone(), name: "mixes", mark: "", likes_file: likes_file.clone() })
+    let name = genre.trim()
+    if name.len() > 0 {
+        rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: playlist_dir.clone(), name: name, mark: "genre", likes_file: likes_file.clone() })
+    }
+}
+
+/// Rewrites generated all, mixes, and genre m3u files after a like change.
+pub fn rewrite_like_lists(paths: Paths, genre: str) needs { std.sys.Fs } {
+    if paths.playlist_dir.len() == 0 {
+        return
+    }
+    match open_db_opt(paths.db) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            rewrite_like_lists_with(mut db, paths.likes_file, paths.playlist_dir, genre)
+        },
+        .None => {
+            rewrite_generated_m3u(paths.db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: "all", mark: "", likes_file: paths.likes_file.clone() })
+            rewrite_generated_m3u(paths.db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: "mixes", mark: "", likes_file: paths.likes_file.clone() })
+            let name = genre.trim()
+            if name.len() > 0 {
+                rewrite_generated_m3u(paths.db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: name, mark: "genre", likes_file: paths.likes_file.clone() })
+            }
+        },
+    }
+}
+
+/// Rewrites generated genre m3u files after tag writes.
+pub fn sync_genre_lists(db_path: str, playlist_dir: str, names: Vec<str>) needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let unique: Vec<str> = []
+    for raw in names {
+        let name = raw.trim()
+        if name.len() > 0 && seen.insert(name.clone()) {
+            unique.push(name)
+        }
+    }
+    if unique.len() == 0 {
+        return
+    }
+    match open_db_opt(db_path) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            for name in unique {
+                rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: playlist_dir.clone(), name: name.clone(), mark: "genre", likes_file: "" })
+            }
+        },
+        .None => {
+            for name in unique {
+                rewrite_generated_m3u(db_path, GeneratedM3u { playlist_dir: playlist_dir.clone(), name: name.clone(), mark: "genre", likes_file: "" })
+            }
+        },
+    }
+}
+
+priv fn tag_playlists_with(mut db: bsqlite.Database, liked_only: bool) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = if liked_only {
+        "SELECT MIN(track_tags.tag), COUNT(DISTINCT track_tags.path) FROM track_tags JOIN tracks ON tracks.path = track_tags.path WHERE tracks.liked=1 AND track_tags.tag_key != '' GROUP BY track_tags.tag_key ORDER BY 1"
+    } else {
+        "SELECT MIN(track_tags.tag), COUNT(DISTINCT track_tags.path) FROM track_tags JOIN tracks ON tracks.path = track_tags.path WHERE track_tags.tag_key != '' GROUP BY track_tags.tag_key ORDER BY 1"
+    }
+    let rows = query_pairs_with(mut db, sql)?
+    let out: Vec<(str, i64)> = []
+    for row in move rows {
+        let name = row.0.trim()
+        if name.len() > 0 && !reserved_playlist(name) {
+            out.push((name, row.1))
+        }
+    }
+    out
+}
+
+priv fn load_track_order(state_dir: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let parsed = load_json_file(std.path.join(state_dir, "playlist-track-order.json"))
+    match parsed.get_view(name) {
+        .Some(list) => {
+            let out: Vec<str> = []
+            if list.is_array() {
+                for i in 0..list.len() {
+                    match list.at_view(i) {
+                        .Some(item) => {
+                            if item.as_str() is .Some(path) {
+                                out.push(path.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            out
+        },
+        .None => [],
+    }
+}
+
+/// Applies a saved drag order, keeping any new paths at the end.
+priv fn apply_track_order(state_dir: str, name: str, move paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let saved = load_track_order(state_dir, name)
+    if saved.len() == 0 || paths.len() < 2 {
+        return paths
+    }
+    let have: Set<str> = Set.new()
+    for p in paths {
+        let _ = have.insert(p.clone())
+    }
+    let added: Set<str> = Set.new()
+    let out: Vec<str> = Vec.with_capacity(paths.len())
+    for path in move saved {
+        if have.contains(path) && added.insert(path.clone()) {
+            out.push(path)
+        }
+    }
+    for path in move paths {
+        if added.insert(path.clone()) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+pub fn set_track_order(state_dir: str, name: str, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trimmed = name.trim()
+    if trimmed.len() == 0 || std.text.lower(trimmed) == "current" || paths.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "playlist name required")
+    }
+    std.sys.Fs.make_dir_all(state_dir)?
+    let path = std.path.join(state_dir, "playlist-track-order.json")
+    let current = load_json_file(path)
+    let o = std.json.object()
+    match current {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] != trimmed {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    o.push(trimmed, strs_json(paths))
+    let encoded = o.finish().encode()
+    encoded.push("\n")
+    write_atomic_text(path, encoded)?
+}
+
+priv fn forget_track_order(state_dir: str, path: str) needs { std.sys.Fs } {
+    if state_dir.len() == 0 || path.len() == 0 {
+        return
+    }
+    let file = std.path.join(state_dir, "playlist-track-order.json")
+    let current = load_json_file(file)
+    let o = std.json.object()
+    let changed = false
+    match current {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let kept: Vec<str> = []
+                if values[i].is_array() {
+                    for j in 0..values[i].len() {
+                        match values[i].at_view(j) {
+                            .Some(item) => {
+                                let value = item.as_str() ?? ""
+                                if value.len() > 0 && value != path {
+                                    kept.push(value.clone())
+                                } else if value == path {
+                                    changed = true
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    if kept.len() > 0 {
+                        o.push(keys[i].clone(), strs_json(kept))
+                    } else {
+                        changed = true
+                    }
+                } else {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => return,
+    }
+    if !changed {
+        return
+    }
+    let encoded = o.finish().encode()
+    encoded.push("\n")
+    let _ = try {
+        write_atomic_text(file, encoded)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn tracks_from_ordered_with(mut db: bsqlite.Database, state_dir: str, name: str, move paths: Vec<str>) -> Vec<Track> needs { std.sys.Fs } {
+    tracks_for_paths_with(mut db, apply_track_order(state_dir, name, move paths))
+}
+
+/// Tracks for a named playlist, matching the Go daemon's tag, star, and m3u rules.
+pub fn playlist_tracks_named(paths: Paths, name: str) -> Vec<Track> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let trimmed = name.trim()
+    if !safe_playlist_name(trimmed) {
+        return []
+    }
+    let db = open_db(paths.db)?
+    defer bsqlite.Database.close(move db)
+    if trimmed == "all" {
+        let rows = query_paths_with(mut db, "SELECT path FROM tracks WHERE liked=1 ORDER BY path", [])?
+        return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move rows)
+    }
+    if trimmed == "mixes" {
+        let rows = generated_mix_paths_with(mut db)
+        return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move rows)
+    }
+    let genre_paths = liked_paths_for_genre_with(mut db, trimmed)?
+    let genre_file = std.path.join(paths.playlist_dir, "$trimmed.m3u")
+    let is_gen_genre = (std.sys.Fs.exists(genre_file) ?? false) && is_generated_genre_m3u(genre_file)
+    if genre_paths.len() > 0 || is_gen_genre || is_dir(std.path.join(paths.music_root, trimmed)) {
+        return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move genre_paths)
+    }
+    let liked_only_flag = liked_only(paths.state_dir)
+    let tag_paths = paths_for_tag_with(mut db, trimmed, liked_only_flag)?
+    if tag_paths.len() > 0 {
+        return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move tag_paths)
+    }
+    if starred(paths.state_dir, "artist", trimmed) {
+        let artist_paths = paths_for_artist_with(mut db, trimmed, liked_only_flag)?
+        if artist_paths.len() > 0 {
+            return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move artist_paths)
+        }
+    }
+    if starred(paths.state_dir, "album", trimmed) {
+        let album_paths = paths_for_album_with(mut db, trimmed, liked_only_flag)?
+        if album_paths.len() > 0 {
+            return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move album_paths)
+        }
+    }
+    if starred(paths.state_dir, "label", trimmed) {
+        let label_paths = paths_for_label_with(mut db, trimmed, liked_only_flag)?
+        if label_paths.len() > 0 {
+            return tracks_from_ordered_with(mut db, paths.state_dir, trimmed, move label_paths)
+        }
+    }
+    tracks_from_ordered_with(mut db, paths.state_dir, trimmed, read_m3u(genre_file))
+}
+
+priv fn sort_playlists(move rows: Vec<PlaylistRow>) -> Vec<PlaylistRow> {
+    let keyed: Vec<(PlaylistRow, str)> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let k = playlist_sort_key(row.name)
+        keyed.push((row, k))
+    }
+    keyed.sort_by({ a, b =>
+        if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else if a.0.name < b.0.name {
+            .Less
+        } else if a.0.name > b.0.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let out: Vec<PlaylistRow> = Vec.with_capacity(keyed.len())
+    for item in move keyed {
+        out.push(item.0)
+    }
+    out
+}
+
+priv struct PlaylistM3uContext {
+    playlist_dir: str,
+    music_root: str,
+    likes_file: str,
+}
+
+priv fn ensure_playlist_m3u_with(mut db: bsqlite.Database, ctx: PlaylistM3uContext, name: str) -> bool needs { std.sys.Fs } {
+    if name == "all" {
+        return write_plain_m3u(std.path.join(ctx.playlist_dir, "all.m3u"), likes_audio_paths(ctx.likes_file))
+    }
+    if name == "mixes" {
+        return write_plain_m3u(std.path.join(ctx.playlist_dir, "mixes.m3u"), generated_mix_paths_with(mut db))
+    }
+    if is_dir(std.path.join(ctx.music_root, name)) {
+        let paths = (try liked_paths_for_genre_with(mut db, name)).ok() ?? []
+        let dest = std.path.join(ctx.playlist_dir, "$name.m3u")
+        if paths.len() == 0 {
+            if std.sys.Fs.exists(dest) ?? false {
+                std.sys.Fs.remove(dest) ?? ()
+            }
+            return false
+        }
+        rewrite_generated_m3u_with(mut db, GeneratedM3u {
+            playlist_dir: ctx.playlist_dir.clone(),
+            name: name.clone(),
+            mark: "genre",
+            likes_file: ctx.likes_file.clone(),
+        })
+        return std.sys.Fs.exists(dest) ?? false
+    }
+    std.sys.Fs.exists(std.path.join(ctx.playlist_dir, "$name.m3u")) ?? false
+}
+
+priv fn ensure_playlist_m3u_no_db(ctx: PlaylistM3uContext, name: str) -> bool needs { std.sys.Fs } {
+    if name == "all" {
+        return write_plain_m3u(std.path.join(ctx.playlist_dir, "all.m3u"), likes_audio_paths(ctx.likes_file))
+    }
+    if name == "mixes" {
+        return write_plain_m3u(std.path.join(ctx.playlist_dir, "mixes.m3u"), [])
+    }
+    if is_dir(std.path.join(ctx.music_root, name)) {
+        let dest = std.path.join(ctx.playlist_dir, "$name.m3u")
+        if std.sys.Fs.exists(dest) ?? false {
+            std.sys.Fs.remove(dest) ?? ()
+        }
+        return false
+    }
+    std.sys.Fs.exists(std.path.join(ctx.playlist_dir, "$name.m3u")) ?? false
+}
+
+priv struct StarPruneContext {
+    state_dir: str,
+    playlist_dir: str,
+    music_root: str,
+    likes_file: str,
+}
+
+/// Drops playlist stars whose generated or user list is gone, preserving dynamic tag/entity stars.
+priv fn prune_playlist_stars_opt(move db_opt: Option<bsqlite.Database>, ctx: StarPruneContext) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    let path = std.path.join(ctx.state_dir, "playlist-stars.json")
+    let stars = load_str_list(path)
+    if stars.len() == 0 {
+        return db_opt
+    }
+    let m3u_ctx = PlaylistM3uContext {
+        playlist_dir: ctx.playlist_dir.clone(),
+        music_root: ctx.music_root.clone(),
+        likes_file: ctx.likes_file.clone(),
+    }
+    let artist_stars = load_star_set(ctx.state_dir, "artist-stars.json")
+    let album_stars = load_star_set(ctx.state_dir, "album-stars.json")
+    let label_stars = load_star_set(ctx.state_dir, "label-stars.json")
+    let liked_only_flag = liked_only(ctx.state_dir)
+    let kept: Vec<str> = []
+    let cur_db = move db_opt
+    for name in stars {
+        let lower = std.text.lower(name.trim())
+        let keep = if name == "current" {
+            true
+        } else if name == "all" || name == "mixes" || (safe_playlist_name(name) && is_dir(std.path.join(ctx.music_root, name))) {
+            match move cur_db {
+                .Some(db) => {
+                    let ok = ensure_playlist_m3u_with(mut db, m3u_ctx, name)
+                    cur_db = .Some(db)
+                    ok
+                },
+                .None => {
+                    cur_db = .None
+                    ensure_playlist_m3u_no_db(m3u_ctx, name)
+                },
+            }
+        } else if safe_playlist_name(name) && (std.sys.Fs.exists(std.path.join(ctx.playlist_dir, "$name.m3u")) ?? false) {
+            true
+        } else if artist_stars.contains(lower) || album_stars.contains(lower) || label_stars.contains(lower) {
+            true
+        } else {
+            match move cur_db {
+                .Some(db) => {
+                    let tag_hits = (try paths_for_tag_with(mut db, name, liked_only_flag)).ok() ?? []
+                    cur_db = .Some(db)
+                    tag_hits.len() > 0
+                },
+                .None => {
+                    cur_db = .None
+                    false
+                },
+            }
+        }
+        if keep {
+            kept.push(name.clone())
+        }
+    }
+    if kept.len() != stars.len() {
+        let _ = try {
+            save_str_list(path, kept)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    cur_db
+}
+
+/// Playlist tiles: current, mixes, liked genres, tags, starred entities, extra m3u files.
+pub fn playlist_index(paths: Paths, current_count: i64) -> Vec<PlaylistRow> needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(paths.playlist_dir)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let prune_ctx = StarPruneContext {
+        state_dir: paths.state_dir.clone(),
+        playlist_dir: paths.playlist_dir.clone(),
+        music_root: paths.music_root.clone(),
+        likes_file: paths.likes_file.clone(),
+    }
+    let db_opt = prune_playlist_stars_opt(open_db_opt(paths.db), prune_ctx)
+    let pl_stars = load_star_set(paths.state_dir, "playlist-stars.json")
+    let rows: Vec<PlaylistRow> = []
+    let seen: Set<str> = Set.new()
+    rows.push(PlaylistRow {
+        name: "current",
+        count: current_count,
+        kind: "system",
+        starred: pl_stars.contains("current"),
+    })
+    let _ = seen.insert("current")
+    match move db_opt {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let mix_n = liked_mix_count_with(mut db)
+            if mix_n > 0 {
+                rows.push(PlaylistRow {
+                    name: "mixes",
+                    count: mix_n,
+                    kind: "system",
+                    starred: pl_stars.contains("mixes"),
+                })
+                let _ = seen.insert("mixes")
+            }
+            let genres = (try liked_genres_with(mut db)).ok() ?? []
+            for genre in genres {
+                if !reserved_playlist(genre.0) {
+                    let key = std.text.lower(genre.0.trim())
+                    rows.push(PlaylistRow {
+                        name: genre.0.clone(),
+                        count: genre.1,
+                        kind: "genre",
+                        starred: pl_stars.contains(key),
+                    })
+                    let _ = seen.insert(key)
+                }
+            }
+            let liked = liked_only(paths.state_dir)
+            let tags = (try tag_playlists_with(mut db, liked)).ok() ?? []
+            for tag in tags {
+                let key = std.text.lower(tag.0.trim())
+                if seen.insert(key.clone()) {
+                    rows.push(PlaylistRow {
+                        name: tag.0.clone(),
+                        count: tag.1,
+                        kind: "tag",
+                        starred: pl_stars.contains(key),
+                    })
+                }
+            }
+            let kinds: Vec<str> = ["artist", "album", "label"]
+            for kind in kinds {
+                let names = star_names(paths.state_dir, kind)
+                for name in names {
+                    let key = std.text.lower(name.trim())
+                    if seen.contains(key) || reserved_playlist(name) {
+                        continue
+                    }
+                    let entity_paths = if kind == "album" {
+                        (try paths_for_album_with(mut db, name, liked)).ok() ?? []
+                    } else if kind == "label" {
+                        (try paths_for_label_with(mut db, name, liked)).ok() ?? []
+                    } else {
+                        (try paths_for_artist_with(mut db, name, liked)).ok() ?? []
+                    }
+                    if entity_paths.len() > 0 {
+                        let _ = seen.insert(key.clone())
+                        rows.push(PlaylistRow {
+                            name: name.clone(),
+                            count: entity_paths.len().to_i64(),
+                            kind: kind.clone(),
+                            starred: pl_stars.contains(key),
+                        })
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let entries = std.sys.Fs.list(paths.playlist_dir) ?? []
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".m3u") {
+            let stem = entry.name[0..entry.name.len() - 4].clone()
+            let key = std.text.lower(stem.trim())
+            if stem.len() > 0 && !seen.contains(key) && stem != "all" && stem != "favorites" && stem != "current" && stem != "mixes" && stem != "current-blood" && !is_dir(std.path.join(paths.music_root, stem)) {
+                let m3u_paths = read_m3u(std.path.join(paths.playlist_dir, entry.name))
+                if m3u_paths.len() > 0 {
+                    let _ = seen.insert(key.clone())
+                    rows.push(PlaylistRow {
+                        name: stem,
+                        count: m3u_paths.len().to_i64(),
+                        kind: "user",
+                        starred: pl_stars.contains(key),
+                    })
+                }
+            }
+        }
+    }
+    sort_playlists(move rows)
+}
+
+priv struct TrackDeleteContext {
+    likes_file: str,
+    music_root: str,
+    playlist_dir: str,
+    state_dir: str,
+    path: str,
+}
+
+priv fn on_track_deleted_with(mut db: bsqlite.Database, ctx: TrackDeleteContext) needs { std.sys.Fs } {
+    let likes = likes_object(ctx.likes_file)
+    if likes_has(likes, ctx.path) {
+        let _ = try {
+            write_atomic_text(ctx.likes_file, likes_without(likes, ctx.path).encode())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    if ctx.playlist_dir.len() > 0 {
+        let entries = std.sys.Fs.list(ctx.playlist_dir) ?? []
+        for entry in entries {
+            if entry.kind is .File && entry.name.ends_with(".m3u") {
+                drop_m3u_path(std.path.join(ctx.playlist_dir, entry.name), ctx.path)
+            }
+        }
+        rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: ctx.playlist_dir.clone(), name: "all", mark: "", likes_file: ctx.likes_file.clone() })
+        rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: ctx.playlist_dir.clone(), name: "mixes", mark: "", likes_file: ctx.likes_file.clone() })
+        let genre = genre_from_path(ctx.music_root, ctx.path)
+        if genre.len() > 0 {
+            rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: ctx.playlist_dir.clone(), name: genre, mark: "genre", likes_file: ctx.likes_file.clone() })
+        }
+    }
+    forget_track_order(ctx.state_dir, ctx.path)
+}
+
+/// Rewrites playlist order and regenerates auto lists after tracks move.
+pub fn on_tracks_moved(paths: Paths, moves: std.json.Value) needs { std.sys.Fs } {
+    if !moves.is_array() || moves.len() == 0 {
+        return
+    }
+    let move_map: Map<str, str> = Map.new()
+    let genre_set: Set<str> = Set.new()
+    let genres: Vec<str> = []
+    for i in 0..moves.len() {
+        match moves.at_view(i) {
+            .Some(item) => {
+                let from = json_tag(item, "from")
+                let to = json_tag(item, "to")
+                if from.len() > 0 && to.len() > 0 {
+                    move_map.insert(from.clone(), to.clone())
+                }
+                let from_genre = genre_from_path(paths.music_root, from)
+                let to_genre = genre_from_path(paths.music_root, to)
+                if from_genre.len() > 0 && genre_set.insert(from_genre.clone()) {
+                    genres.push(from_genre)
+                }
+                if to_genre.len() > 0 && genre_set.insert(to_genre.clone()) {
+                    genres.push(to_genre)
+                }
+            },
+            .None => {},
+        }
+    }
+    if paths.state_dir.len() > 0 {
+        let file = std.path.join(paths.state_dir, "playlist-track-order.json")
+        let current = load_json_file(file)
+        let o = std.json.object()
+        let changed = false
+        match current {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let kept: Vec<str> = []
+                    if values[i].is_array() {
+                        for j in 0..values[i].len() {
+                            match values[i].at_view(j) {
+                                .Some(item) => {
+                                    let value = item.as_str() ?? ""
+                                    if value.len() > 0 {
+                                        let next = match move_map.get_view(value) {
+                                            .Some(mapped) => mapped.to_owned(),
+                                            .None => value.clone(),
+                                        }
+                                        if next != value {
+                                            changed = true
+                                        }
+                                        kept.push(next)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                    o.push(keys[i].clone(), strs_json(kept))
+                }
+            },
+            _ => {},
+        }
+        if changed {
+            let encoded = o.finish().encode()
+            encoded.push("\n")
+            let _ = try {
+                write_atomic_text(file, encoded)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        }
+    }
+    if paths.playlist_dir.len() == 0 {
+        return
+    }
+    let likes_file = if paths.state_dir.len() > 0 { std.path.join(paths.state_dir, "likes.json") } else { "" }
+    match open_db_opt(paths.db) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: "all", mark: "", likes_file: likes_file.clone() })
+            rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: "mixes", mark: "", likes_file: likes_file.clone() })
+            for genre in genres {
+                rewrite_generated_m3u_with(mut db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: genre.clone(), mark: "genre", likes_file: likes_file.clone() })
+            }
+        },
+        .None => {
+            rewrite_generated_m3u(paths.db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: "all", mark: "", likes_file: likes_file.clone() })
+            rewrite_generated_m3u(paths.db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: "mixes", mark: "", likes_file: likes_file.clone() })
+            for genre in genres {
+                rewrite_generated_m3u(paths.db, GeneratedM3u { playlist_dir: paths.playlist_dir.clone(), name: genre.clone(), mark: "genre", likes_file: likes_file.clone() })
+            }
+        },
+    }
+}
+
+/// Deletes a library audio file under the music root and drops its cache rows.
+pub fn delete_track(paths: Paths, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, Missing } {
+    let clean = clean_path(path)
+    if clean.len() == 0 || !under_dir(clean, paths.music_root) || !is_audio_name(clean) || is_dir(clean) {
+        fail Missing { path: path.clone() }
+    }
+    if !(std.sys.Fs.exists(clean) ?? false) {
+        fail Missing { path: path.clone() }
+    }
+    std.sys.Fs.remove(clean)?
+    let db = open_rw(paths.db)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate({ mut tx =>
+        delete_fts_track_with(mut tx, clean)
+        exec_sql_with(mut tx, "DELETE FROM track_tags WHERE path=?", [bsqlite.OwnedVal.text(clean)])?
+        exec_sql_with(mut tx, "DELETE FROM waveforms WHERE path=?", [bsqlite.OwnedVal.text(clean)])?
+        exec_sql_with(mut tx, "DELETE FROM tracks WHERE path=?", [bsqlite.OwnedVal.text(clean)])?
+    })?
+    on_track_deleted_with(mut db, TrackDeleteContext {
+        likes_file: paths.likes_file.clone(),
+        music_root: paths.music_root.clone(),
+        playlist_dir: paths.playlist_dir.clone(),
+        state_dir: paths.state_dir.clone(),
+        path: clean.clone(),
+    })
+    clean
+}

@@ -1,0 +1,560 @@
+namespace player
+
+priv fn is_http_url(raw: str) -> bool {
+    remote.valid_https_url(raw)
+}
+
+priv fn url_after_scheme(raw: str) -> str {
+    if !is_http_url(raw) {
+        return ""
+    }
+    slice_from(raw.trim(), 8)
+}
+
+priv fn url_host(raw: str) -> str {
+    let rest = url_after_scheme(raw)
+    let end = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            break i
+        }
+    } else {
+        rest.len()
+    }
+    let lower = std.text.lower(rest[0..end])
+    if lower.starts_with("www.") {
+        return slice_from(lower, 4)
+    }
+    lower
+}
+
+priv fn url_path(raw: str) -> str {
+    let rest = url_after_scheme(raw)
+    let start = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' {
+            break i
+        }
+        if b == '?' || b == '#' {
+            return ""
+        }
+    } else {
+        return ""
+    }
+    let end = for i in start..rest.len() {
+        let b = rest.byte(i)
+        if b == '?' || b == '#' {
+            break i
+        }
+    } else {
+        rest.len()
+    }
+    rest[start..end].trim()
+}
+
+priv fn url_query_value(raw: str, key: str) -> str {
+    let marker = "$key="
+    let at = try {
+        raw.find(marker)?
+    } catch {
+        std.NotFound {} => raw.len(),
+    }
+    if at >= raw.len() {
+        return ""
+    }
+    if at > 0 {
+        let prev = raw.byte(at - 1)
+        if prev != '?' && prev != '&' {
+            return ""
+        }
+    }
+    let start = at + marker.len()
+    let end = for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b == '&' || b == '#' {
+            break i
+        }
+    } else {
+        raw.len()
+    }
+    raw[start..end].trim()
+}
+
+priv fn path_trimmed(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) != '/' {
+            start = i
+            break
+        }
+        start = i + 1
+    }
+    let end = path.len()
+    loop (i: u64 = path.len()) {
+        if i == 0 {
+            break
+        }
+        if path.byte(i - 1) != '/' {
+            end = i
+            break
+        }
+        end = i - 1
+        continue(i - 1)
+    }
+    if start >= end {
+        return ""
+    }
+    path[start..end].clone()
+}
+
+priv fn supported_download_url(raw: str) -> bool {
+    let url = raw.trim()
+    if !is_http_url(url) {
+        return false
+    }
+    let host = url_host(url)
+    if host == "youtu.be" {
+        return !remote.youtube_id(url).is_empty()
+    }
+    if host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" {
+        if !remote.youtube_id(url).is_empty() {
+            return true
+        }
+        return !url_query_value(url, "list").is_empty()
+    }
+    if host == "on.soundcloud.com" || host == "soundcloud.com" || host == "m.soundcloud.com" {
+        return !path_trimmed(url_path(url)).is_empty()
+    }
+    false
+}
+
+priv fn first_http_url(args: Vec<str>, start: u64) -> str {
+    for i in start..args.len() {
+        if args[i] == "--no-import" || args[i] == "--import" {
+            continue
+        }
+        let trimmed = args[i].trim()
+        if is_http_url(trimmed) {
+            return trimmed
+        }
+    }
+    ""
+}
+
+priv fn plan_download(args: Vec<str>, start: u64) -> (str, str) {
+    if start < args.len() && std.text.lower(args[start]) == "url" {
+        return ("usage", "")
+    }
+    let url = first_http_url(args, start)
+    if !url.is_empty() {
+        if !supported_download_url(url) {
+            return ("unsupported", url)
+        }
+        return ("url", url)
+    }
+    if start >= args.len() || has_flag(args, "--import") {
+        return ("likes", "")
+    }
+    ("usage", "")
+}
+
+priv fn cmd_download(env: paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    let (kind, url) = plan_download(args, start)
+    match kind {
+        "likes" => {
+            let params = std.json.object()
+            if has_flag(args, "--import") {
+                params.push("import", std.json.Value.Bool(true))
+            }
+            ipc_json(env, "job.likes_sync", params.finish())?
+        },
+        "url" => {
+            let params = std.json.object()
+            params.push("url", std.json.Value.Str(url))
+            if has_flag(args, "--no-import") {
+                params.push("import", std.json.Value.Bool(false))
+            }
+            ipc_json(env, "job.download", params.finish())?
+        },
+        "unsupported" => {
+            say_err("unsupported download url (youtube or soundcloud only)")
+            1
+        },
+        _ => {
+            say_err("usage: evoplayer download <youtube-or-soundcloud-url> [--no-import]")
+            1
+        },
+    }
+}
+
+priv fn cmd_likes(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    if args.len() >= 2 && args[1] == "sync" {
+        let params = std.json.object()
+        if has_flag(args, "--import") {
+            params.push("import", std.json.Value.Bool(true))
+        }
+        return ipc_json(env, "job.likes_sync", params.finish())?
+    }
+    say_err("usage: evoplayer likes sync [--import]")
+    1
+}
+
+priv fn cmd_job(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    if args.len() < 2 {
+        say_err("usage: evoplayer job <status|cancel> [--json]")
+        return 1
+    }
+    match args[1] {
+        "status" => {
+            match call_if_up(env, "job.status", std.json.Value.Null)? {
+                .Some(resp) => {
+                    std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+                    if !resp.ok {
+                        say_err("${resp.error}")
+                        1
+                    } else {
+                        0
+                    }
+                },
+                .None => {
+                    std.sys.Stdio.write_out("{\"status\":\"idle\"}\n")?
+                    0
+                },
+            }
+        },
+        "cancel" | "stop" => ipc_json(env, "job.cancel", std.json.Value.Null)?,
+        _ => {
+            say_err("unknown job command: ${args[1]}")
+            1
+        },
+    }
+}
+
+priv fn print_discover(data: std.json.Value) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let artist = json_str(data, "seed_artist")
+    let title = json_str(data, "seed_title")
+    let seed = artist.clone()
+    if !title.is_empty() {
+        if !seed.is_empty() {
+            seed.push(" — ")
+        }
+        seed.push(title)
+    }
+    if !seed.is_empty() {
+        std.sys.Stdio.write_out("similar to $seed\n")?
+    }
+    match data.get_view("tracks") {
+        .Some(list) => {
+            if list.len() == 0 {
+                std.sys.Stdio.write_out("nothing new\n")?
+                return 0
+            }
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let id = json_i64(item, "id", 0)
+                        let duration = json_f64(item, "duration", 0.0)
+                        let label = json_str(item, "artist")
+                        let track_title = json_str(item, "title")
+                        if !track_title.is_empty() {
+                            if !label.is_empty() {
+                                label.push(" — ")
+                            }
+                            label.push(track_title)
+                        }
+                        let line = ""
+                        std.text.push_i64(mut line, id)
+                        line.push("\t")
+                        line.push(playback.format_time(duration))
+                        line.push("\t")
+                        line.push(label)
+                        std.sys.Stdio.write_out("$line\n")?
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => std.sys.Stdio.write_out("nothing new\n")?,
+    }
+    0
+}
+
+priv fn cmd_discover(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    if args.len() >= 2 && (args[1] == "keep" || args[1] == "dismiss" || args[1] == "preview") {
+        let id = if args.len() >= 3 { parse_i64_opt(args[2]) ?? 0 } else { 0 }
+        if id == 0 {
+            say_err("usage: evoplayer discover ${args[1]} <id>")
+            return 1
+        }
+        let params = std.json.object()
+        params.push("id", std.json.Value.from_i64(id))
+        let method = if args[1] == "keep" {
+            "discover.keep"
+        } else if args[1] == "dismiss" {
+            "discover.dismiss"
+        } else {
+            "discover.preview"
+        }
+        return ipc_json(env, method, params.finish())?
+    }
+    let st = call_or_start(env, "state.get", std.json.Value.Null)?
+    let path = json_str(st.data, "path")
+    if path.is_empty() {
+        say_err("evoplayer: nothing playing")
+        return 1
+    }
+    let params = std.json.object()
+    params.push("path", std.json.Value.Str(path))
+    let resp = call_or_start(env, "discover.list", params.finish())?
+    if !resp.ok {
+        say_err("${resp.error}")
+        return 1
+    }
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+        return 0
+    }
+    print_discover(resp.data)?
+}
+
+priv fn escape_lucene_quoted(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bytes: [u8] = raw
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str(move out) ?? raw.clone()
+}
+
+priv fn lastfm_query(args: Vec<str>) -> str {
+    let artist = escape_lucene_quoted(args[2])
+    let title = escape_lucene_quoted(args[3])
+    let query = "artist:\"$artist\" AND recording:\"$title\""
+    if args.len() >= 5 && !args[4].starts_with("-") {
+        let album = escape_lucene_quoted(args[4])
+        query.push(" AND release:\"$album\"")
+    }
+    query
+}
+
+priv fn cmd_lastfm(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() < 4 || args[1] != "recording-mbid" {
+        say_err("usage: evoplayer lastfm recording-mbid <artist> <title> [album]")
+        return 1
+    }
+    let query = lastfm_query(args)
+    let body = try {
+        proc.capture("curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "evoplayer/1.0 (local scrobbler)", "--max-time", "15", "-G", "--data-urlencode", "query=$query", "--data-urlencode", "fmt=json", "--data-urlencode", "limit=1", "--", "https://musicbrainz.org/ws/2/recording/"], 200000)?
+    } catch {
+        std.sys.IoError { .. } => {
+            say_err("evoplayer: musicbrainz request failed")
+            return 1
+        },
+        std.Malformed { .. } => {
+            say_err("evoplayer: musicbrainz request failed")
+            return 1
+        },
+    }
+    let parsed = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => {
+            say_err("evoplayer: musicbrainz response was not json")
+            return 1
+        },
+    }
+    let mbid = match parsed.get_view("recordings") {
+        .Some(list) => {
+            if list.len() == 0 {
+                ""
+            } else {
+                match list.at_view(0) {
+                    .Some(item) => json_str(item, "id"),
+                    .None => "",
+                }
+            }
+        },
+        .None => "",
+    }
+    if mbid.is_empty() {
+        say_err("evoplayer: not found")
+        return 1
+    }
+    std.sys.Stdio.write_out("$mbid")?
+    0
+}
+
+priv fn print_scrobble_recent(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let limit: i64 = 12
+    for i in 2..args.len() {
+        if args[i] != "--json" {
+            limit = parse_i64_opt(args[i]) ?? limit
+        }
+    }
+    let rows = library.jsonlog_recent(std.path.join(env.state_dir, "scrobble.jsonl"), limit)
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${rows.encode()}\n")?
+        return 0
+    }
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            match rows.at_view(i) {
+                .Some(item) => {
+                    let artist = json_str(item, "artist")
+                    let title = json_str(item, "title")
+                    std.sys.Stdio.write_out("$artist — $title\n")?
+                },
+                .None => {},
+            }
+        }
+    }
+    0
+}
+
+priv fn cmd_scrobble(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+    if args.len() < 2 {
+        say_err("usage: evoplayer scrobble auth|token|now-playing|submit|recent|touch")
+        return 1
+    }
+    match args[1] {
+        "auth" => {
+            let url = remote.lastfm_auth_url()
+            if url.is_empty() {
+                say_err("evoplayer: set LASTFM_API_KEY and LASTFM_API_SECRET in pass")
+                return 1
+            }
+            std.sys.Stdio.write_out("open: $url\n")?
+            std.sys.Stdio.write_out("after approving, copy the token from the redirect URL and run:\n")?
+            std.sys.Stdio.write_out("  evoplayer scrobble token <token>\n")?
+            let _ = try {
+                proc.run("xdg-open", [url])?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        },
+        "token" => {
+            if args.len() < 3 {
+                say_err("usage: evoplayer scrobble token <token>")
+                return 1
+            }
+            let session = remote.lastfm_session(args[2])
+            if session.is_empty() {
+                say_err("evoplayer: last.fm auth failed")
+                return 1
+            }
+            std.sys.Stdio.write_out("evoplayer: session key: $session\n")?
+            0
+        },
+        "recent" => print_scrobble_recent(env, args)?,
+        "now-playing" | "nowplaying" => ipc_json(env, "scrobble.now_playing", std.json.Value.Null)?,
+        "submit" => {
+            let started = flag_i64(args, "--started", 0)
+            let params = std.json.object()
+            params.push("started", std.json.Value.from_i64(started))
+            ipc_json(env, "scrobble.submit", params.finish())?
+        },
+        "touch" => {
+            let resp = call_or_start(env, "state.get", std.json.Value.Null)?
+            let path = json_str(resp.data, "path")
+            if path.is_empty() {
+                return 0
+            }
+            let track = library.ScrobbleTrack {
+                path: path,
+                artist: json_str(resp.data, "artist"),
+                title: json_str(resp.data, "title"),
+                album: json_str(resp.data, "album"),
+            }
+            library.scrobble_touch(std.path.join(env.state_dir, "scrobble.jsonl"), track)?
+            0
+        },
+        _ => {
+            say_err("usage: evoplayer scrobble auth|token|now-playing|submit|recent|touch")
+            1
+        },
+    }
+}
+
+priv fn cmd_soundcloud(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        say_err("usage: evoplayer soundcloud search|refresh-art")
+        return 1
+    }
+    match args[1] {
+        "search" => {
+            let query = ""
+            for i in 2..args.len() {
+                if args[i] != "--json" {
+                    if !query.is_empty() {
+                        query.push(" ")
+                    }
+                    query.push(args[i])
+                }
+            }
+            if query.trim().is_empty() {
+                say_err("usage: evoplayer soundcloud search [--json] <query>")
+                return 1
+            }
+            let data = remote.search_tracks(env.music_config, query, 12)
+            if has_flag(args, "--json") {
+                std.sys.Stdio.write_out("${data.encode()}\n")?
+                return 0
+            }
+            match data.get_view("tracks") {
+                .Some(list) => {
+                    for i in 0..list.len() {
+                        match list.at_view(i) {
+                            .Some(item) => {
+                                let artist = json_str(item, "artist")
+                                let title = json_str(item, "title")
+                                std.sys.Stdio.write_out("$artist — $title\n")?
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            0
+        },
+        "refresh-art" => {
+            let limit = flag_i64(args, "--limit", 0)
+            let (queued, updated, failed) = remote.refresh_dump_art(env.library_db, env.cache_dir, env.music_root, limit)
+            std.sys.Stdio.write_out("queued $queued, updated $updated, cleared 0, failed $failed\n")?
+            0
+        },
+        _ => {
+            say_err("usage: evoplayer soundcloud search|refresh-art")
+            1
+        },
+    }
+}
+
+priv fn cmd_history(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] != "report" {
+        say_err("usage: evoplayer history report")
+        return 1
+    }
+    let week = flag_value(args, "--week")
+    let limit = flag_i64(args, "--limit", 12)
+    let report = remote.history_report(std.path.join(env.cache_dir, "history"), std.path.join(env.state_dir, "scrobble.jsonl"), week, limit)
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${report.encode()}\n")?
+        return 0
+    }
+    match report.get_view("totals") {
+        .Some(totals) => {
+            let scrobbles = json_i64(totals, "scrobbles", 0)
+            let artists = json_i64(totals, "artists", 0)
+            std.sys.Stdio.write_out("scrobbles: $scrobbles artists: $artists\n")?
+        },
+        .None => std.sys.Stdio.write_out("scrobbles: 0 artists: 0\n")?,
+    }
+    0
+}
