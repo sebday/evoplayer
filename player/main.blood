@@ -3,7 +3,7 @@ namespace player
 pub const VERSION: str = "0.0.0-blood"
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("usage: evoplayer [command] [args]\n\nrunning evoplayer with no arguments (or `evoplayer tui`) starts the daemon if needed and opens the terminal UI.\n\ncommands:\n  ui:       (default) | tui\n  daemon:   serve | start | restart | daemon stop | version\n  playback: status | open | toggle | next | prev | stop | seek | load | volume | shuffle | repeat | queue | current | eq | viz\n  library:  library | find | meta | browse | genres | tracks | cache | stats | tags | config | like | playlist | art | sort | warm | vinyl | placement | jsonlog\n  remote:   download | likes | job | discover | scrobble | lastfm | soundcloud | history\n")?
+    std.sys.Stdio.write_out("usage: evoplayer <command> [args]\n\nheadless Blood music daemon and CLI (the terminal UI lives in evoshell).\n\ncommands:\n  daemon:   serve | start | restart | daemon stop | version\n  playback: status | open | toggle | next | prev | stop | seek | load | volume | shuffle | repeat | queue | current | eq | viz\n  library:  library | find | meta | browse | genres | tracks | cache | stats | tags | config | like | playlist | art | sort | warm | vinyl | placement | jsonlog\n  remote:   download | likes | job | discover | scrobble | lastfm | soundcloud | history\n")?
 }
 
 /// Handles commands that need neither `paths.load()` nor a thread pool.
@@ -55,7 +55,7 @@ priv fn normalize_playback_args(move args: Vec<str>) -> Option<Vec<str>> needs {
     }
 }
 
-priv fn dispatch_cmd(env: paths.Env, move args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn dispatch_cmd(env: paths.Env, move args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let .Some(argv) = normalize_playback_args(move args) else { return 1 }
     let cmd = argv[0].clone()
     match cmd {
@@ -109,19 +109,21 @@ priv fn dispatch_cmd(env: paths.Env, move args: Vec<str>) -> u8 needs { std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.Log.Null } {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.Log.Null } {
         try {
             let args = std.os.args()
-            if args.len() > 0 {
-                if fast_cmd(args)? is .Some(code) {
-                    return code
-                }
+            if args.len() == 0 {
+                print_help()?
+                return 1
+            }
+            if fast_cmd(args)? is .Some(code) {
+                return code
+            }
+            if args[0] == "tui" {
+                say_err("evoplayer: TUI has moved to evoshell (launch via evoshell/bin/evoplayer)")
+                return 1
             }
             let env = paths.load()
-            if args.len() == 0 || args[0] == "tui" {
-                let _ = start_daemon(env)
-                return termui.run_tui()
-            }
             if args[0] == "_job" {
                 return provide { std.tasks.PoolTasks } { run_job(env, args)? }
             }

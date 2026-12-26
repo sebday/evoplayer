@@ -49,7 +49,7 @@ priv fn print_saved(env: paths.Env, status: bool, json_out: bool) -> u8 needs { 
     0
 }
 
-priv fn cmd_status(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_status(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let json_out = has_flag(args, "--json")
     match call_if_up(env, "state.get", std.json.Value.Null)? {
         .Some(resp) => print_live_status(resp, json_out)?,
@@ -57,7 +57,7 @@ priv fn cmd_status(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, s
     }
 }
 
-priv fn cmd_open(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_open(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let json_out = has_flag(args, "--json")
     match call_if_up(env, "state.get", std.json.Value.Null)? {
         .Some(resp) => {
@@ -73,7 +73,7 @@ priv fn cmd_open(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std
     }
 }
 
-priv fn wait_stopped(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn wait_stopped(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     for _ in 0..50 {
         let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
         let state = json_str(resp.data, "state")
@@ -86,7 +86,7 @@ priv fn wait_stopped(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, st
     1
 }
 
-priv fn wait_for_track(env: paths.Env, path: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn wait_for_track(env: paths.Env, path: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     for _ in 0..50 {
         let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
         let current = json_str(resp.data, "path")
@@ -104,7 +104,7 @@ priv fn wait_for_track(env: paths.Env, path: str) -> u8 needs { std.sys.Unix, st
     1
 }
 
-priv fn cmd_stop(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_stop(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     match call_if_up(env, "playback.stop", std.json.Value.Null)? {
         .None => 0,
         .Some(resp) => {
@@ -117,7 +117,7 @@ priv fn cmd_stop(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sy
     }
 }
 
-priv fn cmd_seek(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_seek(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let sec = if args.len() >= 2 { args[1].clone() } else { "0" }
     let .Some(seconds) = parse_f64_opt(sec) else {
         say_err("invalid seek seconds: $sec")
@@ -133,7 +133,7 @@ priv fn cmd_seek(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std
     0
 }
 
-priv fn cmd_load(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_load(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let path = first_non_flag_from(args, 1)
     if path.is_empty() {
         say_err("usage: evoplayer load <path> [--folder] [--json]")
@@ -175,7 +175,7 @@ priv fn cmd_load(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std
     print_live_status(st, has_flag(args, "--json"))?
 }
 
-priv fn cmd_toggle_mode(env: paths.Env, mode_name: str, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_toggle_mode(env: paths.Env, mode_name: str, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let mode = if args.len() >= 2 { args[1].clone() } else { "toggle" }
     if mode != "on" && mode != "off" && mode != "toggle" {
         say_err("unknown $mode_name mode: $mode")
@@ -195,7 +195,7 @@ priv fn cmd_toggle_mode(env: paths.Env, mode_name: str, args: Vec<str>) -> u8 ne
     ipc_json(env, method, params.finish())?
 }
 
-priv fn cmd_volume(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_volume(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     if args.len() < 2 {
         let params = std.json.object()
         params.push("delta", std.json.Value.from_i64(0))
@@ -241,7 +241,7 @@ priv fn print_up_next(data: std.json.Value) -> u8 needs { std.sys.Stdio } fails 
     0
 }
 
-priv fn cmd_queue_extend(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_queue_extend(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let resp = call_or_start(env, "state.get", std.json.Value.Null)?
     if json_bool(resp.data, "shuffle", false) {
         if has_flag(args, "--json") {
@@ -298,7 +298,7 @@ priv fn cmd_queue_extend(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.U
     0
 }
 
-priv fn cmd_queue(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_queue(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     if args.len() < 2 {
         say_err("usage: evoplayer queue <append|play|extend|up-next>")
         return 1
@@ -360,7 +360,7 @@ priv fn cmd_queue(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, st
     }
 }
 
-priv fn cmd_current(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_current(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     if args.len() >= 2 && args[1] == "save" {
         let given: u64 = 0
         let paths: Vec<str> = []
@@ -427,7 +427,7 @@ priv fn cmd_current(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, 
     if resp.ok { 0 } else { 1 }
 }
 
-priv fn cmd_eq(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_eq(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     if args.len() >= 2 && args[1] == "reset" {
         return ipc_json(env, "eq.reset", std.json.Value.Null)?
     }
@@ -441,7 +441,7 @@ priv fn cmd_eq(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.s
     ipc_json(env, "eq.get", std.json.Value.Null)?
 }
 
-priv fn cmd_viz_stream(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn cmd_viz_stream(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let fps = flag_i64(args, "--fps", 30)
     let wait: i64 = if fps <= 0 { 33 } else if fps > 60 { 16 } else { 1000 / fps }
     let s = ipc.Stream.connect(env.socket_path, true)
@@ -482,7 +482,7 @@ priv fn cmd_viz_stream(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Uni
     }
 }
 
-priv fn cmd_viz(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn cmd_viz(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     if args.len() < 2 {
         say_err("usage: evoplayer viz <apply|stream|get>")
         return 1

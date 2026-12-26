@@ -223,6 +223,16 @@ priv fn flush_pending(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
     }
 }
 
+priv fn check_peercred(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let .Some(my_uid) = std.os.current_euid() else { return false }
+    try {
+        let peer = std.sys.Unix.peer(fd)?
+        peer.uid() == my_uid
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Unix, std.sys.Net } {
     loop {
         let l = std.os.from_raw(listener)
@@ -235,6 +245,10 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs
         match move next {
             .None => break,
             .Some(client) => {
+                if !check_peercred(client) {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
                 let nb_ok = try {
                     std.sys.Net.set_nonblocking(client, true)?
                     true

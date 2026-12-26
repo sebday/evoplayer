@@ -14,8 +14,6 @@ Package {
         Dep { name: "playback", source: .Path { path: "../playback" } }
         Dep { name: "remote", source: .Path { path: "../remote" }, caps: [.Clock, .Fs, .Stdio, .Process, .Env] }
         Dep { name: "config", source: .Path { path: "../config" }, caps: [.Fs, .Env, .Process] }
-        Dep { name: "termui", source: .Path { path: "../termui" }, caps: [.Clock, .Env, .Fs, .Stdio, .Tty], allow_ffi: true }
-        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
 }

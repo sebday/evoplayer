@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Build native Blood evoplayer (daemon + CLI + embedded TUI) and MPRIS bridge, then link binaries + desktop entry.
+# Build native headless Blood evoplayer (daemon + CLI) and MPRIS bridge, then link binaries.
 set -euo pipefail
 
 EVOPLAYER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${EVOPLAYER_ROOT}/.build"
 LOCAL_BIN="${HOME}/.local/bin"
 EVOPLAYER_LIB="${HOME}/.local/lib/evoplayer"
-DESKTOP_DST="${XDG_DATA_HOME:-$HOME/.local/share}/applications/evoplayer.desktop"
 
 export PATH="${HOME}/.blood/bin:${PATH}"
 
@@ -57,10 +56,6 @@ if command -v go >/dev/null 2>&1; then
       link_path "$stale" "${BUILD_DIR}/evoplayer"
     fi
   fi
-fi
-
-if [[ -f "${EVOPLAYER_ROOT}/share/evoplayer.desktop" ]]; then
-  link_path "$DESKTOP_DST" "${EVOPLAYER_ROOT}/share/evoplayer.desktop"
 fi
 
 echo "binary: ${LOCAL_BIN}/evoplayer -> ${EVOPLAYER_LIB}/evoplayer -> ${BUILD_DIR}/evoplayer"

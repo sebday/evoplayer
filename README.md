@@ -2,7 +2,7 @@
 
 Inspired by Bjarne's terminal music player, I made a local player with just the features I want and use. I used SoundCloud for years and ignored my local collection — this is so I enjoy my local library again.
 
-Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`): a native music daemon, CLI, embedded terminal UI (`pkg/tui` + Kitty/half-block artwork + Braille waveform), DSP/EQ engine, SQLite library, and MPRIS2 bridge. The previous GPU desktop panel (`evoplayer-panel`) is archived on the `evoplayer-gui` branch in [sebday/evoshell](https://github.com/sebday/evoshell), and the previous Go + Quickshell implementation is preserved on the [`quickshell`](https://github.com/sebday/evoplayer/tree/quickshell) branch.
+Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`): a pure headless native music daemon, CLI, DSP/EQ engine, SQLite library, and MPRIS2 bridge. The terminal UI (`evoplayer`) lives in [sebday/evoshell](https://github.com/sebday/evoshell) alongside the bar popout (and the previous GPU desktop panel is archived on its `evoplayer-gui` branch). The previous Go + Quickshell implementation is preserved on the [`quickshell`](https://github.com/sebday/evoplayer/tree/quickshell) branch.
 
 - Related tracks are pulled from SoundCloud and can be added to the local library.
 - Genres, Artists, Albums, Labels, and Years are all linked into their own pages.
@@ -14,21 +14,19 @@ Evoplayer is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.22`):
 ## Layout
 
 ```
-workspace.blood    Blood workspace manifest (11 workspace packages)
-player/            Unified CLI, daemon & default TUI entry point (evoplayer)
-daemon/            Unix socket server, event push, watcher, FFT viz, job dispatch
+workspace.blood    Blood workspace manifest (10 headless workspace packages)
+player/            Unified headless CLI & daemon entry point (evoplayer)
+daemon/            Unix socket server (SO_PEERCRED + S_ISSOCK), event push, watcher, FFT viz, job dispatch
 playback/          Queue state, ffmpeg -> PCM -> pacat engine, 10-band biquad EQ
 library/           Pure-Blood SQLite (bsqlite) + FTS5 index, parallel scan, tags, playlists
-ipc/               Newline-delimited JSON RPC & streaming event client
+ipc/               Newline-delimited JSON RPC (Poll-bounded timeouts) & streaming event client
 jobs/              Background job runner (scan, import, downloads, likes sync, art)
 remote/            SoundCloud, YouTube, Discogs, and Last.fm integrations
 config/            music.toml, EQ presets, and visualizer settings
 paths/             XDG / runtime / state / socket path resolution
-proc/              Bounded subprocess execution
-termui/            Native Blood terminal UI (pkg/tui fieldsets, Braille waveform, Kitty art)
+proc/              Bounded interleaved subprocess execution
 mpris/             D-Bus MPRIS2 bridge (org.mpris.MediaPlayer2.evoplayer)
-scripts/           install (builds --release --lto thin binaries & symlinks)
-share/             evoplayer.desktop entry
+scripts/           install (builds --release --lto thin headless binaries & symlinks atomically)
 ```
 
 ## Architecture
@@ -38,12 +36,13 @@ The panel, CLI, and MPRIS bridge all talk to one single-threaded daemon over `$X
 - **Playback & DSP (`playback/`)**: Decodes with `ffmpeg` to 48 kHz PCM, runs an in-process 10-band stereo biquad EQ (verified zero-heap-alloc via `@budget(max_heap_allocs: 0)`), keeps a real-time paced sample ring (`~15 ms` A/V sync) for the 4096-point FFT visualizer, and outputs through low-latency `pacat`.
 - **Library (`library/`)**: Pure-Blood `bsqlite` SQLite store under `~/.cache/evoplayer/library.sqlite3` with FTS5 full-text search, automatic WAL checkpointing, and parallel multi-core metadata scanning via `std.tasks.par_map`.
 - **Live auto-indexing & logging (`daemon/`)**: Native `inotify` watching on the music library and incoming folder via `pkg/watch` (debounced auto-scan on audio changes), plus structured rotating JSON logs at `<state_dir>/daemon-blood.log` via `pkg/log`.
-- **Terminal UI (`termui/`)**: Embedded directly into `evoplayer` (`evoplayer` with no args or `evoplayer tui`), featuring live theme loading, btop-style rounded fieldset borders and notched labels, a 2×4 Braille waveform/spectrum seekbar, Kitty & half-block cover art, and a centered `?` help modal.
+- **Terminal UI**: Lives in [sebday/evoshell](https://github.com/sebday/evoshell) (`evoshell/evoplayer/`), connecting to this daemon over the same Unix IPC socket.
 - **Jobs & remote (`jobs/`, `remote/`)**: Downloads (`yt-dlp`), SoundCloud likes sync & discovery, Discogs artwork, Last.fm scrobbling (`pass` secrets), and cache rebuilds run via `evoplayer _job`.
 
 ```mermaid
 flowchart TB
-  cli["CLI & TUI (evoplayer)"]
+  cli["CLI (evoplayer)"]
+  tui["TUI (evoshell)"]
   mpris["MPRIS2 Bridge"]
 
   subgraph daemon ["Daemon (evoplayer serve)"]
@@ -56,6 +55,7 @@ flowchart TB
   end
 
   cli --> ipc
+  tui --> ipc
   mpris --> ipc
   ipc --> play
   ipc --> lib
@@ -99,7 +99,7 @@ Measured on Linux (4-monitor RX 7600) comparing the previous Go + Quickshell sta
 bash scripts/install
 ```
 
-Builds the unified Blood binary (`evoplayer`, containing the daemon, CLI, and embedded TUI) and MPRIS2 bridge (`evoplayer-mpris`) with `--release --lto thin` into `.build/` and links them to `~/.local/bin/evoplayer`, `~/.local/lib/evoplayer/`, and `~/.local/share/applications/evoplayer.desktop`.
+Builds the headless Blood binary (`evoplayer`, containing the daemon and CLI) and MPRIS2 bridge (`evoplayer-mpris`) atomically with `--release --lto thin` into `.build/` and links them to `~/.local/bin/evoplayer` and `~/.local/lib/evoplayer/`.
 
 ## Testing & Benchmarks
 
@@ -111,31 +111,13 @@ blood test --engine vm -k "deterministic concurrency"     # deterministic fiber 
 blood bench -k bench_                                     # -O3 DSP & FFT benchmarks
 ```
 
-Pure Blood workspace (11 workspace packages with 12 locked dependencies — no `pkg/ui`, `wgpu-native`, or `BLOOD_CC` required).
-
-## TUI Shortcuts (`evoplayer`)
-
-- `Space` — play / pause (or click `▶`)
-- `n` / `p` — next / previous track
-- `j` / `k` / `↑` / `↓` — move selection (`PgUp`/`PgDn`, `Ctrl+d`/`Ctrl+u`, `g`/`G`, mouse wheel)
-- `Enter` / click — play track or open playlist / genre
-- Click waveform — seek directly to clicked position
-- `1`–`4` / `Tab` — switch view (`Queue`, `Playlists`, `Genres`, `Mixes`)
-- `/` — search library (`Enter` apply, `Esc` clear)
-- `l` / click `♥` — like / unlike track
-- `s` / `r` — toggle shuffle / repeat
-- `-` / `+` `=` — volume down / up
-- `?` / `Esc` / `q` — toggle help / go back / quit
+Pure headless Blood workspace (10 workspace packages — no `pkg/ui`, `pkg/tui`, `pkg/terminal`, or `BLOOD_CC` required).
 
 ## CLI
-
-With no arguments (or `evoplayer tui`), `evoplayer` starts the daemon if needed and opens the terminal UI.
 
 ### Player and daemon
 
 ```bash
-evoplayer                    # start daemon if needed and open TUI
-evoplayer tui                # explicit TUI launch
 evoplayer serve              # daemon only (playback, IPC, MPRIS, watcher, jobs)
 evoplayer start              # start daemon in background
 evoplayer restart

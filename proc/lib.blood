@@ -52,9 +52,17 @@ pub fn capture(program: str, args: Vec<str>, limit: u64) -> str needs { std.sys.
 }
 
 /// Runs a program with bytes piped to stdin and returns `(ok, stdout, stderr)`.
-/// Useful for passing secrets via stdin (e.g. `curl -K -`) instead of argv.
-pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> (bool, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = build_cmd(program, args, std.sys.Stream.Capture, std.sys.Stream.Capture, DEFAULT_TIMEOUT_NS)
+/// Interleaves timed reads on stdout and stderr while honoring `timeout_ns` (`0` = no timeout)
+/// so a child that fills stderr cannot deadlock.
+pub fn run_stdin_timeout(
+    program: str,
+    args: Vec<str>,
+    stdin_data: [u8],
+    limit: u64,
+    timeout_ns: u64,
+) -> (bool, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = build_cmd(program, args, std.sys.Stream.Capture, std.sys.Stream.Capture, timeout_ns)
+    let eff_timeout_ns = cmd.timeout_ns
     let opts = std.sys.SpawnOptions {
         stdin: .Pipe,
         stdout: .Capture,
@@ -63,7 +71,7 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
         reset_sigpipe: true,
     }
     let child = std.sys.spawn_io(cmd, opts)?
-    if stdin_data.len() > 0 {
+    if stdin_data.len() > 0u64 {
         let write_err: Option<std.sys.IoError> = try {
             std.sys.IoChild.write_all(mut child, stdin_data)?
             .None
@@ -77,80 +85,136 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
         }
     }
     std.sys.IoChild.close_stdin(mut child)
+
     let out_buf = std.bytes.Bytes.new()
     let err_buf = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let out_chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let out_eof = false
+    let err_eof = false
     let truncated = false
-    let out_err: Option<std.sys.IoError> = loop {
-        chunk.clear()
-        let step: ReadStep = try {
-            let n = std.sys.IoChild.read_stdout_some(mut child, mut chunk)?
-            if n == 0 { ReadStep.Eof } else { ReadStep.Data }
-        } catch {
-            err => {
-                if err.kind.is_interrupted() {
-                    ReadStep.Interrupted
-                } else {
-                    break .Some(err)
-                }
-            },
+    let timed_out = false
+    let last_progress = true
+    let has_timeout = eff_timeout_ns > 0u64
+    let deadline_ns = if has_timeout { std.sync.wait_clock_ns() + eff_timeout_ns } else { 0u64 }
+    let read_err: Option<std.sys.IoError> = .None
+
+    while (!out_eof || !err_eof) && !truncated && !timed_out && (read_err is .None) {
+        let now = if has_timeout { std.sync.wait_clock_ns() } else { 0u64 }
+        if has_timeout && now >= deadline_ns {
+            timed_out = true
+            break
         }
-        match step {
-            ReadStep.Eof => break .None,
-            ReadStep.Interrupted => continue,
-            ReadStep.Data => {
-                let rem = if out_buf.len() < limit { limit - out_buf.len() } else { 0u64 }
-                if chunk.len() > rem {
-                    if rem > 0 {
-                        out_buf.push_bytes(chunk.view_range(0, rem))
+        let progress = false
+        if !out_eof {
+            out_chunk.clear()
+            let base_step: u64 = if err_eof {
+                50_000_000u64
+            } else if last_progress {
+                500_000u64
+            } else {
+                20_000_000u64
+            }
+            let step_ns = if has_timeout {
+                let rem = if deadline_ns > now { deadline_ns - now } else { 1_000_000u64 }
+                std.num.min(base_step, rem)
+            } else {
+                base_step
+            }
+            let step: ReadStep = try {
+                let n = std.sys.IoChild.read_stdout_within(mut child, mut out_chunk, step_ns)?
+                if n == 0u64 { ReadStep.Eof } else { ReadStep.Data }
+            } catch {
+                err => {
+                    if err.kind == .TimedOut || err.kind == .WouldBlock || err.kind.is_interrupted() {
+                        ReadStep.Interrupted
+                    } else {
+                        read_err = .Some(err)
+                        ReadStep.Eof
                     }
-                    truncated = true
-                    break .None
-                }
-                out_buf.push_bytes(chunk.view_of())
-            },
-        }
-    }
-    if out_err is .Some(err) {
-        std.sys.IoChild.abort(move child)
-        fail err
-    }
-    if truncated {
-        std.sys.IoChild.abort(move child)
-        return (false, std.bytes.Bytes.into_str_lossy(move out_buf), "")
-    }
-    let err_cap = std.num.min(65536u64, limit - out_buf.len())
-    let err_err: Option<std.sys.IoError> = loop {
-        chunk.clear()
-        let step: ReadStep = try {
-            let n = std.sys.IoChild.read_stderr_some(mut child, mut chunk)?
-            if n == 0 { ReadStep.Eof } else { ReadStep.Data }
-        } catch {
-            err => {
-                if err.kind.is_interrupted() {
-                    ReadStep.Interrupted
-                } else {
-                    break .Some(err)
-                }
-            },
-        }
-        match step {
-            ReadStep.Eof => break .None,
-            ReadStep.Interrupted => continue,
-            ReadStep.Data => {
-                let rem = if err_buf.len() < err_cap { err_cap - err_buf.len() } else { 0u64 }
-                if chunk.len() > rem {
-                    if rem > 0 {
-                        err_buf.push_bytes(chunk.view_range(0, rem))
+                },
+            }
+            if read_err is .Some(_) {
+                break
+            }
+            match step {
+                ReadStep.Eof => out_eof = true,
+                ReadStep.Interrupted => {},
+                ReadStep.Data => {
+                    progress = true
+                    let used = out_buf.len() + err_buf.len()
+                    let rem = if used < limit { limit - used } else { 0u64 }
+                    if out_chunk.len() > rem {
+                        if rem > 0u64 {
+                            out_buf.push_bytes(out_chunk.view_range(0u64, rem))
+                        }
+                        truncated = true
+                        break
                     }
-                    truncated = true
-                    break .None
-                }
-                err_buf.push_bytes(chunk.view_of())
-            },
+                    out_buf.push_bytes(out_chunk.view_of())
+                },
+            }
         }
+        if !err_eof && !truncated && (read_err is .None) {
+            let now2 = if has_timeout { std.sync.wait_clock_ns() } else { 0u64 }
+            if has_timeout && now2 >= deadline_ns {
+                timed_out = true
+                break
+            }
+            err_chunk.clear()
+            let base_step: u64 = if out_eof {
+                50_000_000u64
+            } else if progress || last_progress {
+                500_000u64
+            } else {
+                20_000_000u64
+            }
+            let step_ns = if has_timeout {
+                let rem = if deadline_ns > now2 { deadline_ns - now2 } else { 1_000_000u64 }
+                std.num.min(base_step, rem)
+            } else {
+                base_step
+            }
+            let step: ReadStep = try {
+                let n = std.sys.IoChild.read_stderr_within(mut child, mut err_chunk, step_ns)?
+                if n == 0u64 { ReadStep.Eof } else { ReadStep.Data }
+            } catch {
+                err => {
+                    if err.kind == .TimedOut || err.kind == .WouldBlock || err.kind.is_interrupted() {
+                        ReadStep.Interrupted
+                    } else {
+                        read_err = .Some(err)
+                        ReadStep.Eof
+                    }
+                },
+            }
+            if read_err is .Some(_) {
+                break
+            }
+            match step {
+                ReadStep.Eof => err_eof = true,
+                ReadStep.Interrupted => {},
+                ReadStep.Data => {
+                    progress = true
+                    let used = out_buf.len() + err_buf.len()
+                    let total_rem = if used < limit { limit - used } else { 0u64 }
+                    let err_room = if err_buf.len() < 65536u64 { 65536u64 - err_buf.len() } else { 0u64 }
+                    let rem = std.num.min(err_room, total_rem)
+                    if err_chunk.len() > rem {
+                        if rem > 0u64 {
+                            err_buf.push_bytes(err_chunk.view_range(0u64, rem))
+                        }
+                        truncated = true
+                        break
+                    }
+                    err_buf.push_bytes(err_chunk.view_of())
+                },
+            }
+        }
+        last_progress = progress
     }
-    if err_err is .Some(err) {
+
+    if read_err is .Some(err) {
         std.sys.IoChild.abort(move child)
         fail err
     }
@@ -158,9 +222,45 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
         std.sys.IoChild.abort(move child)
         return (false, std.bytes.Bytes.into_str_lossy(move out_buf), std.bytes.Bytes.into_str_lossy(move err_buf))
     }
-    let status = std.sys.IoChild.wait(move child)?
-    let ok = exit_ok(status)
-    (ok, std.bytes.Bytes.into_str_lossy(move out_buf), std.bytes.Bytes.into_str_lossy(move err_buf))
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        fail std.sys.io(std.sys.IoKind.TimedOut, program)
+    }
+
+    let wait_ns: u64 = if has_timeout {
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline_ns {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        }
+        deadline_ns - now
+    } else {
+        5_000_000_000u64
+    }
+    let status_opt: Option<std.sys.Exit> = try {
+        std.sys.IoChild.wait_within(mut child, wait_ns)?
+    } catch {
+        err => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+    match status_opt {
+        .Some(st) => {
+            let _ = try { std.sys.IoChild.wait(move child)?; true } catch { std.sys.IoError { .. } => false }
+            (exit_ok(st), std.bytes.Bytes.into_str_lossy(move out_buf), std.bytes.Bytes.into_str_lossy(move err_buf))
+        },
+        .None => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        },
+    }
+}
+
+/// Runs a program with bytes piped to stdin and returns `(ok, stdout, stderr)`.
+/// Useful for passing secrets via stdin (e.g. `curl -K -`) instead of argv.
+pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> (bool, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    run_stdin_timeout(program, args, stdin_data, limit, DEFAULT_TIMEOUT_NS)?
 }
 
 /// Runs a program and returns raw stdout bytes. Non-zero exits fail.
@@ -228,5 +328,43 @@ test "run_stdin preserves non-UTF-8 output lossily and aborts over limit" {
         let (over_ok, over_out, _) = run_stdin("cat", [], big.view_of(), 32)?
         assert !over_ok
         assert over_out.len() == 32
+    }
+}
+
+test "run_stdin interleaves stdout and stderr without pipe deadlock and honors timeout" {
+    provide { std.sys.Host } {
+        let empty = std.bytes.Bytes.new()
+        // Write 80 KiB to stderr (exceeds default 64 KiB Linux pipe buffer) before writing stdout.
+        let (ok, out, err) = run_stdin_timeout(
+            "sh",
+            ["-c", "dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'e' >&2; echo ok-stdout"],
+            empty.view_of(),
+            262144u64,
+            5_000_000_000u64,
+        )?
+        // 80 KiB exceeds the 65536-byte stderr cap so it truncates cleanly without deadlocking.
+        assert !ok
+        assert err.len() == 65536u64
+
+        // Under the stderr cap (50 KiB stderr + stdout) both streams complete cleanly.
+        let (ok2, out2, err2) = run_stdin_timeout(
+            "sh",
+            ["-c", "dd if=/dev/zero bs=1024 count=40 2>/dev/null | tr '\\0' 'e' >&2; echo done"],
+            empty.view_of(),
+            262144u64,
+            5_000_000_000u64,
+        )?
+        assert ok2
+        assert out2.trim() == "done"
+        assert err2.len() == 40960u64
+
+        // Sleeping child is aborted when timeout expires.
+        let timed = try {
+            let _ = run_stdin_timeout("sleep", ["5"], empty.view_of(), 1024u64, 150_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert timed
     }
 }

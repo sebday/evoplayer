@@ -137,7 +137,20 @@ priv fn spawn_detached(bin: str, arg: str) -> bool needs { std.sys.Process } {
     }
 }
 
-priv fn daemon_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net } {
+priv fn remove_stale_socket_quiet(path: str) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = st_opt else { return }
+    let is_sock = (st.kind is .Other) && (st.mode == 0u16 || (st.mode & 61440u16) == 49152u16)
+    if is_sock {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+priv fn daemon_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
         resp.ok
@@ -148,7 +161,7 @@ priv fn daemon_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net } {
     }
 }
 
-priv fn wait_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn wait_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for _ in 0..41 {
         if daemon_up(env) {
             return true
@@ -158,7 +171,7 @@ priv fn wait_up(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.s
     daemon_up(env)
 }
 
-priv fn cleanup_stale_daemon(env: paths.Env) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+priv fn cleanup_stale_daemon(env: paths.Env) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     if daemon_up(env) {
         return
     }
@@ -177,12 +190,10 @@ priv fn cleanup_stale_daemon(env: paths.Env) needs { std.sys.Fs, std.sys.Process
             std.sys.Clock.sleep(std.time.millis(50))
         }
     }
-    if std.sys.Fs.exists(env.socket_path) ?? false {
-        std.sys.Fs.remove(env.socket_path) ?? ()
-    }
+    remove_stale_socket_quiet(env.socket_path)
 }
 
-priv fn save_blood_status(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn save_blood_status(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let resp = ipc.call(env.socket_path, 1, "state.get", std.json.Value.Null)?
     if !resp.ok {
         return
@@ -198,7 +209,7 @@ priv fn save_blood_status(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std
     library.save_player_state(std.path.join(env.state_dir, "player-blood.json"), saved)?
 }
 
-priv fn stop_daemon(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+priv fn stop_daemon(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let _ = try {
         save_blood_status(env)?
         true
@@ -236,13 +247,11 @@ priv fn stop_daemon(env: paths.Env) -> bool needs { std.sys.Fs, std.sys.Process,
             }
         }
     }
-    if std.sys.Fs.exists(env.socket_path) ?? false {
-        std.sys.Fs.remove(env.socket_path) ?? ()
-    }
+    remove_stale_socket_quiet(env.socket_path)
     !process_alive(pid) && !daemon_up(env)
 }
 
-priv fn start_daemon(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn start_daemon(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if daemon_up(env) {
         if daemon_binary_stale(env) {
             let _ = stop_daemon(env)
@@ -262,7 +271,7 @@ priv fn start_daemon(env: paths.Env) -> bool needs { std.sys.Unix, std.sys.Net, 
 
 /// Attempts a direct one-shot RPC without starting the daemon.
 /// Returns `.None` when the daemon socket is unavailable.
-priv fn call_if_up(env: paths.Env, method: str, params: std.json.Value) -> Option<ipc.Response> needs { std.sys.Unix, std.sys.Net } fails { std.Malformed, ipc.ProtocolError } {
+priv fn call_if_up(env: paths.Env, method: str, params: std.json.Value) -> Option<ipc.Response> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, ipc.ProtocolError } {
     try {
         .Some(ipc.call(env.socket_path, 1, method, params)?)
     } catch {
@@ -272,7 +281,7 @@ priv fn call_if_up(env: paths.Env, method: str, params: std.json.Value) -> Optio
 }
 
 /// Tries direct RPC first; only starts the daemon and retries once on a connect/IO failure.
-priv fn call_or_start(env: paths.Env, method: str, params: std.json.Value) -> ipc.Response needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn call_or_start(env: paths.Env, method: str, params: std.json.Value) -> ipc.Response needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let first: Option<ipc.Response> = try {
         .Some(ipc.call(env.socket_path, 1, method, params)?)
     } catch {
@@ -288,7 +297,7 @@ priv fn call_or_start(env: paths.Env, method: str, params: std.json.Value) -> ip
     ipc.call(env.socket_path, 1, method, params)?
 }
 
-priv fn ipc_json(env: paths.Env, method: str, params: std.json.Value) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn ipc_json(env: paths.Env, method: str, params: std.json.Value) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let resp = call_or_start(env, method, params)?
     std.sys.Stdio.write_out("${resp.data.encode()}\n")?
     if !resp.ok {
@@ -298,7 +307,7 @@ priv fn ipc_json(env: paths.Env, method: str, params: std.json.Value) -> u8 need
     0
 }
 
-priv fn ipc_ok(env: paths.Env, method: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
+priv fn ipc_ok(env: paths.Env, method: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ipc.ProtocolError } {
     let resp = call_or_start(env, method, std.json.Value.Null)?
     if !resp.ok {
         say_err("${resp.error}")
@@ -308,7 +317,7 @@ priv fn ipc_ok(env: paths.Env, method: str) -> u8 needs { std.sys.Unix, std.sys.
     }
 }
 
-priv fn cmd_start(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_start(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if start_daemon(env) {
         return 0
     }
@@ -316,7 +325,7 @@ priv fn cmd_start(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.s
     1
 }
 
-priv fn cmd_daemon(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_daemon(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() >= 2 && args[1] == "stop" {
         if stop_daemon(env) {
             return 0
@@ -328,7 +337,7 @@ priv fn cmd_daemon(env: paths.Env, args: Vec<str>) -> u8 needs { std.sys.Unix, s
     1
 }
 
-priv fn cmd_restart(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_restart(env: paths.Env) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let _ = stop_daemon(env)
     if start_daemon(env) {
         return 0

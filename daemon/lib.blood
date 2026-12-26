@@ -862,6 +862,13 @@ priv fn run(
     stopped
 }
 
+priv const S_IFMT: u16 = 61440u16
+priv const S_IFSOCK: u16 = 49152u16
+
+priv fn is_shared_tmp(path: str) -> bool {
+    path == "/tmp" || path == "/tmp/" || path == "/var/tmp" || path == "/var/tmp/"
+}
+
 priv fn ensure_socket_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent = try {
         std.path.parent(path)?
@@ -871,16 +878,36 @@ priv fn ensure_socket_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoE
     if parent.len() == 0u64 {
         fail std.sys.io(std.sys.IoKind.Invalid, "socket path missing parent")
     }
+    if is_shared_tmp(parent) {
+        fail std.sys.io(std.sys.IoKind.Denied, "socket parent directory must not be shared tmp")
+    }
     if !(std.sys.Fs.exists(parent)?) {
         std.sys.Fs.create_dir_mode(parent, 448u32)?
     }
-    let st = std.sys.Fs.stat(parent)?
+    let st = std.sys.Fs.lstat(parent)?
     if !(st.kind is .Dir) {
         fail std.sys.io(std.sys.IoKind.Invalid, "socket parent is not a directory")
     }
     if st.mode != 0u16 && (st.mode & 63u16) != 0u16 {
         fail std.sys.io(std.sys.IoKind.Denied, "socket parent directory must be mode 0700")
     }
+}
+
+/// Validates with `lstat` that any existing entry at `path` is a Unix socket (`S_ISSOCK`)
+/// before unlinking it, refusing to delete regular files, symlinks, FIFOs, or directories.
+priv fn remove_stale_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        err => fail err,
+    }
+    let .Some(st) = st_opt else { return }
+    let is_sock = (st.kind is .Other) && (st.mode == 0u16 || (st.mode & S_IFMT) == S_IFSOCK)
+    if !is_sock {
+        fail std.sys.io(std.sys.IoKind.Denied, "refusing to unlink non-socket at $path")
+    }
+    std.sys.Fs.remove(path)?
 }
 
 priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
@@ -928,9 +955,7 @@ pub fn serve(env: paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, st
 
     let path = env.socket_path.clone()
     ensure_socket_parent(path)?
-    if std.sys.Fs.exists(path)? {
-        std.sys.Fs.remove(path)?
-    }
+    remove_stale_socket(path)?
     let listener = std.sys.Unix.listen_with_mode(path, 128, 384u32)?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -1087,6 +1112,51 @@ test "ensure_socket_parent creates 0700 dir, rejects /tmp, and listen_with_mode 
             std.sys.IoError { kind, path: _ } => kind is .Denied,
         }
         assert rejected
+    }
+}
+
+test "remove_stale_socket refuses non-sockets and unlinks stale Unix sockets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "es-sock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let priv_dir = std.path.join(dir.path(), "p")
+        let reg = std.path.join(priv_dir, "regular.txt")
+        ensure_socket_parent(reg)?
+        std.sys.write_text(reg, "keep-me")?
+
+        let reg_refused = try {
+            remove_stale_socket(reg)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Denied,
+        }
+        assert reg_refused
+        assert std.sys.Fs.exists(reg)?
+
+        let dir_refused = try {
+            remove_stale_socket(priv_dir)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Denied,
+        }
+        assert dir_refused
+
+        let sock = std.path.join(priv_dir, "stale.sock")
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 384u32)?
+        std.sys.Net.close_quiet(move listener)
+        assert std.sys.Fs.exists(sock)?
+        remove_stale_socket(sock)?
+        assert !(std.sys.Fs.exists(sock)?)
+    }
+}
+
+test "check_peercred accepts same-UID Unix socketpair" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        assert check_peercred(a)
+        assert check_peercred(b)
     }
 }
 
